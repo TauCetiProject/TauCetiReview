@@ -222,6 +222,34 @@ def review_source(repo):
     return _sources[key]
 
 
+def open_prs_args(repo_dir, path):
+    """`--open-prs-file` for the engine, when the list exists and the engine reads it: a
+    --rubrics-sha pin to an engine older than the flag would reject it, so ask its source."""
+    review = pathlib.Path(repo_dir) / "runner" / "review.py"
+    if not pathlib.Path(path).is_file() or "--open-prs-file" not in review.read_text():
+        return []
+    return ["--open-prs-file", str(path)]
+
+
+def open_prs_applies(a):
+    """Whether the open-PR list is gathered: a GitHub review that may run `reuse`, the only rubric
+    shown it (reviewers.RUBRIC_CONTEXT)."""
+    asked = [r.strip() for r in (a.rubrics or "").split(",") if r.strip()]
+    return (not asked or "reuse" in asked) and isinstance(review_source(a.repo), GitHubReviewSource) and bool(
+        re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(a.repo)))
+
+
+def write_open_prs(repo, pr, work):
+    """The other open PRs changing this PR's files or Lean directories, with the declarations they
+    add, as work/open_prs.json (runner/open_prs.py, shipped beside this file like pr_diff.py). It
+    runs here, in the trusted runner, never in the reviewer's sandbox. Best-effort: the helper
+    writes an empty list on any failure, and the engine then adds no block."""
+    subprocess.run(
+        [sys.executable, str(pathlib.Path(__file__).resolve().parent / "open_prs.py"),
+         "--repo", repo, "--pr", str(pr), "--paths-file", str(work / "paths.z"),
+         "--out", str(work / "open_prs.json")], check=False, timeout=600)
+
+
 def gh_json(repo, pr, fields):
     try:
         return review_source(repo).projection(int(pr), fields.split(","))
@@ -1329,6 +1357,8 @@ def _main(cleanup, leases, phase):
     if quality_pass_applies(a):
         with preparation_step("quality-pass reports in comments"):
             write_quality_pass_comments(a.repo, a.pr, work / "pr_desc.txt")
+    if open_prs_applies(a):
+        write_open_prs(a.repo, a.pr, work)
 
     # Reviewer workspace: PR source at head, roadmap, optional Mathlib source. No .git, no creds.
     if a.roadmap_dir:   # pre-staged (e.g. mounted into a network-restricted bubble); copy, don't clone
@@ -1392,6 +1422,7 @@ def _main(cleanup, leases, phase):
            *mathlib_args,
            "--diff-file", str(work / "diff.txt"), "--paths-file", str(work / "paths.z"),
            "--pr-desc-file", str(work / "pr_desc.txt"),
+           *open_prs_args(repo_dir, work / "open_prs.json"),
            "--store", str(store), "--head-sha", head, "--base-sha", base,
            "--merge-base-sha", merge_base,
            "--rubrics-sha", rub_sha, *(["--rubrics-sha-approx"] if rub_approx else []),
