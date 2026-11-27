@@ -2,13 +2,15 @@
 
 Run as a script (runner/ on sys.path), so imports are flat siblings, not package-relative."""
 
-import functools, json, math, os, pathlib, re, secrets, shutil, sqlite3, subprocess, sys, tempfile, time
-from contextlib import closing
+import functools, json, math, os, pathlib, re, secrets, shlex, shutil, sqlite3, subprocess, sys, tempfile, time
+from contextlib import closing, contextmanager
 from urllib.parse import quote
 
 if __package__:
+    from .agy_review_guard import decide as _agy_review_guard_decision
     from .pricing import OPENROUTER_MODELS, rates
 else:
+    from agy_review_guard import decide as _agy_review_guard_decision
     from pricing import OPENROUTER_MODELS, rates
 
 
@@ -108,11 +110,45 @@ def _copy_kiro_auth_db(src, dst):
         raise
 
 
+def _agy_source_home():
+    """Return the operator's real Antigravity HOME, before worker home isolation."""
+    configured = (os.environ.get("TAUCETI_AGY_HOME") or "").strip()
+    return pathlib.Path(configured) if configured else pathlib.Path(os.path.expanduser("~"))
+
+
+def _agy_auth_dir(home=None):
+    return (pathlib.Path(home) if home is not None else _agy_source_home()) / ".gemini" / "antigravity-cli"
+
+
+_AGY_AUTH_FILES = ("installation_id", "jetski_state.pbtxt", "jetbox_summaries_proto.pb")
+
+
+def _copy_agy_auth(src_dir, dst_dir):
+    """Snapshot minimal Antigravity CLI login state into the isolated reviewer HOME."""
+    src_dir, dst_dir = pathlib.Path(src_dir), pathlib.Path(dst_dir)
+    dst_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    for name in _AGY_AUTH_FILES:
+        src = src_dir / name
+        if src.is_file():
+            dst = dst_dir / name
+            shutil.copyfile(src, dst)
+            dst.chmod(0o600)
+
+
 def exact_kiro_model(model):
     """Return a non-Auto Kiro model id or reject the dispatch."""
     model = (model or "").strip()
     if not model or model.lower().startswith("auto"):
         raise ValueError(f"Kiro needs an exact model id, not the Auto router: {model!r}")
+    reject_retired_opus(model)
+    return model
+
+
+def exact_agy_model(model):
+    """Return a non-Auto Antigravity model id or reject the dispatch."""
+    model = (model or "").strip()
+    if not model or model.lower().startswith("auto"):
+        raise ValueError(f"Antigravity needs an exact model id, not Auto: {model!r}")
     reject_retired_opus(model)
     return model
 
@@ -243,6 +279,17 @@ def reviewer_env(provider, keys, subscription=False):
             src = _kiro_auth_db()
             if src.exists():
                 _copy_kiro_auth_db(src, _kiro_data_dir(home) / "data.sqlite3")
+    elif provider == "agy":
+        # Antigravity is subscription-backed (explicit-only). Copy only its minimal login
+        # state into the throwaway HOME so no personal GEMINI.md / AGENTS.md / skills / plugins
+        # or conversations leak into the review, falling back to real HOME only for non-file
+        # credential stores.
+        if subscription:
+            src_dir = _agy_auth_dir()
+            if (src_dir / "jetski_state.pbtxt").is_file():
+                _copy_agy_auth(src_dir, _agy_auth_dir(home))
+            else:
+                env["HOME"] = str(_agy_source_home())
     elif provider in OPENROUTER_MODELS:
         # OpenRouter via pi: there is no subscription/OAuth concept — it is always an API
         # key, in both auth modes. The clean HOME carries ONLY this key, so a prompt-injected
@@ -772,6 +819,282 @@ def run_codex(prompt, cwd, model, env):
         out["cost_estimated"] = True
         if inherited is not None:
             out["price_inherited"] = inherited
+    return out
+
+
+_AGY_TRACE_TOOLS = frozenset({"read_file", "run_command"})
+
+_AGY_REVIEW_AGENT_MD = """---
+name: tauceti-reviewer
+description: Read-only Tau Ceti code reviewer.
+mainAgent: true
+subagent: false
+tools:
+  - read_file
+  - run_command
+---
+
+You are conducting a strictly read-only code review in the current workspace.
+Inspect files with `read_file` and single read-only commands (`rg`, `grep`, `ls`,
+`find`, `wc`, `head`, `tail`, `cat`, `stat`, `file`, `tree`, `sort`, `git diff`,
+`git log`, `git show`, `git status`, `git ls-files`, `git rev-parse`,
+`git merge-base`, `git grep`). Do not use shell pipes (`|`), chains (`&&`, `;`),
+redirections, or subshells; use bounded single commands such as `rg -m 50` or
+`head -n 50` instead. Never attempt writes, network requests, or paths outside
+the workspace.
+"""
+
+_AGY_REVIEW_SETTINGS = {
+    "agentMode": "auto",
+    "toolPermission": "proceed-in-sandbox",
+    "enableTerminalSandbox": True,
+    "allowNonWorkspaceAccess": False,
+    "disableSlashCommands": True,
+    "permissions": {
+        "allow": [
+            "command(rg)",
+            "command(grep)",
+            "command(ls)",
+            "command(find)",
+            "command(wc)",
+            "command(head)",
+            "command(tail)",
+            "command(cat)",
+            "command(stat)",
+            "command(file)",
+            "command(tree)",
+            "command(sort)",
+            "command(git diff)",
+            "command(git log)",
+            "command(git show)",
+            "command(git status)",
+            "command(git ls-files)",
+            "command(git rev-parse)",
+            "command(git merge-base)",
+            "command(git grep)",
+        ],
+        "deny": [
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+            "unsandboxed(*)",
+            "mcp(*)",
+        ],
+    },
+}
+
+
+def agy_input(prompt):
+    """Build the NDJSON user message expected by `agy --input-format stream-json`."""
+    return json.dumps({"event": "user", "message": {"role": "user", "content": str(prompt)}}) + "\n"
+
+
+def _agy_tool_trace(stream_lines, root):
+    """Parse Antigravity `stream-json` lines into `(trace, meta, result_obj, session_id)`."""
+    trace, seen_steps, counted_steps = [], {}, set()
+    result_obj, session_id = None, None
+    total = malformed = successful = denied = 0
+    for line in stream_lines:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            malformed += 1
+            continue
+        if not isinstance(ev, dict):
+            malformed += 1
+            continue
+        cid = ev.get("conversation_id")
+        if isinstance(cid, str) and cid:
+            session_id = cid
+        kind = ev.get("event")
+        if kind == "result":
+            res = ev.get("result")
+            if isinstance(res, dict):
+                result_obj = res
+                rcid = res.get("conversation_id")
+                if isinstance(rcid, str) and rcid:
+                    session_id = rcid
+            continue
+        if kind != "step_update":
+            continue
+        su = ev.get("step_update")
+        if not isinstance(su, dict) or su.get("step_type") != "tool":
+            continue
+        tool_info = su.get("tool_info")
+        if not isinstance(tool_info, dict):
+            tool_info = {}
+        name = str(su.get("tool_name") or tool_info.get("name") or "?")[:40]
+        step_idx = su.get("step_index")
+        key = step_idx if isinstance(step_idx, int) else ("anon", total)
+        entry = seen_steps.get(key)
+        if entry is None:
+            total += 1
+            target = ""
+            if name == "read_file":
+                params = tool_info.get("parameters")
+                if isinstance(params, dict):
+                    raw_path = params.get("Path") if "Path" in params else (
+                        params.get("path") if "path" in params else params.get("file_path")
+                    )
+                    target = _trace_target("Read", {"file_path": raw_path}, root)
+            entry = {"tool": name, "target": target} if target else {"tool": name}
+            if len(trace) < _MAX_TOOL_TRACE:
+                trace.append(entry)
+            seen_steps[key] = entry
+        state = str(su.get("state") or "").upper()
+        if state in ("DONE", "ERROR") and key not in counted_steps:
+            counted_steps.add(key)
+            err = tool_info.get("error")
+            ok = state == "DONE" and not err
+            entry["ok"] = ok
+            if ok and name in _AGY_TRACE_TOOLS and entry.get("target") not in (_OUTSIDE, _MISSING):
+                successful += 1
+            if not ok and isinstance(err, dict):
+                err_text = f"{err.get('type', '')} {err.get('message', '')}".lower()
+                if any(tok in err_text for tok in ("denied", "permission", "blocked", "rejected", "forbidden")):
+                    denied += 1
+    meta = {
+        "total_calls": total,
+        "successful_calls": successful,
+        "trace_truncated": total > len(trace),
+    }
+    if malformed:
+        meta["malformed_events"] = malformed
+    if denied:
+        meta["denied_calls"] = denied
+    return trace, meta, result_obj, session_id
+
+
+@contextmanager
+def _stage_agy_review_guard(cwd):
+    """Stage the custom read-only agent, PreToolUse guard hook, and session settings file."""
+    root = pathlib.Path(cwd or ".").resolve()
+    real_root = str(root)
+    agents_dir = root / ".agents"
+    agents_sub = agents_dir / "agents"
+    agent_path = agents_sub / "tauceti-reviewer.md"
+    guard_path = agents_dir / "review_guard.py"
+    hooks_path = agents_dir / "hooks.json"
+
+    created_dirs = []
+    backups = []
+    settings_dir = pathlib.Path(tempfile.mkdtemp(prefix="tauceti-agy-settings-"))
+    settings_path = settings_dir / "settings.json"
+    try:
+        for d in (agents_dir, agents_sub):
+            if not d.exists():
+                d.mkdir(parents=True, exist_ok=True)
+                created_dirs.append(d)
+        for p in (agent_path, guard_path, hooks_path):
+            if p.exists():
+                backups.append((p, p.read_bytes(), p.stat().st_mode & 0o777))
+            else:
+                backups.append((p, None, None))
+        agent_path.write_text(_AGY_REVIEW_AGENT_MD, encoding="utf-8")
+        guard_src = pathlib.Path(__file__).resolve().with_name("agy_review_guard.py")
+        guard_path.write_bytes(guard_src.read_bytes())
+        guard_path.chmod(0o700)
+        hooks_payload = {
+            "tauceti-review-guard": {
+                "PreToolUse": [
+                    {
+                        "matcher": "*",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": shlex.join([sys.executable, str(guard_path), real_root]),
+                                "timeout": 10,
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+        hooks_path.write_text(json.dumps(hooks_payload, indent=2) + "\n", encoding="utf-8")
+        settings_path.write_text(json.dumps(_AGY_REVIEW_SETTINGS), encoding="utf-8")
+        yield str(settings_path)
+    finally:
+        for p, prev_bytes, prev_mode in backups:
+            try:
+                if prev_bytes is None:
+                    p.unlink(missing_ok=True)
+                else:
+                    p.write_bytes(prev_bytes)
+                    if prev_mode is not None:
+                        p.chmod(prev_mode)
+            except OSError:
+                pass
+        for d in reversed(created_dirs):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+        shutil.rmtree(settings_dir, ignore_errors=True)
+
+
+def run_agy(prompt, cwd, model, env):
+    """Run one exact Antigravity model with read-only tools and PreToolUse enforcement."""
+    model = exact_agy_model(model)
+    with _stage_agy_review_guard(cwd) as settings_path:
+        cmd = [
+            "agy",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--model",
+            model,
+            "--agent",
+            "tauceti-reviewer",
+            "--sandbox",
+            "--disable-slash-commands",
+            "--settings",
+            settings_path,
+        ]
+        r = sh(cmd, cwd=cwd, env=env, stdin_text=agy_input(prompt))
+    out = {"returncode": r.returncode, "raw_stderr": r.stderr[-3000:]}
+    trace, meta, session_id = [], {}, None
+    try:
+        trace, meta, res, session_id = _agy_tool_trace(r.stdout.splitlines(), cwd or ".")
+        if res is None:
+            raise ValueError(f"no result event in a {len(r.stdout)}-byte stream-json stream")
+        status = str(res.get("status") or "").upper()
+        is_error = status != "SUCCESS"
+        text = "" if is_error else str(res.get("response") or "")
+        raw_u = res.get("usage")
+        usage = None
+        if isinstance(raw_u, dict):
+            usage = {
+                "input_tokens": int(raw_u.get("input_tokens") or 0),
+                "cache_read_input_tokens": int(raw_u.get("cache_read_tokens") or 0),
+                "output_tokens": int(raw_u.get("output_tokens") or 0) + int(raw_u.get("thinking_tokens") or 0),
+            }
+        out.update(
+            text=text,
+            usage=usage,
+            session_id=session_id,
+            is_error=is_error,
+            tool_trace=trace,
+            tool_trace_meta=meta,
+        )
+        if is_error:
+            err = res.get("error") or res.get("response") or f"agy status {status or 'unknown'}"
+            out["error_message"] = str(err)
+        if r.returncode != 0 or is_error or not text:
+            out["raw_stdout"] = r.stdout[-3000:]
+    except Exception as e:
+        out.update(
+            text="",
+            session_id=session_id,
+            parse_error=str(e),
+            tool_trace=trace,
+            tool_trace_meta=meta,
+            raw_stdout=r.stdout[-3000:],
+        )
     return out
 
 
