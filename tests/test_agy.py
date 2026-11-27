@@ -43,6 +43,7 @@ def test_reviewer_env_agy_copies_minimal_login_state():
         env = {
             "PATH": os.environ.get("PATH", ""),
             "TAUCETI_AGY_HOME": real_home,
+            "TAUCETI_AGY_DISABLE_INNER_SANDBOX": "1",
             "ANTHROPIC_API_KEY": "sk-ant-leak",
             "OPENAI_API_KEY": "sk-oai-leak",
             "OPENROUTER_API_KEY": "sk-or-leak",
@@ -58,10 +59,31 @@ def test_reviewer_env_agy_copies_minimal_login_state():
                 assert (copied_dir / "jetski_state.pbtxt").read_text() == "oauth_state"
                 assert (copied_dir / "jetbox_summaries_proto.pb").read_bytes() == b"proto-bytes"
                 assert (copied_dir / "jetski_state.pbtxt").stat().st_mode & 0o777 == 0o600
+                assert rev_env.get("TAUCETI_AGY_DISABLE_INNER_SANDBOX") == "1"
                 assert not (copied_dir / "conversations").exists()
                 assert not (pathlib.Path(rev_env["HOME"]) / "AGENTS.md").exists()
                 for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "KIRO_API_KEY"):
                     assert k not in rev_env
+            finally:
+                reviewers.cleanup_rev_home(isolated)
+
+
+def test_reviewer_env_agy_copies_file_oauth_token_without_jetski_state():
+    with tempfile.TemporaryDirectory() as real_home, tempfile.TemporaryDirectory() as base_dir:
+        src = pathlib.Path(real_home) / ".gemini" / "antigravity-cli"
+        src.mkdir(parents=True)
+        (src / "antigravity-oauth-token").write_text('{"token":{"access_token":"x"}}')
+        with patch.dict(
+            os.environ,
+            {"PATH": os.environ.get("PATH", ""), "TAUCETI_AGY_HOME": real_home},
+            clear=True,
+        ), patch.object(reviewers, "REV_HOME_BASE", base_dir):
+            rev_env, isolated = reviewers.reviewer_env("agy", {}, subscription=True)
+            try:
+                copied = pathlib.Path(rev_env["HOME"]) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+                assert copied.is_file()
+                assert json.loads(copied.read_text()) == {"token": {"access_token": "x"}}
+                assert copied.stat().st_mode & 0o777 == 0o600
             finally:
                 reviewers.cleanup_rev_home(isolated)
 
@@ -209,7 +231,10 @@ def test_run_agy_and_tool_trace():
             captured["cmd"] = cmd
             captured["cwd"] = cwd
             captured["stdin"] = stdin_text
-            captured["settings_exists_during_run"] = pathlib.Path(cmd[cmd.index("--settings") + 1]).is_file()
+            sfile = pathlib.Path(cmd[cmd.index("--settings") + 1])
+            captured["settings_exists_during_run"] = sfile.is_file()
+            captured["settings_json"] = json.loads(sfile.read_text())
+            captured["hooks_exist_during_run"] = (root_p / ".agents" / "hooks.json").is_file()
             return SimpleNamespace(returncode=0, stdout=stream, stderr="")
 
         with patch.object(reviewers, "sh", fake_sh):
@@ -224,6 +249,10 @@ def test_run_agy_and_tool_trace():
         assert cmd[cmd.index("--model") + 1] == pricing.AGY_MODEL
         assert "--effort" not in cmd
         assert captured["settings_exists_during_run"]
+        assert captured["hooks_exist_during_run"]
+        assert captured["settings_json"]["toolPermission"] == "proceed-in-sandbox"
+        assert captured["settings_json"]["enableTerminalSandbox"] is True
+        assert "unsandboxed(*)" in captured["settings_json"]["permissions"]["deny"]
         assert not (root_p / ".agents").exists()
         assert json.loads(captured["stdin"]) == {
             "event": "user", "message": {"role": "user", "content": "REVIEW_PROMPT"},
@@ -246,6 +275,44 @@ def test_run_agy_and_tool_trace():
             "output_tokens": 40,
             "reasoning_output_tokens": 0,
         }
+
+
+def test_run_agy_container_mode_relaxes_only_inner_sandbox():
+    with tempfile.TemporaryDirectory() as root:
+        root_p = pathlib.Path(root).resolve()
+        stream = json.dumps({"event": "result", "conversation_id": "c1", "result": {"status": "SUCCESS", "response": "ok"}})
+        captured = {}
+
+        def fake_sh(cmd, cwd=None, env=None, stdin_text=None):
+            captured["cmd"] = cmd
+            sfile = pathlib.Path(cmd[cmd.index("--settings") + 1])
+            captured["settings"] = json.loads(sfile.read_text())
+            captured["hooks_exist"] = (root_p / ".agents" / "hooks.json").is_file()
+            return SimpleNamespace(returncode=0, stdout=stream, stderr="")
+
+        with patch.object(reviewers, "sh", fake_sh):
+            out = reviewers.run_agy(
+                "REVIEW_PROMPT",
+                str(root_p),
+                pricing.AGY_MODEL,
+                {"HOME": "/tmp/h", "TAUCETI_AGY_DISABLE_INNER_SANDBOX": "1"},
+            )
+
+        assert out["text"] == "ok"
+        cmd = captured["cmd"]
+        assert "--sandbox" not in cmd
+        assert "--dangerously-skip-permissions" not in cmd
+        assert "--disable-slash-commands" in cmd
+        assert cmd[cmd.index("--agent") + 1] == "tauceti-reviewer"
+        assert captured["hooks_exist"]
+        s = captured["settings"]
+        assert s["toolPermission"] == "always-proceed"
+        assert s["enableTerminalSandbox"] is False
+        assert s["allowNonWorkspaceAccess"] is False
+        assert "unsandboxed(*)" not in s["permissions"]["deny"]
+        for kept in ("write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"):
+            assert kept in s["permissions"]["deny"]
+        assert not (root_p / ".agents").exists()
 
 
 def test_cli_agy_explicit_only_and_auth_gate():
@@ -333,6 +400,8 @@ if __name__ == "__main__":
     print("ok  test_exact_agy_model_and_retired_opus")
     test_reviewer_env_agy_copies_minimal_login_state()
     print("ok  test_reviewer_env_agy_copies_minimal_login_state")
+    test_reviewer_env_agy_copies_file_oauth_token_without_jetski_state()
+    print("ok  test_reviewer_env_agy_copies_file_oauth_token_without_jetski_state")
     test_reviewer_env_agy_fallback_when_login_file_absent()
     print("ok  test_reviewer_env_agy_fallback_when_login_file_absent")
     test_review_guard_policy()
@@ -341,5 +410,7 @@ if __name__ == "__main__":
     print("ok  test_stage_guard_cleans_up_and_runs_as_hook")
     test_run_agy_and_tool_trace()
     print("ok  test_run_agy_and_tool_trace")
+    test_run_agy_container_mode_relaxes_only_inner_sandbox()
+    print("ok  test_run_agy_container_mode_relaxes_only_inner_sandbox")
     test_cli_agy_explicit_only_and_auth_gate()
     print("ok  test_cli_agy_explicit_only_and_auth_gate")

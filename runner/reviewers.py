@@ -120,7 +120,12 @@ def _agy_auth_dir(home=None):
     return (pathlib.Path(home) if home is not None else _agy_source_home()) / ".gemini" / "antigravity-cli"
 
 
-_AGY_AUTH_FILES = ("installation_id", "jetski_state.pbtxt", "jetbox_summaries_proto.pb")
+_AGY_AUTH_FILES = (
+    "antigravity-oauth-token",
+    "installation_id",
+    "jetski_state.pbtxt",
+    "jetbox_summaries_proto.pb",
+)
 
 
 def _copy_agy_auth(src_dir, dst_dir):
@@ -286,10 +291,12 @@ def reviewer_env(provider, keys, subscription=False):
         # credential stores.
         if subscription:
             src_dir = _agy_auth_dir()
-            if (src_dir / "jetski_state.pbtxt").is_file():
+            if (src_dir / "antigravity-oauth-token").is_file() or (src_dir / "jetski_state.pbtxt").is_file():
                 _copy_agy_auth(src_dir, _agy_auth_dir(home))
             else:
                 env["HOME"] = str(_agy_source_home())
+        if _agy_disable_inner_sandbox():
+            env["TAUCETI_AGY_DISABLE_INNER_SANDBOX"] = "1"
     elif provider in OPENROUTER_MODELS:
         # OpenRouter via pi: there is no subscription/OAuth concept — it is always an API
         # key, in both auth modes. The clean HOME carries ONLY this key, so a prompt-injected
@@ -885,6 +892,28 @@ _AGY_REVIEW_SETTINGS = {
 }
 
 
+def _agy_disable_inner_sandbox(env=None):
+    """True only when explicitly launched inside an outer container boundary (e.g. Bubble Incus)."""
+    src = env if env is not None else os.environ
+    return (src.get("TAUCETI_AGY_DISABLE_INNER_SANDBOX") or "").strip() == "1"
+
+
+def _agy_review_settings(disable_inner_sandbox=False):
+    """Return session settings for Antigravity, relaxing only inner terminal sandbox inside Bubble."""
+    if not disable_inner_sandbox:
+        return _AGY_REVIEW_SETTINGS
+    return {
+        **_AGY_REVIEW_SETTINGS,
+        "toolPermission": "always-proceed",
+        "enableTerminalSandbox": False,
+        "allowNonWorkspaceAccess": False,
+        "permissions": {
+            "allow": list(_AGY_REVIEW_SETTINGS["permissions"]["allow"]),
+            "deny": [d for d in _AGY_REVIEW_SETTINGS["permissions"]["deny"] if d != "unsandboxed(*)"],
+        },
+    }
+
+
 def agy_input(prompt):
     """Build the NDJSON user message expected by `agy --input-format stream-json`."""
     return json.dumps({"event": "user", "message": {"role": "user", "content": str(prompt)}}) + "\n"
@@ -970,7 +999,7 @@ def _agy_tool_trace(stream_lines, root):
 
 
 @contextmanager
-def _stage_agy_review_guard(cwd):
+def _stage_agy_review_guard(cwd, *, disable_inner_sandbox=False):
     """Stage the custom read-only agent, PreToolUse guard hook, and session settings file."""
     root = pathlib.Path(cwd or ".").resolve()
     real_root = str(root)
@@ -1015,7 +1044,9 @@ def _stage_agy_review_guard(cwd):
             }
         }
         hooks_path.write_text(json.dumps(hooks_payload, indent=2) + "\n", encoding="utf-8")
-        settings_path.write_text(json.dumps(_AGY_REVIEW_SETTINGS), encoding="utf-8")
+        settings_path.write_text(
+            json.dumps(_agy_review_settings(disable_inner_sandbox)), encoding="utf-8"
+        )
         yield str(settings_path)
     finally:
         for p, prev_bytes, prev_mode in backups:
@@ -1039,7 +1070,8 @@ def _stage_agy_review_guard(cwd):
 def run_agy(prompt, cwd, model, env):
     """Run one exact Antigravity model with read-only tools and PreToolUse enforcement."""
     model = exact_agy_model(model)
-    with _stage_agy_review_guard(cwd) as settings_path:
+    disable_inner_sandbox = _agy_disable_inner_sandbox(env)
+    with _stage_agy_review_guard(cwd, disable_inner_sandbox=disable_inner_sandbox) as settings_path:
         cmd = [
             "agy",
             "--input-format",
@@ -1050,7 +1082,7 @@ def run_agy(prompt, cwd, model, env):
             model,
             "--agent",
             "tauceti-reviewer",
-            "--sandbox",
+            *([] if disable_inner_sandbox else ["--sandbox"]),
             "--disable-slash-commands",
             "--settings",
             settings_path,
