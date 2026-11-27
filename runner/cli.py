@@ -1041,6 +1041,9 @@ def _main(cleanup, leases, phase):
     # unpriced model only after workspace setup and the Mathlib fetch.
     a.claude_model = (a.claude_model or "").strip() or None
 
+    if os.environ.get("GH_CONFIG_DIR") == "/etc/bubble/gh" and a.submitted_by:
+        os.environ.setdefault("TAUCETI_BUBBLE_PUBLISHER_LOGIN", a.submitted_by)
+
     if a.recover_only:
         if not a.store or not a.workdir:
             die("--recover-only requires --store and --workdir")

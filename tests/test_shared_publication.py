@@ -493,6 +493,39 @@ class SharedPublication(unittest.TestCase):
                     with self.assertRaises(Incomplete):
                         post.current_login()
 
+    def test_current_login_uses_bubble_publisher_only_for_bubble_user_route_refusal(self):
+        from tauceti_tools.forge import Incomplete
+
+        with patch.object(post.subprocess, 'run',
+                          return_value=types.SimpleNamespace(returncode=0, stdout='{"login": "ericastor"}\n', stderr='')):
+            assert post.current_login() == 'ericastor'
+
+        for gh_config_dir, bubble_login, stdout, stderr, expected in (
+            ('/etc/bubble/gh', 'ericastor', 'Path not recognized\n', 'gh: HTTP 403\n', 'ericastor'),
+            ('/etc/bubble/gh', 'ericastor', '', 'HTTP 403: Path not recognized', 'ericastor'),
+            ('/etc/bubble/gh', 'ericastor', 'Bad Gateway\n', 'gh: HTTP 502\n', None),
+            ('/etc/bubble/gh', 'ericastor', '{"message":"API rate limit exceeded"}\n',
+             'gh: API rate limit exceeded (HTTP 403)\n', None),
+            ('/home/u/.config/gh', 'ericastor', 'Path not recognized\n', 'gh: HTTP 403\n', None),
+            ('', 'ericastor', 'Path not recognized\n', 'gh: HTTP 403\n', None),
+            ('/etc/bubble/gh', '', 'Path not recognized\n', 'gh: HTTP 403\n', None),
+            ('/etc/bubble/gh', 'bad/login with space', 'Path not recognized\n', 'gh: HTTP 403\n', None),
+        ):
+            env = {'TAUCETI_BUBBLE_PUBLISHER_LOGIN': bubble_login}
+            if gh_config_dir:
+                env['GH_CONFIG_DIR'] = gh_config_dir
+            else:
+                env['GH_CONFIG_DIR'] = ''
+            with self.subTest(gh_config_dir=gh_config_dir, bubble_login=bubble_login, stdout=stdout, stderr=stderr), \
+                    patch.dict('os.environ', env), \
+                    patch.object(post.subprocess, 'run',
+                                 return_value=types.SimpleNamespace(returncode=1, stdout=stdout, stderr=stderr)):
+                if expected is not None:
+                    assert post.current_login() == expected
+                else:
+                    with self.assertRaises(Incomplete):
+                        post.current_login()
+
     def test_obsolete_board_cleanup_cannot_undo_successful_publication(self):
         from tauceti_tools.forge import Incomplete
 

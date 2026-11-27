@@ -329,17 +329,37 @@ def current_login():
     """Who this token acts as: the operator for a user token, or the review bot for an installation
     token (which cannot read /user). We only ever edit/delete comments authored by this login, so a
     write-scoped token never overwrites or removes a comment belonging to someone else."""
-    r = subprocess.run(["gh", "api", "user", "--jq", ".login"], text=True, capture_output=True)
-    login = (r.stdout or "").strip()
-    if r.returncode == 0 and login:
-        return login
+    # Omit `--jq` here: Bubble's repo-scoped proxy returns HTTP 403 with `Content-Type: text/plain`
+    # ("Path not recognized"), which causes `gh --jq` to fail JSON parsing before reporting HTTP 403.
+    r = subprocess.run(["gh", "api", "user"], text=True, capture_output=True)
+    if r.returncode == 0:
+        try:
+            data = json.loads(r.stdout or "")
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            login = data.get("login")
+            if isinstance(login, str) and login.strip():
+                return login.strip()
     # Installation tokens cannot read /user. Preserve that known transport
     # behavior, but never turn an outage/rate limit on a user token into a bot
     # identity that will strand its paid publication receipt.
     token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or ''
-    if (token.startswith('ghs_') and '403' in (r.stderr or '')
-            and 'resource not accessible by integration' in (r.stderr or '').lower()):
+    stdout = (r.stdout or '').lower()
+    stderr = (r.stderr or '').lower()
+    combined = f"{stdout}\n{stderr}"
+    if (token.startswith('ghs_') and '403' in stderr
+            and 'resource not accessible by integration' in stderr):
         return REVIEW_BOT
+    # Bubble's repo-scoped GitHub auth proxy intentionally refuses GET /user with HTTP 403
+    # "Path not recognized". Accept the host-supplied publisher login ONLY under Bubble's
+    # proxy config and that exact refusal, so transient outages/rate limits still fail closed.
+    bubble_login = (os.environ.get('TAUCETI_BUBBLE_PUBLISHER_LOGIN') or '').strip()
+    if (os.environ.get('GH_CONFIG_DIR') == '/etc/bubble/gh'
+            and bubble_login
+            and re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?', bubble_login)
+            and '403' in stderr and 'path not recognized' in combined):
+        return bubble_login
     raise Incomplete('publication identity is unavailable')
 
 
