@@ -7,10 +7,8 @@ from contextlib import closing, contextmanager
 from urllib.parse import quote
 
 if __package__:
-    from .agy_review_guard import decide as _agy_review_guard_decision
     from .pricing import OPENROUTER_MODELS, rates
 else:
-    from agy_review_guard import decide as _agy_review_guard_decision
     from pricing import OPENROUTER_MODELS, rates
 
 

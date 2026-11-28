@@ -156,7 +156,7 @@ def test_review_guard_policy():
         (root_p / ".agents" / "hooks.json").write_text("{}")
 
         def check(tool, args):
-            return reviewers._agy_review_guard_decision({"toolCall": {"name": tool, "args": args}}, str(root_p))
+            return agy_review_guard.decide({"toolCall": {"name": tool, "args": args}}, str(root_p))
 
         # Allowed read_file & single read-only commands inside workspace
         assert check("read_file", {"Path": "code/Main.lean"})[0]
