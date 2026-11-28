@@ -297,6 +297,10 @@ def reviewer_env(provider, keys, subscription=False):
                 env["HOME"] = str(_agy_source_home())
         if _agy_disable_inner_sandbox():
             env["TAUCETI_AGY_DISABLE_INNER_SANDBOX"] = "1"
+            proxy_url = _agy_oauth_proxy_url()
+            if proxy_url:
+                env["HTTPS_PROXY"] = proxy_url
+                env["NO_PROXY"] = _AGY_OAUTH_NO_PROXY
     elif provider in OPENROUTER_MODELS:
         # OpenRouter via pi: there is no subscription/OAuth concept — it is always an API
         # key, in both auth modes. The clean HOME carries ONLY this key, so a prompt-injected
@@ -890,6 +894,29 @@ _AGY_REVIEW_SETTINGS = {
         ],
     },
 }
+
+
+_AGY_OAUTH_NO_PROXY = (
+    "daily-cloudcode-pa.googleapis.com,"
+    "cloudcode-pa.googleapis.com,"
+    "jetski-webchannel.googleapis.com,"
+    "www.googleapis.com,"
+    "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+)
+_AGY_OAUTH_PROXY_RE = re.compile(r"^http://127\.0\.0\.1:(\d{1,5})$")
+
+
+def _agy_oauth_proxy_url(env=None):
+    """Return validated loopback OAuth proxy URL only when running inside a container boundary."""
+    if not _agy_disable_inner_sandbox(env):
+        return None
+    src = env if env is not None else os.environ
+    raw = (src.get("TAUCETI_AGY_OAUTH_PROXY") or "").strip()
+    m = _AGY_OAUTH_PROXY_RE.match(raw)
+    if not m:
+        return None
+    port = int(m.group(1))
+    return raw if 1 <= port <= 65535 else None
 
 
 def _agy_disable_inner_sandbox(env=None):

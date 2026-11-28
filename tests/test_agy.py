@@ -102,6 +102,51 @@ def test_reviewer_env_agy_fallback_when_login_file_absent():
                 reviewers.cleanup_rev_home(isolated)
 
 
+def test_reviewer_env_agy_forwards_loopback_oauth_proxy_only_in_container():
+    with tempfile.TemporaryDirectory() as real_home, tempfile.TemporaryDirectory() as base_dir:
+        src = pathlib.Path(real_home) / ".gemini" / "antigravity-cli"
+        src.mkdir(parents=True)
+        (src / "antigravity-oauth-token").write_text('{"token":{"access_token":"x"}}')
+        with patch.dict(
+            os.environ,
+            {
+                "PATH": os.environ.get("PATH", ""),
+                "TAUCETI_AGY_HOME": real_home,
+                "TAUCETI_AGY_DISABLE_INNER_SANDBOX": "1",
+                "TAUCETI_AGY_OAUTH_PROXY": "http://127.0.0.1:43210",
+            },
+            clear=True,
+        ), patch.object(reviewers, "REV_HOME_BASE", base_dir):
+            rev_env, isolated = reviewers.reviewer_env("agy", {}, subscription=True)
+            try:
+                assert rev_env.get("HTTPS_PROXY") == "http://127.0.0.1:43210"
+                assert "daily-cloudcode-pa.googleapis.com" in rev_env.get("NO_PROXY", "")
+                assert "oauth2.googleapis.com" not in rev_env.get("NO_PROXY", "")
+            finally:
+                reviewers.cleanup_rev_home(isolated)
+
+        # Ignored when TAUCETI_AGY_DISABLE_INNER_SANDBOX is unset, and rejects non-loopback/malformed URLs
+        for extra in (
+            {"TAUCETI_AGY_OAUTH_PROXY": "http://127.0.0.1:43210"},
+            {"TAUCETI_AGY_DISABLE_INNER_SANDBOX": "1", "TAUCETI_AGY_OAUTH_PROXY": "http://10.0.0.1:8080"},
+            {"TAUCETI_AGY_DISABLE_INNER_SANDBOX": "1", "TAUCETI_AGY_OAUTH_PROXY": "https://127.0.0.1:8080"},
+            {"TAUCETI_AGY_DISABLE_INNER_SANDBOX": "1", "TAUCETI_AGY_OAUTH_PROXY": "http://127.0.0.1:8080/x"},
+            {"TAUCETI_AGY_DISABLE_INNER_SANDBOX": "1", "TAUCETI_AGY_OAUTH_PROXY": "http://127.0.0.1:99999"},
+            {"TAUCETI_AGY_DISABLE_INNER_SANDBOX": "1", "TAUCETI_AGY_OAUTH_PROXY": "http://u@127.0.0.1:8080"},
+        ):
+            with patch.dict(
+                os.environ,
+                {"PATH": os.environ.get("PATH", ""), "TAUCETI_AGY_HOME": real_home, **extra},
+                clear=True,
+            ), patch.object(reviewers, "REV_HOME_BASE", base_dir):
+                rev_env, isolated = reviewers.reviewer_env("agy", {}, subscription=True)
+                try:
+                    assert "HTTPS_PROXY" not in rev_env, f"unexpected HTTPS_PROXY for {extra!r}"
+                    assert "NO_PROXY" not in rev_env, f"unexpected NO_PROXY for {extra!r}"
+                finally:
+                    reviewers.cleanup_rev_home(isolated)
+
+
 def test_review_guard_policy():
     with tempfile.TemporaryDirectory() as root:
         root_p = pathlib.Path(root).resolve()
@@ -404,6 +449,8 @@ if __name__ == "__main__":
     print("ok  test_reviewer_env_agy_copies_file_oauth_token_without_jetski_state")
     test_reviewer_env_agy_fallback_when_login_file_absent()
     print("ok  test_reviewer_env_agy_fallback_when_login_file_absent")
+    test_reviewer_env_agy_forwards_loopback_oauth_proxy_only_in_container()
+    print("ok  test_reviewer_env_agy_forwards_loopback_oauth_proxy_only_in_container")
     test_review_guard_policy()
     print("ok  test_review_guard_policy")
     test_stage_guard_cleans_up_and_runs_as_hook()
