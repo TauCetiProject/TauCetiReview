@@ -61,6 +61,9 @@ def main():
         "You've hit your session limit · resets 9:30pm (UTC)": "quota_exhausted",
         "You've hit your weekly limit · resets 3am (UTC)": "quota_exhausted",
         "You've hit your monthly spend limit · raise it at claude.ai/settings/usage": "quota_exhausted",
+        # Claude Code 2.1.316's result text for the API's HTTP 400 credit refusal.
+        "Credit balance is too low": "credit_exhausted",
+        "Your credit balance is too low to access the Anthropic API.": "credit_exhausted",
     }
     for text, want in observed.items():
         got = review.error_kind(res(text=text))
@@ -80,6 +83,7 @@ def main():
         "the `/login` handler returns 401 on an expired token; the fix is wrong",
         "rate limit handling is wrong",
         "this diff would let a caller exceed your spend limit",
+        "the error path says the credit balance is too low",
         "unauthorized access is not checked",
     ):
         check(f"a clean-exit review is not an outage: {prose[:38]!r}",
