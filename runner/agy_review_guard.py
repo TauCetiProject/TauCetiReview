@@ -1,69 +1,70 @@
 #!/usr/bin/env python3
-"""PreToolUse read-only guard for `tauceti-review --reviewer agy`.
+"""PreToolUse hook and kernel read-only sandbox launcher for `tauceti-review --reviewer agy`.
 
-Imported directly by runner/reviewers.py AND staged into <cwd>/.agents/review_guard.py
-for Antigravity's PreToolUse hook, keeping one single validation policy in both places.
-Runs as a script (stdlib only), taking the resolved workspace root on sys.argv[1].
+Imported directly by runner/reviewers.py AND staged into a private temp dir (never <cwd>) for
+Antigravity's PreToolUse hook, matching `codex exec -s read-only` + `inherit=none`:
+- Hook mode rewrites each `run_command` via PreToolUse `overwrite` to exec `--exec <root> -- <cmd>`.
+- Launcher mode strips environment secrets, locks `<workspace>` read-only with no `$HOME`/`/etc/bubble`
+  or `/proc` access (Linux Landlock / macOS Seatbelt), blocks all sockets (seccomp-BPF / Seatbelt),
+  and fails closed if OS sandboxing is unavailable.
 """
 
+import ctypes
+import errno
 import json
 import os
-import re
+import platform
 import shlex
+import stat
+import struct
 import sys
 
-
 _ALLOWED_TOOLS = frozenset({"read_file", "run_command"})
-_ALLOWED_CMDS = frozenset({
-    "cat", "file", "find", "git", "grep", "head", "ls", "rg", "sort", "stat", "tail", "tree", "wc",
-})
-_FILE_ARG_CMDS = frozenset({"cat", "file", "head", "ls", "sort", "stat", "tail", "tree", "wc"})
-_VALUE_OPTIONS = {
-    "cat": frozenset(),
-    "file": frozenset({"-m", "--magic-file", "-F", "--separator"}),
-    "find": frozenset(),
-    "git_global": frozenset({"-C"}),
-    "grep": frozenset({"-e", "--regexp", "-m", "--max-count", "-A", "--after-context",
-                       "-B", "--before-context", "-C", "--context", "--include", "--exclude",
-                       "--exclude-dir", "--label", "--color", "--colour", "--binary-files", "-d", "--directories"}),
-    "head": frozenset({"-n", "--lines", "-c", "--bytes"}),
-    "ls": frozenset({"-I", "--ignore", "-w", "--width", "--color", "--time-style", "--sort"}),
-    "rg": frozenset({"-e", "--regexp", "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not",
-                     "-m", "--max-count", "-A", "--after-context", "-B", "--before-context",
-                     "-C", "--context", "-M", "--max-columns", "-j", "--threads", "--max-depth",
-                     "--sort", "--sortr", "--color", "--engine"}),
-    "sort": frozenset({"-k", "--key", "-t", "--field-separator", "-S", "--buffer-size"}),
-    "stat": frozenset({"-c", "--format", "--printf"}),
-    "tail": frozenset({"-n", "--lines", "-c", "--bytes"}),
-    "tree": frozenset({"-L", "-P", "-I", "--charset"}),
-    "wc": frozenset(),
+
+# Linux Landlock & prctl constants (syscall numbers identical on x86_64 and aarch64).
+_SYS_LANDLOCK_CREATE_RULESET = 444
+_SYS_LANDLOCK_ADD_RULE = 445
+_SYS_LANDLOCK_RESTRICT_SELF = 446
+_PR_SET_NO_NEW_PRIVS = 38
+_PR_SET_SECCOMP = 22
+_SECCOMP_MODE_FILTER = 2
+
+_LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
+_LANDLOCK_RULE_PATH_BENEATH = 1
+
+_FS_EXECUTE = 1 << 0
+_FS_WRITE_FILE = 1 << 1
+_FS_READ_FILE = 1 << 2
+_FS_READ_DIR = 1 << 3
+_FS_ALL_V1 = (1 << 13) - 1
+_FS_REFER = 1 << 13
+_FS_TRUNCATE = 1 << 14
+_FS_IOCTL_DEV = 1 << 15
+_NET_BIND_TCP = 1 << 0
+_NET_CONNECT_TCP = 1 << 1
+_SCOPE_ABSTRACT_UNIX = 1 << 0
+_SCOPE_SIGNAL = 1 << 1
+
+# Seccomp classic BPF constants.
+_BPF_LD, _BPF_W, _BPF_ABS = 0x00, 0x00, 0x20
+_BPF_JMP, _BPF_JEQ, _BPF_JGE, _BPF_K = 0x05, 0x10, 0x30, 0x00
+_BPF_RET = 0x06
+_SECCOMP_RET_KILL_PROCESS = 0x80000000
+_SECCOMP_RET_ERRNO = 0x00050000
+_SECCOMP_RET_ALLOW = 0x7FFF0000
+
+_SECCOMP_ARCH = {
+    # (audit_arch, deny_x32_ge, (socket, connect, sendto, sendmsg, bind, listen, socketpair, sendmmsg, io_uring_setup))
+    "x86_64": (0xC000003E, 0x40000000, (41, 42, 44, 46, 49, 50, 53, 307, 425)),
+    "aarch64": (0xC00000B7, None, (198, 203, 206, 211, 200, 201, 199, 269, 425)),
 }
-_GIT_SUBCOMMANDS = frozenset({"diff", "grep", "log", "ls-files", "merge-base", "rev-parse", "show", "status"})
-_GIT_FORBIDDEN_GLOBAL = frozenset({
-    "-c", "--config-env", "--exec-path", "--git-dir", "--work-tree", "--namespace",
-    "--super-prefix", "--upload-pack", "--bare", "-p", "--paginate",
-})
-_GIT_FORBIDDEN_SUB = frozenset({
-    "--ext-diff", "--textconv", "--output", "--no-index", "--exec-path", "--git-dir", "--work-tree",
-})
-_FIND_FORBIDDEN = frozenset({
-    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
-})
-_RG_FORBIDDEN = frozenset({"--pre", "--pre-glob", "--files-from"})
-_SORT_FORBIDDEN = frozenset({"-o", "--output", "--compress-program", "--files0-from"})
-_SHELL_UNQUOTED_FORBIDDEN = set(";|&><()`")
-_SAFE_VAR_CHARS = re.compile(r"^[A-Za-z0-9_({*@?#!-]")
 
 
-def _contains_parent_ref(raw: str) -> bool:
-    return ".." in raw.replace("\\", "/").split("/")
+class _SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
 
 
-def _looks_like_path_escape(raw: str) -> bool:
-    return raw.startswith(("/", "~")) or _contains_parent_ref(raw)
-
-
-def _inside_workspace(raw_path: str, real_root: str) -> tuple[bool, str]:
+def _inside_workspace(raw_path: object, real_root: str) -> tuple[bool, str]:
     if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
         return False, "empty or invalid path"
     if raw_path.startswith("~"):
@@ -73,316 +74,242 @@ def _inside_workspace(raw_path: str, real_root: str) -> tuple[bool, str]:
         resolved = os.path.realpath(candidate)
         if os.path.commonpath([resolved, real_root]) != real_root:
             return False, f"path escapes workspace: {raw_path!r}"
-        agents_dir = os.path.join(real_root, ".agents")
-        if os.path.commonpath([resolved, agents_dir]) == agents_dir:
-            return False, f"access to .agents guard directory is denied: {raw_path!r}"
     except (OSError, ValueError) as e:
         return False, f"unresolvable path {raw_path!r}: {e}"
     return True, resolved
 
 
-def _check_shell_syntax(cmd: str) -> str | None:
-    if "\n" in cmd or "\r" in cmd or "\x00" in cmd:
-        return "command must be a single line with no NUL or newline characters"
-    in_single = False
-    in_double = False
-    escaped = False
-    n = len(cmd)
-    for i, ch in enumerate(cmd):
-        if escaped:
-            escaped = False
-            continue
-        if in_single:
-            if ch == "'":
-                in_single = False
-            continue
-        if ch == "\\":
-            escaped = True
-            continue
-        if in_double:
-            if ch == '"':
-                in_double = False
-            elif ch == "`":
-                return "command substitution is not allowed"
-            elif ch == "$" and i + 1 < n and _SAFE_VAR_CHARS.match(cmd[i + 1]):
-                return "variable or command expansion is not allowed outside single quotes"
-            continue
-        if ch == "'":
-            in_single = True
-        elif ch == '"':
-            in_double = True
-        elif ch in _SHELL_UNQUOTED_FORBIDDEN:
-            return f"shell operator {ch!r} is not allowed in read-only review mode"
-        elif ch == "$":
-            return "unquoted '$' expansion is not allowed in read-only review mode"
-    if escaped or in_single or in_double:
-        return "unterminated quote or escape in command"
-    return None
-
-
-def _check_grep_like(prog: str, rest: list[str], real_root: str) -> tuple[bool, str]:
-    value_opts = _VALUE_OPTIONS[prog]
-    has_explicit_pattern = False
-    expect_val_for = None
-    after_double_dash = False
-    positionals = []
-    search_files_mode = prog == "rg" and "--files" in rest
-
-    for tok in rest:
-        if expect_val_for is not None:
-            if _looks_like_path_escape(tok):
-                ok, reason = _inside_workspace(tok, real_root)
-                if not ok:
-                    return False, reason
-            if expect_val_for in ("-e", "--regexp"):
-                has_explicit_pattern = True
-            expect_val_for = None
-            continue
-        if after_double_dash:
-            positionals.append(tok)
-            continue
-        if tok == "--":
-            after_double_dash = True
-            continue
-        if tok.startswith("--"):
-            opt = tok.split("=", 1)[0]
-            if prog == "rg" and opt in _RG_FORBIDDEN:
-                return False, f"forbidden rg flag: {opt}"
-            if opt == "--file":
-                return False, f"forbidden {prog} pattern-file flag: --file"
-            if "=" in tok:
-                _, val = tok.split("=", 1)
-                if opt == "--regexp":
-                    has_explicit_pattern = True
-                if _looks_like_path_escape(val):
-                    ok, reason = _inside_workspace(val, real_root)
-                    if not ok:
-                        return False, reason
-            elif opt in value_opts:
-                expect_val_for = opt
-            continue
-        if tok.startswith("-") and tok != "-":
-            flags = tok[1:]
-            if "f" in flags:
-                return False, f"forbidden {prog} pattern-file flag: -f"
-            if "e" in flags:
-                has_explicit_pattern = True
-                # If anything follows -e in the same token, it is the pattern; else next arg is pattern.
-                if flags.endswith("e"):
-                    expect_val_for = "-e"
-                continue
-            if len(flags) >= 2 and f"-{flags[0]}" in value_opts and flags[0] in ("m", "A", "B", "C", "g", "t", "T", "M", "j"):
-                val = flags[1:]
-                if _looks_like_path_escape(val):
-                    ok, reason = _inside_workspace(val, real_root)
-                    if not ok:
-                        return False, reason
-                continue
-            if f"-{flags[-1]}" in value_opts:
-                expect_val_for = f"-{flags[-1]}"
-            continue
-        positionals.append(tok)
-
-    if expect_val_for is not None:
-        return False, f"missing argument for {expect_val_for}"
-    path_args = positionals if (has_explicit_pattern or search_files_mode) else positionals[1:]
-    for p in path_args:
-        ok, reason = _inside_workspace(p, real_root)
-        if not ok:
-            return False, reason
-    if not has_explicit_pattern and not search_files_mode and positionals:
-        # Even the pattern token must not smuggle a path-like flag check or be omitted; handled above.
-        pass
-    return True, ""
-
-
-def _check_git(rest: list[str], real_root: str) -> tuple[bool, str]:
-    i = 0
-    while i < len(rest):
-        tok = rest[i]
-        if tok == "-C":
-            if i + 1 >= len(rest):
-                return False, "git -C requires a directory argument"
-            ok, reason = _inside_workspace(rest[i + 1], real_root)
-            if not ok:
-                return False, reason
-            i += 2
-            continue
-        if tok in ("--no-pager", "-P", "--literal-pathspecs"):
-            i += 1
-            continue
-        if tok.startswith("-"):
-            opt = tok.split("=", 1)[0]
-            if opt in _GIT_FORBIDDEN_GLOBAL or tok.startswith("-c") or tok.startswith("-C"):
-                return False, f"forbidden git global option: {tok}"
-            return False, f"unsupported git global option: {tok}"
-        break
-    if i >= len(rest):
-        return False, "missing git subcommand"
-    sub = rest[i]
-    if sub not in _GIT_SUBCOMMANDS:
-        return False, f"git subcommand {sub!r} is not allowed in read-only review mode"
-    sub_args = rest[i + 1:]
-
-    if sub == "grep":
-        return _check_grep_like("grep", sub_args, real_root)
-
-    after_double_dash = False
-    for tok in sub_args:
-        if after_double_dash:
-            ok, reason = _inside_workspace(tok, real_root)
-            if not ok:
-                return False, reason
-            continue
-        if tok == "--":
-            after_double_dash = True
-            continue
-        if tok.startswith("-"):
-            opt = tok.split("=", 1)[0]
-            if opt in _GIT_FORBIDDEN_SUB or tok.startswith("-O"):
-                return False, f"forbidden git {sub} flag: {tok}"
-            if "=" in tok:
-                _, val = tok.split("=", 1)
-                if _looks_like_path_escape(val):
-                    ok, reason = _inside_workspace(val, real_root)
-                    if not ok:
-                        return False, reason
-            continue
-        if _looks_like_path_escape(tok) or tok == ".agents" or tok.startswith(".agents/"):
-            ok, reason = _inside_workspace(tok, real_root)
-            if not ok:
-                return False, reason
-    return True, ""
-
-
-def _check_find(rest: list[str], real_root: str) -> tuple[bool, str]:
-    in_expr = False
-    for tok in rest:
-        if not in_expr and (tok.startswith("-") or tok in ("(", ")", "!", ",")):
-            in_expr = True
-        if not in_expr:
-            ok, reason = _inside_workspace(tok, real_root)
-            if not ok:
-                return False, reason
-            continue
-        if tok.lower() in _FIND_FORBIDDEN:
-            return False, f"forbidden find action: {tok}"
-        if _looks_like_path_escape(tok):
-            ok, reason = _inside_workspace(tok, real_root)
-            if not ok:
-                return False, reason
-    return True, ""
-
-
-def _check_file_cmd(prog: str, rest: list[str], real_root: str) -> tuple[bool, str]:
-    value_opts = _VALUE_OPTIONS[prog]
-    expect_val = False
-    after_double_dash = False
-    for tok in rest:
-        if expect_val:
-            if _looks_like_path_escape(tok):
-                ok, reason = _inside_workspace(tok, real_root)
-                if not ok:
-                    return False, reason
-            expect_val = False
-            continue
-        if after_double_dash:
-            ok, reason = _inside_workspace(tok, real_root)
-            if not ok:
-                return False, reason
-            continue
-        if tok == "--":
-            after_double_dash = True
-            continue
-        if tok.startswith("--"):
-            opt = tok.split("=", 1)[0]
-            if prog == "sort" and opt in _SORT_FORBIDDEN:
-                return False, f"forbidden sort option: {opt}"
-            if "=" in tok:
-                _, val = tok.split("=", 1)
-                if _looks_like_path_escape(val):
-                    ok, reason = _inside_workspace(val, real_root)
-                    if not ok:
-                        return False, reason
-            elif opt in value_opts:
-                expect_val = True
-            continue
-        if tok.startswith("-") and tok != "-":
-            flags = tok[1:]
-            if prog == "sort" and "o" in flags:
-                return False, f"forbidden sort option: {tok}"
-            if len(flags) == 1 and tok in value_opts:
-                expect_val = True
-            elif f"-{flags[0]}" in value_opts and len(flags) > 1:
-                val = flags[1:]
-                if _looks_like_path_escape(val):
-                    ok, reason = _inside_workspace(val, real_root)
-                    if not ok:
-                        return False, reason
-            continue
-        if tok == "-" and prog in ("cat", "head", "tail", "wc", "sort"):
-            continue
-        ok, reason = _inside_workspace(tok, real_root)
-        if not ok:
-            return False, reason
-    if expect_val:
-        return False, f"{prog}: missing option argument"
-    return True, ""
-
-
-def decide(payload: object, workspace_root: str) -> tuple[bool, str]:
-    """Return `(allowed, reason)` for one Antigravity `PreToolUse` payload."""
+def decide(
+    payload: object,
+    workspace_root: str,
+    *,
+    launcher_path: str | None = None,
+) -> tuple[bool, str, dict | None]:
+    """Return `(allowed, reason, overwrite)` for one Antigravity `PreToolUse` payload."""
     if not isinstance(payload, dict):
-        return False, "invalid PreToolUse payload"
+        return False, "invalid PreToolUse payload", None
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
-        return False, "missing toolCall in PreToolUse payload"
+        return False, "missing toolCall in PreToolUse payload", None
     name = tool_call.get("name")
     args = tool_call.get("args")
     if args is None:
         args = {}
     if not isinstance(args, dict):
-        return False, "invalid toolCall.args"
+        return False, "invalid toolCall.args", None
     if name not in _ALLOWED_TOOLS:
-        return False, f"tool {name!r} is disabled in read-only review mode"
+        return False, f"tool {name!r} is disabled in read-only review mode", None
 
     real_root = os.path.realpath(workspace_root)
     if name == "read_file":
         raw = args.get("Path") if "Path" in args else (args.get("path") if "path" in args else args.get("file_path"))
         ok, reason = _inside_workspace(raw, real_root)
-        return (True, "") if ok else (False, reason)
+        return (True, "", None) if ok else (False, reason, None)
 
     if args.get("BypassSandbox"):
-        return False, "BypassSandbox is forbidden in read-only review mode"
+        return False, "BypassSandbox is forbidden in read-only review mode", None
     if args.get("IsDaemon"):
-        return False, "IsDaemon is forbidden in read-only review mode"
+        return False, "IsDaemon is forbidden in read-only review mode", None
     cmd = args.get("CommandLine")
-    if not isinstance(cmd, str) or not cmd.strip():
-        return False, "empty CommandLine"
-    syntax_err = _check_shell_syntax(cmd)
-    if syntax_err:
-        return False, syntax_err
+    if not isinstance(cmd, str) or not cmd.strip() or "\x00" in cmd:
+        return False, "empty or invalid CommandLine", None
+
+    launcher = os.path.realpath(launcher_path or __file__)
+    wrapped = shlex.join([sys.executable, launcher, "--exec", real_root, "--", cmd])
+    return True, "", {"CommandLine": wrapped}
+
+
+def _clean_exec_env() -> dict[str, str]:
+    default_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" if sys.platform == "darwin" else "/usr/local/bin:/usr/bin:/bin"
+    return {
+        "PATH": default_path,
+        "LC_ALL": "C.UTF-8",
+        "TERM": "dumb",
+        "NO_COLOR": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
+def _apply_linux_landlock(libc: ctypes.CDLL, real_root: str) -> None:
+    abi = libc.syscall(_SYS_LANDLOCK_CREATE_RULESET, None, 0, _LANDLOCK_CREATE_RULESET_VERSION)
+    if abi < 1:
+        raise RuntimeError(f"Landlock unavailable (abi={abi}, errno={ctypes.get_errno()})")
+
+    fs_all = _FS_ALL_V1
+    if abi >= 2:
+        fs_all |= _FS_REFER
+    if abi >= 3:
+        fs_all |= _FS_TRUNCATE
+    if abi >= 5:
+        fs_all |= _FS_IOCTL_DEV
+    net_all = (_NET_BIND_TCP | _NET_CONNECT_TCP) if abi >= 4 else 0
+    scope_all = (_SCOPE_ABSTRACT_UNIX | _SCOPE_SIGNAL) if abi >= 6 else 0
+
+    if abi < 4:
+        attr_bytes = struct.pack("<Q", fs_all)
+    elif abi < 6:
+        attr_bytes = struct.pack("<QQ", fs_all, net_all)
+    else:
+        attr_bytes = struct.pack("<QQQ", fs_all, net_all, scope_all)
+    attr_buf = ctypes.create_string_buffer(attr_bytes)
+
+    rs_fd = libc.syscall(_SYS_LANDLOCK_CREATE_RULESET, attr_buf, ctypes.c_size_t(len(attr_bytes)), 0)
+    if rs_fd < 0:
+        raise RuntimeError(f"landlock_create_ruleset failed (errno={ctypes.get_errno()})")
+
+    ro_dir = _FS_READ_FILE | _FS_READ_DIR | _FS_EXECUTE
+    ro_file = _FS_READ_FILE | _FS_EXECUTE
+    ro_dev = _FS_READ_FILE
+    dev_null_access = _FS_READ_FILE | _FS_WRITE_FILE | (_FS_TRUNCATE if abi >= 3 else 0)
+
+    def add_path(path: str, access_dir: int, access_file: int) -> None:
+        if not os.path.exists(path):
+            return
+        fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+        try:
+            mode = os.fstat(fd).st_mode
+            access = access_dir if stat.S_ISDIR(mode) else access_file
+            pb = ctypes.create_string_buffer(struct.pack("<Qi", access, fd))
+            rc = libc.syscall(_SYS_LANDLOCK_ADD_RULE, rs_fd, _LANDLOCK_RULE_PATH_BENEATH, pb, 0)
+            if rc != 0:
+                raise RuntimeError(f"landlock_add_rule({path!r}) failed (errno={ctypes.get_errno()})")
+        finally:
+            os.close(fd)
+
     try:
-        tokens = shlex.split(cmd, posix=True)
-    except ValueError as e:
-        return False, f"could not parse CommandLine: {e}"
-    if not tokens:
-        return False, "empty CommandLine"
-    prog, rest = tokens[0], tokens[1:]
-    if "/" in prog or prog not in _ALLOWED_CMDS:
-        return False, f"command {prog!r} is not allowed in read-only review mode"
-    if prog in ("rg", "grep"):
-        return _check_grep_like(prog, rest, real_root)
-    if prog == "git":
-        return _check_git(rest, real_root)
-    if prog == "find":
-        return _check_find(rest, real_root)
-    if prog in _FILE_ARG_CMDS:
-        return _check_file_cmd(prog, rest, real_root)
-    return False, f"unsupported command {prog!r}"
+        # Workspace + toolchain binaries/libs only. Omit $HOME, /etc/bubble, /etc/profile.d, and /proc.
+        add_path(real_root, ro_dir, ro_file)
+        for p in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32"):
+            add_path(p, ro_dir, ro_file)
+        for p in (
+            "/etc/ld.so.cache",
+            "/etc/ld.so.preload",
+            "/etc/ld.so.conf",
+            "/etc/ld.so.conf.d",
+            "/etc/alternatives",
+            "/etc/localtime",
+            "/etc/magic",
+            "/etc/magic.mime",
+        ):
+            add_path(p, ro_dir, ro_file)
+        for p in ("/dev/zero", "/dev/urandom", "/dev/full"):
+            add_path(p, ro_dev, ro_dev)
+        if os.path.exists("/dev/null"):
+            st = os.lstat("/dev/null")
+            if not stat.S_ISCHR(st.st_mode):
+                raise RuntimeError("/dev/null is not a character device")
+            add_path("/dev/null", dev_null_access, dev_null_access)
+
+        if libc.syscall(_SYS_LANDLOCK_RESTRICT_SELF, rs_fd, 0) != 0:
+            raise RuntimeError(f"landlock_restrict_self failed (errno={ctypes.get_errno()})")
+    finally:
+        os.close(rs_fd)
+
+
+def _bpf(code: int, jt: int, jf: int, k: int) -> bytes:
+    return struct.pack("@HBBI", code, jt, jf, k)
+
+
+def _apply_linux_seccomp(libc: ctypes.CDLL) -> None:
+    mach = platform.machine().lower()
+    if mach not in _SECCOMP_ARCH:
+        raise RuntimeError(f"unsupported architecture for seccomp sandbox: {mach!r}")
+    audit_arch, x32_ge, deny_nrs = _SECCOMP_ARCH[mach]
+
+    # seccomp_data layout: offset 0 = nr (u32), offset 4 = arch (u32).
+    prog = [
+        _bpf(_BPF_LD | _BPF_W | _BPF_ABS, 0, 0, 4),
+        _bpf(_BPF_JMP | _BPF_JEQ | _BPF_K, 1, 0, audit_arch),
+        _bpf(_BPF_RET | _BPF_K, 0, 0, _SECCOMP_RET_KILL_PROCESS),
+        _bpf(_BPF_LD | _BPF_W | _BPF_ABS, 0, 0, 0),
+    ]
+    n = len(deny_nrs)
+    if x32_ge is not None:
+        # Reject x32 ABI syscalls (0x40000000+) so deny checks cannot be bypassed via bitmask.
+        prog.append(_bpf(_BPF_JMP | _BPF_JGE | _BPF_K, n + 1, 0, x32_ge))
+    for idx, nr in enumerate(deny_nrs):
+        # Jump to EPERM return (index after the ALLOW instruction).
+        prog.append(_bpf(_BPF_JMP | _BPF_JEQ | _BPF_K, n - idx, 0, nr))
+    prog.append(_bpf(_BPF_RET | _BPF_K, 0, 0, _SECCOMP_RET_ALLOW))
+    prog.append(_bpf(_BPF_RET | _BPF_K, 0, 0, _SECCOMP_RET_ERRNO | errno.EPERM))
+    if x32_ge is not None:
+        prog.append(_bpf(_BPF_RET | _BPF_K, 0, 0, _SECCOMP_RET_KILL_PROCESS))
+
+    buf = ctypes.create_string_buffer(b"".join(prog))
+    fprog = _SockFprog(len(prog), ctypes.addressof(buf))
+    if libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, ctypes.byref(fprog), 0, 0) != 0:
+        raise RuntimeError(f"PR_SET_SECCOMP failed (errno={ctypes.get_errno()})")
+
+
+def _darwin_seatbelt_profile(real_root: str) -> str:
+    if any(ord(c) < 32 or c in ('"', "\\") for c in real_root):
+        raise ValueError(f"unsafe workspace path for Seatbelt profile: {real_root!r}")
+    ro_subpaths = [
+        real_root,
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/System",
+        "/Library/Apple",
+        "/opt/homebrew",
+        "/usr/local",
+    ]
+    subpath_rules = " ".join(f'(subpath "{p}")' for p in ro_subpaths if os.path.exists(p))
+    return (
+        "(version 1)"
+        "(deny default)"
+        "(allow process-exec process-fork signal (target self))"
+        "(allow sysctl-read)"
+        "(allow file-read-metadata)"
+        f"(allow file-read* {subpath_rules} "
+        '(literal "/dev/null") (literal "/dev/zero") (literal "/dev/urandom"))'
+        '(allow file-write* (literal "/dev/null"))'
+    )
+
+
+def _exec_sandboxed(workspace_root: str, cmd: str) -> int:
+    real_root = os.path.realpath(workspace_root)
+    if not os.path.isdir(real_root):
+        print(f"agy_review_guard: invalid workspace root {workspace_root!r}", file=sys.stderr)
+        return 126
+    clean_env = _clean_exec_env()
+
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            libc.syscall.restype = ctypes.c_long
+            if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+                raise RuntimeError(f"PR_SET_NO_NEW_PRIVS failed (errno={ctypes.get_errno()})")
+            _apply_linux_landlock(libc, real_root)
+            _apply_linux_seccomp(libc)
+        except Exception as e:
+            print(f"agy_review_guard: kernel read-only sandbox unavailable: {e}", file=sys.stderr)
+            return 126
+        os.chdir(real_root)
+        os.execvpe("/bin/sh", ["/bin/sh", "-c", cmd], clean_env)
+
+    if sys.platform == "darwin":
+        if not os.path.isfile("/usr/bin/sandbox-exec"):
+            print("agy_review_guard: /usr/bin/sandbox-exec unavailable", file=sys.stderr)
+            return 126
+        try:
+            profile = _darwin_seatbelt_profile(real_root)
+        except Exception as e:
+            print(f"agy_review_guard: Seatbelt profile error: {e}", file=sys.stderr)
+            return 126
+        os.chdir(real_root)
+        os.execvpe("/usr/bin/sandbox-exec", ["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", cmd], clean_env)
+
+    print(f"agy_review_guard: unsupported platform {sys.platform!r}", file=sys.stderr)
+    return 126
 
 
 def main() -> int:
+    if len(sys.argv) >= 5 and sys.argv[1] == "--exec" and sys.argv[3] == "--":
+        return _exec_sandboxed(sys.argv[2], sys.argv[4])
+
     if len(sys.argv) < 2:
         print(json.dumps({"decision": "deny", "reason": "missing workspace root argument"}))
         return 0
@@ -391,9 +318,13 @@ def main() -> int:
     except Exception as e:
         print(json.dumps({"decision": "deny", "reason": f"malformed PreToolUse JSON: {e}"}))
         return 0
-    ok, reason = decide(payload, sys.argv[1])
+    launcher = sys.argv[2] if len(sys.argv) > 2 else os.path.realpath(__file__)
+    ok, reason, overwrite = decide(payload, sys.argv[1], launcher_path=launcher)
     if ok:
-        print(json.dumps({"decision": "allow"}))
+        resp: dict[str, object] = {"decision": "allow"}
+        if overwrite:
+            resp["overwrite"] = overwrite
+        print(json.dumps(resp))
     else:
         print(json.dumps({"decision": "deny", "reason": reason}))
     return 0

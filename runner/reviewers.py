@@ -285,14 +285,17 @@ def reviewer_env(provider, keys, subscription=False):
     elif provider == "agy":
         # Antigravity is subscription-backed (explicit-only). Copy only its minimal login
         # state into the throwaway HOME so no personal GEMINI.md / AGENTS.md / skills / plugins
-        # or conversations leak into the review, falling back to real HOME only for non-file
-        # credential stores.
+        # or conversations leak into the review, failing closed if no file-based login exists.
         if subscription:
             src_dir = _agy_auth_dir()
             if (src_dir / "antigravity-oauth-token").is_file() or (src_dir / "jetski_state.pbtxt").is_file():
                 _copy_agy_auth(src_dir, _agy_auth_dir(home))
             else:
-                env["HOME"] = str(_agy_source_home())
+                cleanup_rev_home(home)
+                raise ValueError(
+                    f"no file-based Antigravity login found under {src_dir} "
+                    "(sign in with `agy` or set $TAUCETI_AGY_HOME)"
+                )
         if _agy_disable_inner_sandbox():
             env["TAUCETI_AGY_DISABLE_INNER_SANDBOX"] = "1"
             proxy_url = _agy_oauth_proxy_url()
@@ -844,13 +847,9 @@ tools:
 ---
 
 You are conducting a strictly read-only code review in the current workspace.
-Inspect files with `read_file` and single read-only commands (`rg`, `grep`, `ls`,
-`find`, `wc`, `head`, `tail`, `cat`, `stat`, `file`, `tree`, `sort`, `git diff`,
-`git log`, `git show`, `git status`, `git ls-files`, `git rev-parse`,
-`git merge-base`, `git grep`). Do not use shell pipes (`|`), chains (`&&`, `;`),
-redirections, or subshells; use bounded single commands such as `rg -m 50` or
-`head -n 50` instead. Never attempt writes, network requests, or paths outside
-the workspace.
+Inspect files with `read_file` and read-only commands via `run_command` (for example
+`rg`, `ls`, `find`, `head`, `tail`, `wc`, `cat`). Never attempt writes, network
+requests, or paths outside the workspace.
 """
 
 _AGY_REVIEW_SETTINGS = {
@@ -860,28 +859,7 @@ _AGY_REVIEW_SETTINGS = {
     "allowNonWorkspaceAccess": False,
     "disableSlashCommands": True,
     "permissions": {
-        "allow": [
-            "command(rg)",
-            "command(grep)",
-            "command(ls)",
-            "command(find)",
-            "command(wc)",
-            "command(head)",
-            "command(tail)",
-            "command(cat)",
-            "command(stat)",
-            "command(file)",
-            "command(tree)",
-            "command(sort)",
-            "command(git diff)",
-            "command(git log)",
-            "command(git show)",
-            "command(git status)",
-            "command(git ls-files)",
-            "command(git rev-parse)",
-            "command(git merge-base)",
-            "command(git grep)",
-        ],
+        "allow": [],
         "deny": [
             "write_file(*)",
             "read_url(*)",
@@ -1023,35 +1001,46 @@ def _agy_tool_trace(stream_lines, root):
     return trace, meta, result_obj, session_id
 
 
+_AGY_WORKSPACE_CUSTOMIZATION_DIRS = (".agents", ".agent", "_agents", "_agent")
+
+
 @contextmanager
-def _stage_agy_review_guard(cwd, *, disable_inner_sandbox=False):
-    """Stage the custom read-only agent, PreToolUse guard hook, and session settings file."""
+def _stage_agy_review_guard(cwd, rev_home, *, disable_inner_sandbox=False):
+    """Stage the custom agent & hooks in throwaway HOME and the sandbox launcher in /tmp."""
+    if not rev_home:
+        raise ValueError("agy reviewer requires an isolated HOME for agent and hook staging")
     root = pathlib.Path(cwd or ".").resolve()
+    for name in _AGY_WORKSPACE_CUSTOMIZATION_DIRS:
+        if os.path.lexists(root / name):
+            raise ValueError(f"refusing agy review in workspace with existing customization path {name!r}")
     real_root = str(root)
-    agents_dir = root / ".agents"
-    agents_sub = agents_dir / "agents"
+    home_root = pathlib.Path(rev_home)
+    gemini_dir = home_root / ".gemini"
+    cfg_dir = gemini_dir / "config"
+    agents_sub = cfg_dir / "agents"
     agent_path = agents_sub / "tauceti-reviewer.md"
-    guard_path = agents_dir / "review_guard.py"
-    hooks_path = agents_dir / "hooks.json"
+    hooks_path = cfg_dir / "hooks.json"
 
     created_dirs = []
-    backups = []
+    # Stage guard/launcher and settings in a private /tmp dir (never <cwd> or $HOME) so `agy --sandbox`
+    # can still execute the wrapper when $HOME is hidden by the inner sandbox.
     settings_dir = pathlib.Path(tempfile.mkdtemp(prefix="tauceti-agy-settings-"))
+    os.chmod(settings_dir, 0o700)
+    guard_path = settings_dir / "review_guard.py"
     settings_path = settings_dir / "settings.json"
+    staged_paths = []
     try:
-        for d in (agents_dir, agents_sub):
+        for d in (gemini_dir, cfg_dir, agents_sub):
             if not d.exists():
-                d.mkdir(parents=True, exist_ok=True)
+                d.mkdir(mode=0o700, exist_ok=True)
                 created_dirs.append(d)
-        for p in (agent_path, guard_path, hooks_path):
-            if p.exists():
-                backups.append((p, p.read_bytes(), p.stat().st_mode & 0o777))
-            else:
-                backups.append((p, None, None))
         agent_path.write_text(_AGY_REVIEW_AGENT_MD, encoding="utf-8")
+        staged_paths.append(agent_path)
         guard_src = pathlib.Path(__file__).resolve().with_name("agy_review_guard.py")
         guard_path.write_bytes(guard_src.read_bytes())
-        guard_path.chmod(0o700)
+        guard_path.chmod(0o500)
+        # Verified empirically against `agy`: PreToolUse hooks fail closed (blocking the tool call)
+        # on timeout, non-zero exit/crash, and malformed JSON even under "always-proceed".
         hooks_payload = {
             "tauceti-review-guard": {
                 "PreToolUse": [
@@ -1060,7 +1049,7 @@ def _stage_agy_review_guard(cwd, *, disable_inner_sandbox=False):
                         "hooks": [
                             {
                                 "type": "command",
-                                "command": shlex.join([sys.executable, str(guard_path), real_root]),
+                                "command": shlex.join([sys.executable, str(guard_path), real_root, str(guard_path)]),
                                 "timeout": 10,
                             }
                         ],
@@ -1069,19 +1058,15 @@ def _stage_agy_review_guard(cwd, *, disable_inner_sandbox=False):
             }
         }
         hooks_path.write_text(json.dumps(hooks_payload, indent=2) + "\n", encoding="utf-8")
+        staged_paths.append(hooks_path)
         settings_path.write_text(
             json.dumps(_agy_review_settings(disable_inner_sandbox)), encoding="utf-8"
         )
         yield str(settings_path)
     finally:
-        for p, prev_bytes, prev_mode in backups:
+        for p in staged_paths:
             try:
-                if prev_bytes is None:
-                    p.unlink(missing_ok=True)
-                else:
-                    p.write_bytes(prev_bytes)
-                    if prev_mode is not None:
-                        p.chmod(prev_mode)
+                p.unlink(missing_ok=True)
             except OSError:
                 pass
         for d in reversed(created_dirs):
@@ -1093,10 +1078,11 @@ def _stage_agy_review_guard(cwd, *, disable_inner_sandbox=False):
 
 
 def run_agy(prompt, cwd, model, env):
-    """Run one exact Antigravity model with read-only tools and PreToolUse enforcement."""
+    """Run one exact Antigravity model with read-only tools and PreToolUse kernel sandbox."""
     model = exact_agy_model(model)
     disable_inner_sandbox = _agy_disable_inner_sandbox(env)
-    with _stage_agy_review_guard(cwd, disable_inner_sandbox=disable_inner_sandbox) as settings_path:
+    rev_home = (env or {}).get("HOME")
+    with _stage_agy_review_guard(cwd, rev_home, disable_inner_sandbox=disable_inner_sandbox) as settings_path:
         cmd = [
             "agy",
             "--input-format",

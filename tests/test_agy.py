@@ -3,6 +3,8 @@
 import json
 import os
 import pathlib
+import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -88,18 +90,20 @@ def test_reviewer_env_agy_copies_file_oauth_token_without_jetski_state():
                 reviewers.cleanup_rev_home(isolated)
 
 
-def test_reviewer_env_agy_fallback_when_login_file_absent():
+def test_reviewer_env_agy_fails_closed_when_login_file_absent():
     with tempfile.TemporaryDirectory() as real_home, tempfile.TemporaryDirectory() as base_dir:
         with patch.dict(
             os.environ,
             {"PATH": os.environ.get("PATH", ""), "HOME": real_home},
             clear=True,
         ), patch.object(reviewers, "REV_HOME_BASE", base_dir):
-            rev_env, isolated = reviewers.reviewer_env("agy", {}, subscription=True)
             try:
-                assert rev_env["HOME"] == real_home
-            finally:
-                reviewers.cleanup_rev_home(isolated)
+                reviewers.reviewer_env("agy", {}, subscription=True)
+            except ValueError as e:
+                assert "no file-based Antigravity login found" in str(e)
+            else:
+                raise AssertionError("expected ValueError when no file-based agy login is present")
+            assert list(pathlib.Path(base_dir).iterdir()) == []
 
 
 def test_reviewer_env_agy_forwards_loopback_oauth_proxy_only_in_container():
@@ -148,86 +152,174 @@ def test_reviewer_env_agy_forwards_loopback_oauth_proxy_only_in_container():
 
 
 def test_review_guard_policy():
-    with tempfile.TemporaryDirectory() as root:
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
         root_p = pathlib.Path(root).resolve()
+        outside_p = pathlib.Path(outside).resolve()
         (root_p / "code").mkdir()
         (root_p / "code" / "Main.lean").write_text("theorem ok : True := trivial\n")
-        (root_p / ".agents").mkdir()
-        (root_p / ".agents" / "hooks.json").write_text("{}")
+        (outside_p / "secret.txt").write_text("TOP_SECRET\n")
+        (root_p / "code" / "escape_link").symlink_to(outside_p / "secret.txt")
+        launcher = str(root_p / "launcher.py")
 
         def check(tool, args):
-            return agy_review_guard.decide({"toolCall": {"name": tool, "args": args}}, str(root_p))
+            return agy_review_guard.decide(
+                {"toolCall": {"name": tool, "args": args}}, str(root_p), launcher_path=launcher
+            )
 
-        # Allowed read_file & single read-only commands inside workspace
-        assert check("read_file", {"Path": "code/Main.lean"})[0]
-        assert check("read_file", {"Path": str(root_p / "code" / "Main.lean")})[0]
-        assert check("run_command", {"CommandLine": "rg -n 'theorem ok' code"})[0]
-        assert check("run_command", {"CommandLine": "rg -e 'foo$' code"})[0]
-        assert check("run_command", {"CommandLine": "grep -rn 'trivial' code/Main.lean"})[0]
-        assert check("run_command", {"CommandLine": "find code -name '*.lean'"})[0]
-        assert check("run_command", {"CommandLine": "git diff main..HEAD -- code/Main.lean"})[0]
-        assert check("run_command", {"CommandLine": f"git -C {root_p} log -n 5 --oneline"})[0]
-        assert check("run_command", {"CommandLine": "ls -la code"})[0]
+        # Allowed read_file inside workspace
+        ok, _, ow = check("read_file", {"Path": "code/Main.lean"})
+        assert ok and ow is None
+        ok, _, ow = check("read_file", {"Path": str(root_p / "code" / "Main.lean")})
+        assert ok and ow is None
 
-        # Denied tools & escapes
+        # Allowed run_command always rewrites via launcher `--exec <root> -- <cmd>`
+        for cmd in (
+            "rg -n 'theorem ok' code",
+            "rg 'theorem' code | head -n 5",
+            "git grep -Osh foo code",
+            "tree -o out.txt code",
+        ):
+            ok, reason, ow = check("run_command", {"CommandLine": cmd})
+            assert ok, reason
+            assert ow == {
+                "CommandLine": shlex.join([sys.executable, launcher, "--exec", str(root_p), "--", cmd])
+            }
+
+        # Denied tools & path escapes
         assert not check("write_file", {"Path": "code/Main.lean", "Content": "x"})[0]
         assert not check("edit_file", {"Path": "code/Main.lean"})[0]
         assert not check("search_web", {"query": "secrets"})[0]
         assert not check("read_file", {"Path": "/etc/passwd"})[0]
         assert not check("read_file", {"Path": "../outside.txt"})[0]
-        assert not check("read_file", {"Path": ".agents/hooks.json"})[0]
+        assert not check("read_file", {"Path": "~/secret"})[0]
+        assert not check("read_file", {"Path": "code/escape_link"})[0]
 
-        # Denied command flags, operators, and escapes
+        # Denied command meta-flags or malformed payloads
         assert not check("run_command", {"CommandLine": "ls", "BypassSandbox": True})[0]
         assert not check("run_command", {"CommandLine": "ls", "IsDaemon": True})[0]
-        assert not check("run_command", {"CommandLine": "rg foo | cat"})[0]
-        assert not check("run_command", {"CommandLine": "ls && id"})[0]
-        assert not check("run_command", {"CommandLine": "cat code/Main.lean > out.txt"})[0]
-        assert not check("run_command", {"CommandLine": "ls $(id)"})[0]
-        assert not check("run_command", {"CommandLine": 'rg "a$(id)" code'})[0]
-        assert not check("run_command", {"CommandLine": 'cat "$HOME/.ssh/id_rsa"'})[0]
-        assert not check("run_command", {"CommandLine": "python3 -c 'print(1)'"})[0]
-        assert not check("run_command", {"CommandLine": "find code -exec rm {} +"})[0]
-        assert not check("run_command", {"CommandLine": "find code -delete"})[0]
-        assert not check("run_command", {"CommandLine": "rg --pre echo foo code"})[0]
-        assert not check("run_command", {"CommandLine": "rg -f /etc/passwd code"})[0]
-        assert not check("run_command", {"CommandLine": "grep -nf /etc/passwd foo"})[0]
-        assert not check("run_command", {"CommandLine": "sort -o out.txt code/Main.lean"})[0]
-        assert not check("run_command", {"CommandLine": "git -c core.pager=sh diff"})[0]
-        assert not check("run_command", {"CommandLine": "git commit -m x"})[0]
-        assert not check("run_command", {"CommandLine": "git push"})[0]
-        assert not check("run_command", {"CommandLine": "git diff --no-index /etc/passwd /etc/hosts"})[0]
-        assert not check("run_command", {"CommandLine": "cat /etc/passwd"})[0]
-        assert not check("run_command", {"CommandLine": "cat .agents/hooks.json"})[0]
+        assert not check("run_command", {"CommandLine": "   "})[0]
+        assert not check("run_command", {"CommandLine": "ls\x00id"})[0]
+
+
+def test_review_guard_kernel_sandbox_enforces_read_only_no_net_and_clean_env():
+    if not sys.platform.startswith("linux"):
+        return
+    guard = str(ROOT / "runner" / "agy_review_guard.py")
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
+        root_p = pathlib.Path(root).resolve()
+        outside_p = pathlib.Path(outside).resolve()
+        (root_p / "code").mkdir()
+        (root_p / "code" / "Main.lean").write_text("theorem ok : True := trivial\n-- second line\n")
+        secret = outside_p / "secret_oauth_token"
+        secret.write_text("SECRET_TOKEN_VALUE\n")
+        (root_p / "code" / "evil_link").symlink_to(secret)
+        tmp_probe = outside_p / "tmp_pwn"
+
+        dirty_env = dict(
+            os.environ,
+            GH_TOKEN="ghp_secret",
+            HTTPS_PROXY="http://127.0.0.1:9999",
+            ANTHROPIC_API_KEY="sk-secret",
+            HOME=str(outside_p),
+        )
+
+        def run_exec(shell_cmd):
+            return subprocess.run(
+                [sys.executable, guard, "--exec", str(root_p), "--", shell_cmd],
+                capture_output=True,
+                text=True,
+                env=dirty_env,
+            )
+
+        # Workspace reads, pipes, and /dev/null redirections work.
+        r = run_exec("head -n 1 code/Main.lean | wc -l && ls code >/dev/null")
+        assert r.returncode == 0 and r.stdout.strip() == "1", (r.returncode, r.stdout, r.stderr)
+
+        # Workspace writes/truncates and outside writes fail with EACCES.
+        for write_cmd in (
+            "touch code/pwn.txt",
+            "echo x >> code/Main.lean",
+            f"touch {shlex.quote(str(tmp_probe))}",
+        ):
+            rw = run_exec(write_cmd)
+            assert rw.returncode != 0, f"unexpected write success: {write_cmd}"
+        assert not (root_p / "code" / "pwn.txt").exists()
+        assert not tmp_probe.exists()
+        assert "x" not in (root_p / "code" / "Main.lean").read_text()
+
+        # Secrets outside workspace, symlink escapes, and parent /proc/<pid>/environ are unreadable.
+        for read_cmd in (
+            f"cat {shlex.quote(str(secret))}",
+            "cat code/evil_link",
+            f"cat /proc/{os.getpid()}/environ",
+        ):
+            rr = run_exec(read_cmd)
+            assert rr.returncode != 0 and "SECRET_TOKEN_VALUE" not in rr.stdout, (read_cmd, rr.returncode, rr.stdout)
+
+        # Environment secrets are stripped inside the sandbox.
+        renv = run_exec('printf "%s|%s|%s|%s" "${HOME:-}" "${GH_TOKEN:-}" "${HTTPS_PROXY:-}" "${ANTHROPIC_API_KEY:-}"')
+        assert renv.returncode == 0 and renv.stdout == "|||", (renv.returncode, renv.stdout, renv.stderr)
+
+        # All socket creation (TCP, UDP, Unix) fails at seccomp with EPERM.
+        py_sock = shlex.join([
+            sys.executable, "-c",
+            (
+                "import socket, sys\n"
+                "for f, t in ((socket.AF_INET, socket.SOCK_STREAM), "
+                "(socket.AF_INET, socket.SOCK_DGRAM), "
+                "(socket.AF_UNIX, socket.SOCK_STREAM)):\n"
+                "    try:\n"
+                "        socket.socket(f, t)\n"
+                "    except PermissionError:\n"
+                "        continue\n"
+                "    sys.exit(2)\n"
+            ),
+        ])
+        rs = run_exec(py_sock)
+        assert rs.returncode == 0, (rs.returncode, rs.stdout, rs.stderr)
 
 
 def test_stage_guard_cleans_up_and_runs_as_hook():
-    with tempfile.TemporaryDirectory() as root:
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as rev_home:
         root_p = pathlib.Path(root).resolve()
+        home_p = pathlib.Path(rev_home).resolve()
+        (root_p / "code").mkdir()
+        (root_p / "code" / "Foo.lean").write_text("-- ok\n")
         settings_holder = {}
         try:
-            with reviewers._stage_agy_review_guard(str(root_p)) as settings_path:
+            with reviewers._stage_agy_review_guard(str(root_p), str(home_p)) as settings_path:
                 settings_holder["path"] = pathlib.Path(settings_path)
                 assert settings_holder["path"].is_file()
-                guard_path = root_p / ".agents" / "review_guard.py"
-                hooks_path = root_p / ".agents" / "hooks.json"
-                agent_path = root_p / ".agents" / "agents" / "tauceti-reviewer.md"
+                guard_path = settings_holder["path"].with_name("review_guard.py")
+                hooks_path = home_p / ".gemini" / "config" / "hooks.json"
+                agent_path = home_p / ".gemini" / "config" / "agents" / "tauceti-reviewer.md"
                 assert guard_path.is_file()
                 assert hooks_path.is_file()
                 assert agent_path.is_file()
+                # Nothing is ever staged inside the reviewed workspace.
+                for dname in reviewers._AGY_WORKSPACE_CUSTOMIZATION_DIRS:
+                    assert not (root_p / dname).exists()
+
                 hooks = json.loads(hooks_path.read_text())
+                hook_cmd = shlex.split(hooks["tauceti-review-guard"]["PreToolUse"][0]["hooks"][0]["command"])
                 assert hooks["tauceti-review-guard"]["PreToolUse"][0]["matcher"] == "*"
+
                 r_allow = subprocess.run(
-                    [sys.executable, str(guard_path), str(root_p)],
+                    hook_cmd,
                     input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}),
                     text=True,
                     capture_output=True,
                     check=True,
                 )
-                assert json.loads(r_allow.stdout) == {"decision": "allow"}
+                allow_resp = json.loads(r_allow.stdout)
+                assert allow_resp["decision"] == "allow"
+                assert allow_resp["overwrite"]["CommandLine"] == shlex.join(
+                    [sys.executable, str(guard_path), "--exec", str(root_p), "--", "ls"]
+                )
+
                 r_deny = subprocess.run(
-                    [sys.executable, str(guard_path), str(root_p)],
-                    input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf ."}}}),
+                    hook_cmd,
+                    input=json.dumps({"toolCall": {"name": "read_file", "args": {"Path": "/etc/passwd"}}}),
                     text=True,
                     capture_output=True,
                     check=True,
@@ -236,13 +328,30 @@ def test_stage_guard_cleans_up_and_runs_as_hook():
                 raise RuntimeError("boom")
         except RuntimeError:
             pass
-        assert not (root_p / ".agents").exists()
+        assert not (home_p / ".gemini" / "config" / "hooks.json").exists()
+        assert not (home_p / ".gemini" / "config" / "agents" / "tauceti-reviewer.md").exists()
         assert not settings_holder["path"].exists()
+
+        # Refuses workspaces containing pre-existing customization directories or symlinks.
+        for bad_name in reviewers._AGY_WORKSPACE_CUSTOMIZATION_DIRS:
+            bad_path = root_p / bad_name
+            bad_path.mkdir()
+            try:
+                try:
+                    with reviewers._stage_agy_review_guard(str(root_p), str(home_p)):
+                        pass
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"expected refusal when {bad_name} exists in workspace")
+            finally:
+                bad_path.rmdir()
 
 
 def test_run_agy_and_tool_trace():
-    with tempfile.TemporaryDirectory() as root:
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as rev_home:
         root_p = pathlib.Path(root).resolve()
+        home_p = pathlib.Path(rev_home).resolve()
         (root_p / "code").mkdir()
         (root_p / "code" / "Foo.lean").write_text("-- foo\n")
         stream = "\n".join([
@@ -279,11 +388,13 @@ def test_run_agy_and_tool_trace():
             sfile = pathlib.Path(cmd[cmd.index("--settings") + 1])
             captured["settings_exists_during_run"] = sfile.is_file()
             captured["settings_json"] = json.loads(sfile.read_text())
-            captured["hooks_exist_during_run"] = (root_p / ".agents" / "hooks.json").is_file()
+            captured["hooks_exist_during_run"] = (home_p / ".gemini" / "config" / "hooks.json").is_file()
+            captured["agent_exists_during_run"] = (home_p / ".gemini" / "config" / "agents" / "tauceti-reviewer.md").is_file()
+            captured["cwd_agents_absent"] = not (root_p / ".agents").exists()
             return SimpleNamespace(returncode=0, stdout=stream, stderr="")
 
         with patch.object(reviewers, "sh", fake_sh):
-            out = reviewers.run_agy("REVIEW_PROMPT", str(root_p), pricing.AGY_MODEL, {"HOME": "/tmp/h"})
+            out = reviewers.run_agy("REVIEW_PROMPT", str(root_p), pricing.AGY_MODEL, {"HOME": str(home_p)})
 
         cmd = captured["cmd"]
         assert cmd[0] == "agy"
@@ -295,10 +406,13 @@ def test_run_agy_and_tool_trace():
         assert "--effort" not in cmd
         assert captured["settings_exists_during_run"]
         assert captured["hooks_exist_during_run"]
+        assert captured["agent_exists_during_run"]
+        assert captured["cwd_agents_absent"]
         assert captured["settings_json"]["toolPermission"] == "proceed-in-sandbox"
         assert captured["settings_json"]["enableTerminalSandbox"] is True
+        assert captured["settings_json"]["permissions"]["allow"] == []
         assert "unsandboxed(*)" in captured["settings_json"]["permissions"]["deny"]
-        assert not (root_p / ".agents").exists()
+        assert not (home_p / ".gemini" / "config" / "hooks.json").exists()
         assert json.loads(captured["stdin"]) == {
             "event": "user", "message": {"role": "user", "content": "REVIEW_PROMPT"},
         }
@@ -323,8 +437,9 @@ def test_run_agy_and_tool_trace():
 
 
 def test_run_agy_container_mode_relaxes_only_inner_sandbox():
-    with tempfile.TemporaryDirectory() as root:
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as rev_home:
         root_p = pathlib.Path(root).resolve()
+        home_p = pathlib.Path(rev_home).resolve()
         stream = json.dumps({"event": "result", "conversation_id": "c1", "result": {"status": "SUCCESS", "response": "ok"}})
         captured = {}
 
@@ -332,7 +447,7 @@ def test_run_agy_container_mode_relaxes_only_inner_sandbox():
             captured["cmd"] = cmd
             sfile = pathlib.Path(cmd[cmd.index("--settings") + 1])
             captured["settings"] = json.loads(sfile.read_text())
-            captured["hooks_exist"] = (root_p / ".agents" / "hooks.json").is_file()
+            captured["hooks_exist"] = (home_p / ".gemini" / "config" / "hooks.json").is_file()
             return SimpleNamespace(returncode=0, stdout=stream, stderr="")
 
         with patch.object(reviewers, "sh", fake_sh):
@@ -340,7 +455,7 @@ def test_run_agy_container_mode_relaxes_only_inner_sandbox():
                 "REVIEW_PROMPT",
                 str(root_p),
                 pricing.AGY_MODEL,
-                {"HOME": "/tmp/h", "TAUCETI_AGY_DISABLE_INNER_SANDBOX": "1"},
+                {"HOME": str(home_p), "TAUCETI_AGY_DISABLE_INNER_SANDBOX": "1"},
             )
 
         assert out["text"] == "ok"
@@ -354,10 +469,11 @@ def test_run_agy_container_mode_relaxes_only_inner_sandbox():
         assert s["toolPermission"] == "always-proceed"
         assert s["enableTerminalSandbox"] is False
         assert s["allowNonWorkspaceAccess"] is False
+        assert s["permissions"]["allow"] == []
         assert "unsandboxed(*)" not in s["permissions"]["deny"]
         for kept in ("write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"):
             assert kept in s["permissions"]["deny"]
-        assert not (root_p / ".agents").exists()
+        assert not (home_p / ".gemini" / "config" / "hooks.json").exists()
 
 
 def test_cli_agy_explicit_only_and_auth_gate():
@@ -447,12 +563,14 @@ if __name__ == "__main__":
     print("ok  test_reviewer_env_agy_copies_minimal_login_state")
     test_reviewer_env_agy_copies_file_oauth_token_without_jetski_state()
     print("ok  test_reviewer_env_agy_copies_file_oauth_token_without_jetski_state")
-    test_reviewer_env_agy_fallback_when_login_file_absent()
-    print("ok  test_reviewer_env_agy_fallback_when_login_file_absent")
+    test_reviewer_env_agy_fails_closed_when_login_file_absent()
+    print("ok  test_reviewer_env_agy_fails_closed_when_login_file_absent")
     test_reviewer_env_agy_forwards_loopback_oauth_proxy_only_in_container()
     print("ok  test_reviewer_env_agy_forwards_loopback_oauth_proxy_only_in_container")
     test_review_guard_policy()
     print("ok  test_review_guard_policy")
+    test_review_guard_kernel_sandbox_enforces_read_only_no_net_and_clean_env()
+    print("ok  test_review_guard_kernel_sandbox_enforces_read_only_no_net_and_clean_env")
     test_stage_guard_cleans_up_and_runs_as_hook()
     print("ok  test_stage_guard_cleans_up_and_runs_as_hook")
     test_run_agy_and_tool_trace()
