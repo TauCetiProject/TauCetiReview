@@ -676,7 +676,7 @@ def coordinate(repo, pr, head, avail):
         _ACTIVE_GIT_CLAIMS.append(claim)
         _install_claim_cleanup()
     elif claim is not None or review_source(repo).claim_required:
-        raise repository_diff.PreparationUnavailable("review claim namespace unreachable before inference")
+        raise repository_diff.PreparationUnavailable(f"review claim unavailable before inference (claim.sh rc={rc})")
     else:
         print("note: no Git review claim namespace; proceeding without coordination "
               "(a concurrent duplicate review is possible).", file=sys.stderr)
