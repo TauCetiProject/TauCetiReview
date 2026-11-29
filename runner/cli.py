@@ -324,7 +324,6 @@ def prepare_review_source(repo, head, merge_base, work, number=None):
         return _prepare_review_source(source, remote, head, merge_base, work)
 
 
-_BUBBLE_SECTION_RE = re.compile(r'\[\s*([A-Za-z0-9_-]+)(?:\s+"([^"\\]+)")?\s*\]')
 _BUBBLE_PRIVATE_NETS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -365,46 +364,48 @@ def _bubble_git_transport(remote, environment, *, gitconfig_path=None, env_map=N
     if not isinstance(remote, str) or not remote.startswith("https://github.com/"):
         return remote, environment
     cfg_path = pathlib.Path(gitconfig_path) if gitconfig_path is not None else pathlib.Path.home() / ".gitconfig"
+    if not cfg_path.is_file():
+        return remote, environment
+    cfg_env = repository_diff._git_env()
+    cfg_env["GIT_CONFIG_COUNT"] = "0"
+    if "HOME" in env_map:
+        cfg_env["HOME"] = env_map["HOME"]
     try:
-        raw_cfg = cfg_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        res = subprocess.run(
+            ["git", "config", "--file", str(cfg_path), "--includes", "--null",
+             "--get-regexp", r"^(url|http)\."],
+            capture_output=True,
+            env=cfg_env,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return remote, environment
+    if res.returncode != 0:
         return remote, environment
 
     url_endpoints = []
     tokens = {}
-    section = None
-    for raw_line in raw_cfg.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith(("#", ";")):
+    for entry in res.stdout.split(b"\0"):
+        if b"\n" not in entry:
             continue
-        sec_match = _BUBBLE_SECTION_RE.fullmatch(line)
-        if sec_match:
-            sec_name = sec_match.group(1).lower()
-            sub = sec_match.group(2)
-            if sec_name == "url" and sub is not None:
-                parsed = _parse_bubble_proxy_url(sub, expected_path="/git/")
-                section = ("url", parsed[2]) if parsed is not None else None
-            elif sec_name == "http" and sub is not None:
-                parsed = _parse_bubble_proxy_url(sub, expected_path="/")
-                section = ("http", parsed[2]) if parsed is not None else None
-            else:
-                section = None
-            continue
-        if section is None or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key = key.strip().lower()
-        val = val.strip()
-        kind, endpoint = section
-        if kind == "url" and key == "insteadof" and val == "https://github.com/":
-            if endpoint not in url_endpoints:
-                url_endpoints.append(endpoint)
-        elif kind == "http" and key == "extraheader":
+        raw_key, _, raw_val = entry.partition(b"\n")
+        key = raw_key.decode("utf-8", errors="replace")
+        val = raw_val.decode("utf-8", errors="replace").strip()
+        if key.startswith("url.") and key.endswith(".insteadof"):
+            sub = key[len("url."):-len(".insteadof")]
+            parsed = _parse_bubble_proxy_url(sub, expected_path="/git/")
+            if parsed is not None and val == "https://github.com/" and parsed[2] not in url_endpoints:
+                url_endpoints.append(parsed[2])
+        elif key.startswith("http.") and key.endswith(".extraheader"):
+            sub = key[len("http."):-len(".extraheader")]
+            parsed = _parse_bubble_proxy_url(sub, expected_path="/")
+            if parsed is None:
+                continue
             hdr_name, sep, hdr_val = val.partition(":")
             if sep == ":" and hdr_name.strip().lower() == "x-bubble-token":
                 tok = hdr_val.strip()
                 if 0 < len(tok) <= 4096 and all(33 <= ord(c) <= 126 for c in tok):
-                    tokens[endpoint] = tok
+                    tokens[parsed[2]] = tok
 
     selected = next((ep for ep in url_endpoints if ep in tokens), None)
     if selected is None:
@@ -1040,9 +1041,6 @@ def _main(cleanup, leases, phase):
     # truthy, so normalise here rather than letting it reach the engine and fail as an
     # unpriced model only after workspace setup and the Mathlib fetch.
     a.claude_model = (a.claude_model or "").strip() or None
-
-    if os.environ.get("GH_CONFIG_DIR") == "/etc/bubble/gh" and a.submitted_by:
-        os.environ.setdefault("TAUCETI_BUBBLE_PUBLISHER_LOGIN", a.submitted_by)
 
     if a.recover_only:
         if not a.store or not a.workdir:

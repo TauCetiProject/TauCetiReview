@@ -127,12 +127,29 @@ class GitHubPublication(PublicationTransport):
     closes_by_resolving = True
     posts_clearing_replies = False
     threads = None  # root comment id -> {thread_id, resolved, outdated}, from roots()
+    _attested_login = None
+
+    def _record_attested_login(self, payload):
+        if not isinstance(payload, dict):
+            return
+        user = payload.get('user')
+        if isinstance(user, dict) and isinstance(user.get('login'), str) and user['login'].strip():
+            self._attested_login = user['login'].strip()
 
     def current_pull(self):
         return self.helpers.gh_api('GET', f'/repos/{self.repo}/pulls/{self.number}')
 
     def identity(self):
-        return self.helpers.current_login()
+        if self._attested_login is not None:
+            return self._attested_login
+        try:
+            return self.helpers.current_login()
+        except getattr(self.helpers, 'BubbleIdentityUnavailable', ()):
+            login = self.helpers.bubble_pr_viewer_login(self.repo, self.number)
+            if login is not None:
+                self._attested_login = login
+                return login
+            return self.helpers.BUBBLE_CREATE_ONLY_IDENTITY
 
     def roots(self):
         # Discovery includes thread liveness: without it, a finding could be edited into a
@@ -185,6 +202,7 @@ class GitHubPublication(PublicationTransport):
         failures.extend(batch_failures)
         batched = [a for a, _ in anchored]
         if review is not None:
+            self._record_attested_login(review)
             writes['review_batch'] += 1
             # The review's own comments, read directly: the PR comment history a worker host
             # serves may lag behind this write.
@@ -215,10 +233,12 @@ class GitHubPublication(PublicationTransport):
                                    action=f"required thread PATCH {action['rubric']}")
 
     def create_finding(self, action, failures):
-        return self.helpers.gh_api('POST', f'/repos/{self.repo}/pulls/{self.number}/comments',
+        resp = self.helpers.gh_api('POST', f'/repos/{self.repo}/pulls/{self.number}/comments',
                                    fields=dict(commit_id=self.head, path=action['path'], subject_type='file'),
                                    body_file=action['body'], failures=failures,
                                    action=f"required thread POST {action['rubric']}")
+        self._record_attested_login(resp)
+        return resp
 
     def board_comments(self):
         return self.helpers.find_scoreboard_comments(self.repo, self.number)
@@ -226,7 +246,10 @@ class GitHubPublication(PublicationTransport):
     def comment(self, method, identifier, body_file=None, failures=None, action=''):
         endpoint = (f'/repos/{self.repo}/issues/{self.number}/comments' if method == 'POST'
                     else f'/repos/{self.repo}/issues/comments/{identifier}')
-        return self.helpers.gh_api(method, endpoint, body_file=body_file, failures=failures, action=action)
+        resp = self.helpers.gh_api(method, endpoint, body_file=body_file, failures=failures, action=action)
+        if method == 'POST':
+            self._record_attested_login(resp)
+        return resp
 
     def replied(self, rubric, through, me):
         return self.helpers.already_replied(self.repo, self.number, rubric, through, me)

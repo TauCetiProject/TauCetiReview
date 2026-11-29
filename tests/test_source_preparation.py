@@ -455,6 +455,28 @@ def test_bubble_git_transport_rewrites_only_validated_bubble_proxy():
             remote, sentinel_env, gitconfig_path=bad_tok_cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'}) == (
             remote, sentinel_env)
 
+        # Supports [include], quoted values, and backslash line continuations via `git config`.
+        inc_cfg = root / 'included.gitconfig'
+        inc_cfg.write_text(
+            '[http "http://10.91.237.1:7654/"]\n'
+            '\textraHeader = "X-Bubble-Token: included-tok-789"\n'
+        )
+        complex_cfg = root / 'complex.gitconfig'
+        complex_cfg.write_text(
+            '[include]\n'
+            '\tpath = included.gitconfig\n'
+            '[url "http://10.91.237.1:7654/git/"]\n'
+            '\tinsteadOf = "https://\\\ngithub.com/"\n'
+        )
+        c_remote, c_env = cli._bubble_git_transport(
+            remote, sentinel_env, gitconfig_path=complex_cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'})
+        assert c_remote == 'http://10.91.237.1:7654/git/TauCetiProject/TauCeti.git'
+        c_cfg = {
+            c_env[f'GIT_CONFIG_KEY_{i}']: c_env[f'GIT_CONFIG_VALUE_{i}']
+            for i in range(int(c_env['GIT_CONFIG_COUNT']))
+        }
+        assert c_cfg['http.http://10.91.237.1:7654/.extraheader'] == 'X-Bubble-Token: included-tok-789'
+
 
 def test_prepare_review_source_uses_bubble_git_transport():
     with tempfile.TemporaryDirectory() as d:
