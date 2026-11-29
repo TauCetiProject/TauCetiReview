@@ -56,16 +56,61 @@ def test_busy_git_claim_yields_before_inference_without_comment_traffic():
         receipt.assert_not_called()
 
 
-def test_git_outage_proceeds_without_comment_fallback():
+def test_unreachable_claim_namespace_defers_before_inference():
     with coordination(2) as (lease, acquire, cleanup, receipt):
+        try:
+            cli.coordinate('o/r', 1, H, ['claude'])
+        except cli.repository_diff.PreparationUnavailable:
+            pass
+        else:
+            raise AssertionError('an unreachable claim namespace must not review unclaimed')
+        assert lease.started == lease.released == 0
+        cleanup.assert_not_called()
+        receipt.assert_not_called()
+
+
+def test_unreachable_claim_namespace_exits_with_preparation_wait():
+    def fake_main(cleanup, leases, phase):
+        phase['preparing'] = True
+        with coordination(2):
+            cli.coordinate('o/r', 1, H, ['claude'])
+        raise AssertionError('unreachable')
+
+    with patch.object(cli, '_main', side_effect=fake_main), patch.object(cli, '_ACTIVE_GIT_CLAIMS', []), \
+         contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main() == cli.PREPARATION_WAIT_EXIT
+
+
+class Source:
+    claim_required = False
+
+
+def test_no_claim_namespace_proceeds_without_comment_fallback():
+    with coordination(2) as (lease, acquire, cleanup, receipt):
+        acquire.return_value = (None, 2)
         stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
+        with patch.object(cli, 'review_source', return_value=Source()), contextlib.redirect_stderr(stderr):
             assert cli.coordinate('o/r', 1, H, ['claude']) == ['claude']
         assert 'concurrent duplicate review is possible' in stderr.getvalue()
         assert lease.started == 0
         cleanup.assert_not_called()
         assert receipt.call_args.kwargs == {'git_held': False}
 
+
+def test_required_source_claim_without_namespace_defers():
+    class Required:
+        claim_required = True
+
+    with coordination(2) as (lease, acquire, cleanup, receipt):
+        acquire.return_value = (None, 2)
+        with patch.object(cli, 'review_source', return_value=Required()):
+            try:
+                cli.coordinate('o/r', 1, H, ['claude'])
+            except cli.repository_diff.PreparationUnavailable:
+                pass
+            else:
+                raise AssertionError('a claim-required source must not review unclaimed')
+        receipt.assert_not_called()
 
 
 class RealLease(GitClaim):

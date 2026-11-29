@@ -226,8 +226,11 @@ gate and a contributor needs no TauCetiData write access for a posted review to 
   Git lease for the repository, PR and exact head. Another holder makes the run yield without
   inference (exit status 81), regardless of model. Leases release on exit and expire after crashes.
   Set `CLAIM_REPO` to an accessible claims repository; otherwise existing shared access or a direct
-  personal fork is used. No repository is created automatically. Git outages allow work to proceed
-  with a warning about possible duplicates. `--no-coordinate` opts out; shadow runs opt out automatically.
+  personal fork is used. No repository is created automatically. If that claims repository cannot
+  be reached, the run takes no lease and stops before inference with the preparation-wait status
+  (83), so a later attempt reviews the head claimed. Only a run with no claims repository at all
+  proceeds, with a warning about possible duplicates. `--no-coordinate` opts out; shadow runs opt
+  out automatically.
   Old review-in-progress comments are ignored and no longer published or deleted.
 
 ## Shadow reviews (A/B arms)

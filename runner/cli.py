@@ -660,8 +660,11 @@ def record_coordination(repo, pr, head, nonce, *, git_held):
 def coordinate(repo, pr, head, avail):
     """Claim this head before inference, or yield to its existing Git lease holder.
 
-    Git outages permit a possible duplicate review rather than stopping autonomous work.
-    Temporary issue comments are neither read nor written for coordination.
+    A claim namespace that cannot be read or written (claim.sh exit 2: a host or GitHub outage)
+    defers the review before inference, exactly like other preparation outages, so a fleet of
+    reviewers never reviews one head unclaimed. Only a run with no claim namespace at all (no
+    `CLAIM_REPO`, shared access or direct fork) proceeds uncoordinated. Temporary issue comments
+    are neither read nor written for coordination.
     """
     nonce = uuid.uuid4().hex
     claim, rc = git_claim_for(repo, pr, head, nonce)
@@ -672,10 +675,10 @@ def coordinate(repo, pr, head, avail):
         claim.start_heartbeat()
         _ACTIVE_GIT_CLAIMS.append(claim)
         _install_claim_cleanup()
-    elif review_source(repo).claim_required:
-        raise repository_diff.PreparationUnavailable("review source claim unavailable before inference")
+    elif claim is not None or review_source(repo).claim_required:
+        raise repository_diff.PreparationUnavailable("review claim namespace unreachable before inference")
     else:
-        print("note: Git review claim unavailable; proceeding without coordination "
+        print("note: no Git review claim namespace; proceeding without coordination "
               "(a concurrent duplicate review is possible).", file=sys.stderr)
     record_coordination(repo, pr, head, nonce, git_held=rc == 0)
     return list(avail)
