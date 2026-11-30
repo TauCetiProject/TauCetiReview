@@ -32,7 +32,10 @@ Blocking angles are integrity checks. The rest use `request_changes` for fixable
 
 `quality-pass` judges the PR description rather than the code. The checklist itself lives in Tau
 Ceti's PR template (`.github/pull_request_template.md`), its source of truth: authors run it over
-their own diff before review and report each check in the description. The angle checks that the
+their own diff before review and report each check in the description. An author who cannot
+edit the PR body may post the block, or a whole replacement description, in a PR comment
+instead (the convention is in `runner/pr_description.py`); the runner then gives reviewers that
+text as the description and names the comment. The angle checks that the
 report is complete, kept current as the PR changes, and not contradicted by the diff, so a PR that
 arrives with it done passes without a round trip. It adds to the other angles rather than replacing
 them: in a pre-launch test on 16 merged PRs, the checklist and a plain review each caught defects

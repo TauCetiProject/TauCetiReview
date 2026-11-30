@@ -39,15 +39,15 @@ import time
 import uuid
 
 from tauceti_tools.forge import ForgeError, RepositoryRef
-from tauceti_tools.review_source import source_for
+from tauceti_tools.review_source import GitHubReviewSource, source_for
 
 try:
     from . import pr_diff as repository_diff
-    from . import source_cache, source_tree, publication
+    from . import pr_description, source_cache, source_tree, publication
     from .admission_policy import comment_id
 except ImportError:
     import pr_diff as repository_diff
-    import source_cache, source_tree, publication
+    import pr_description, source_cache, source_tree, publication
     from admission_policy import comment_id
 
 # review.py's abort status when the provider itself is unusable. Duplicated rather than imported:
@@ -224,6 +224,22 @@ def gh_json(repo, pr, fields):
         return review_source(repo).projection(int(pr), fields.split(","))
     except (ForgeError, OSError, subprocess.TimeoutExpired) as error:
         raise repository_diff.PreparationUnavailable(f"PR metadata unavailable ({type(error).__name__})") from error
+
+
+def effective_pr_description(repo, pr):
+    """(title, body, source): the PR body, or on GitHub the author's replacement for it from a
+    comment (runner/pr_description.py, which the workflows run too). A failed fetch is a
+    preparation failure, as for the PR metadata: reviewing the wrong description is worse."""
+    if not isinstance(review_source(repo), GitHubReviewSource):
+        meta = gh_json(repo, pr, "title,body")
+        return meta.get("title", ""), meta.get("body", "") or "", None
+    try:
+        meta, conversation, findings = pr_description.fetch_github(repo, int(pr))
+    except (RuntimeError, ValueError, TypeError, OSError, subprocess.TimeoutExpired) as error:
+        raise repository_diff.PreparationUnavailable(
+            f"PR description unavailable ({type(error).__name__})") from error
+    body, source = pr_description.effective_description(meta, conversation, findings)
+    return meta["title"], body, source
 
 
 def ci_build_status(meta, head):
@@ -1159,9 +1175,11 @@ def _main(cleanup, leases, phase):
         if not a.keep and not a.workdir:
             shutil.rmtree(work, ignore_errors=True)
         return 0
-    meta = gh_json(a.repo, a.pr, "title,body")
-    (work / "pr_desc.txt").write_text(
-        f"# {meta.get('title','')}\n\n{meta.get('body','') or ''}\n")
+    with preparation_step("PR description"):
+        title, body, desc_source = effective_pr_description(a.repo, a.pr)
+    pr_description.write(work / "pr_desc.txt", title, body, desc_source)
+    if desc_source:
+        print("PR description:" + pr_description.provenance_note(desc_source), file=sys.stderr)
 
     # Reviewer workspace: PR source at head, roadmap, optional Mathlib source. No .git, no creds.
     if a.roadmap_dir:   # pre-staged (e.g. mounted into a network-restricted bubble); copy, don't clone

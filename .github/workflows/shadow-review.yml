@@ -40,15 +40,17 @@ jobs:
           ref: ${{ inputs.rubrics_sha }}
           persist-credentials: false
 
-      # The diff helper comes from THIS workflow's own commit, not the pinned engine: every arm must
-      # see the diff the production paths compute, however old the engine under test is.
+      # The diff and description helpers come from THIS workflow's own commit, not the pinned engine:
+      # every arm must see the inputs the production paths compute, however old the engine under test is.
       - name: Checkout the diff helper (this workflow's commit)
         uses: actions/checkout@v4
         with:
           repository: TauCetiProject/TauCetiReview
           ref: ${{ github.sha }}
           path: .diff-helper
-          sparse-checkout: runner/pr_diff.py
+          sparse-checkout: |
+            runner/pr_diff.py
+            runner/pr_description.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -82,8 +84,8 @@ jobs:
           # Same diff as review.yml, from the helper checked out above.
           python3 .diff-helper/runner/pr_diff.py --repo ${{ github.repository }} --pr "$PR" \
             --head-sha "$HEAD_SHA" --merge-base-sha "$MERGE_BASE" --out diff.txt
-          gh pr view "$PR" --repo ${{ github.repository }} --json title,body \
-            --jq '"# " + .title + "\n\n" + (.body // "")' > pr_desc.txt
+          python3 .diff-helper/runner/pr_description.py --repo ${{ github.repository }} --pr "$PR" \
+            --out pr_desc.txt
 
       - name: Checkout code at PR head (public, no credentials persisted)
         uses: actions/checkout@v4

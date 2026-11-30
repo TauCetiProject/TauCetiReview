@@ -112,7 +112,10 @@ Add `--post` to publish. Useful flags:
 
 ## What it does
 
-1. Reads the PR head/base, comparison merge base, and description via `gh`.
+1. Reads the PR head/base, comparison merge base, and description via `gh`. The description is
+   the PR body, or the PR author's replacement for it, or for its `Quality pass:` section, posted
+   in a comment, for authors whose tools cannot edit the body (`runner/pr_description.py` gives
+   the convention). The reviewers are told which comment it came from, and so is the scoreboard.
 2. Fetches the head and merge-base commits shallowly once, generating the canonical patch and
    exact-head source from those objects. Builds the read-only reviewer workspace: the source, roadmap
    repo, and (unless `--no-mathlib`) the pinned Mathlib source for `reuse`/`naming` to grep.

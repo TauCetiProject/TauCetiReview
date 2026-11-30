@@ -21,7 +21,9 @@ because the checks behind it may not have run.
 ## What to check
 
 - The PR description carries the `Quality pass:` block, with a line for each check in the
-  template. Each line begins `changed`, `checked`, `declined` or `n/a` and has a note saying what
+  template. When the runner says the block, or the whole description, was supplied in an author
+  comment, that text is the description: judge it exactly as you would the PR body, and do not ask
+  for it to be copied into the body. Each line begins `changed`, `checked`, `declined` or `n/a` and has a note saying what
   changed, what was checked, or what was left unfixed and why. One or two sentences are enough: do
   not ask for a longer note. A placeholder left as the template has it counts as missing.
 - A check that was not run reads `declined — not run`. That line is complete: what this rubric
@@ -61,10 +63,12 @@ because the checks behind it may not have run.
   contradicted by the current diff.
   Quote the check and, for a contradiction, the line of the diff. When the block is missing, say in
   the fix that the checks and the format are in `.github/pull_request_template.md`, and that
-  `gh pr create --body` does not apply the template.
+  `gh pr create --body` does not apply the template. An author who cannot edit the PR body can
+  post the block in a PR comment instead, as a fenced code block with info string
+  `tauceti-description` whose first line is `Quality pass:`.
 - `request_changes` when the template in your checkout has no `Quality pass:` block: the branch
   was cut before the checklist went live. The fix is to merge `main`, which brings the template,
   then run the checks and add the report.
-- An edit to the description alone starts no new review. Say so in each fix, and ask the author
-  to reply on your thread once the description is updated.
+- An edit to the description alone, or a comment supplying it, starts no new review. Say so in
+  each fix, and ask the author to reply on your thread once the description is updated.
 - Never `block`.

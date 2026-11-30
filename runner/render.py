@@ -220,6 +220,11 @@ def render_scoreboard(candidates, state_map, head_sha, overall, budget_note, cos
         sub.append(f"rubrics @ [`{prov['rubrics_sha'][:7]}`]({rubric_url(prov)})")
     elif (prov or {}).get("rubrics_sha"):
         sub.append(f"rubrics @ `{prov['rubrics_sha'][:7]}` (not on GitHub)")
+    if (prov or {}).get("description_source"):
+        links = " and ".join(f"[author comment]({sanitize(u)})"
+                             for u in str(prov["description_source"]).split() if u.startswith("https://"))
+        if links:
+            sub.append(f"PR description taken from {links}")
     if (prov or {}).get("cli_sha"):
         sub.append(f"CLI @ `{prov['cli_sha'][:7]}`" + (" (modified)" if prov.get("cli_dirty") else ""))
     if cost_line:

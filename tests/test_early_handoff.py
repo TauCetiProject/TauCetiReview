@@ -210,6 +210,7 @@ class CLITests(unittest.TestCase):
             stack.enter_context(patch.object(cli, 'merge_base_sha', called('compare', 'b' * 40)))
             stack.enter_context(patch.object(cli, 'prepare_review_source', called('source', None)))
             stack.enter_context(patch.object(cli, 'gh_json', called('pr-context', {})))
+            stack.enter_context(patch.object(cli, 'effective_pr_description', called('pr-context', ('', '', None))))
             stack.enter_context(patch.object(cli, 'rubrics_repo_sha', called('rubrics-sha', ('c' * 40, False))))
             stack.enter_context(patch.object(cli, 'rubrics_publication', called('rubrics-publication', (False, True))))
             stack.enter_context(contextlib.redirect_stderr(io.StringIO()))

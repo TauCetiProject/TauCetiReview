@@ -151,11 +151,12 @@ jobs:
           python3 runner/pr_diff.py --repo ${{ github.repository }} --pr "$PR" \
             --head-sha "$HEAD_SHA" --merge-base-sha "$MERGE_BASE" --out diff.txt --paths-out paths.z
           echo "diff lines: $(wc -l < diff.txt)"
-          # The PR title+body: the author's stated intent, sources, and dependencies. The
+          # The PR title+description: the author's stated intent, sources, and dependencies. The
           # rubric tells agents to read it; pass it through (as untrusted author input, like
-          # the diff). Author-controlled, so no more trusted than the diff already is.
-          gh pr view "$PR" --repo ${{ github.repository }} --json title,body \
-            --jq '"# " + .title + "\n\n" + (.body // "")' > pr_desc.txt
+          # the diff). Author-controlled, so no more trusted than the diff already is. The
+          # description is the body, or the author's replacement for it from a comment
+          # (runner/pr_description.py, which the CLI runs too); pr_desc.source.json says which.
+          python3 runner/pr_description.py --repo ${{ github.repository }} --pr "$PR" --out pr_desc.txt
           echo "pr_desc bytes: $(wc -c < pr_desc.txt)"
           # Reply flow: fetch the author's reply body (untrusted) so the re-run can address it.
           : > reply.txt
