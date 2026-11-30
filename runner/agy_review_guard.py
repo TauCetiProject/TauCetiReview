@@ -73,6 +73,11 @@ _DENIED_SYSCALLS = (
     "setxattrat", "removexattrat",
     "utime", "utimes", "futimesat", "utimensat",
     "file_setattr",
+    # System V IPC and the kernel keyring are shared with every process of the same user and lie
+    # outside Landlock's filesystem rules.
+    "shmget", "shmat", "shmctl", "shmdt", "msgget", "msgsnd", "msgrcv", "msgctl",
+    "semget", "semop", "semctl", "semtimedop",
+    "add_key", "request_key", "keyctl",
 )
 # Landlock scopes signals only from ABI 6 (Linux 6.12). Below that a sandboxed command could signal
 # any process of the same user, such as other workers, so the signal syscalls are denied outright.
@@ -108,6 +113,9 @@ _SYSCALL_NUMBERS = {
         "setxattrat": 463, "removexattrat": 466,
         "utime": 132, "utimes": 235, "futimesat": 261, "utimensat": 280,
         "file_setattr": 469, "ioctl": 16, "fcntl": 72, "prlimit64": 302,
+        "shmget": 29, "shmat": 30, "shmctl": 31, "shmdt": 67, "msgget": 68, "msgsnd": 69, "msgrcv": 70,
+        "msgctl": 71, "semget": 64, "semop": 65, "semctl": 66, "semtimedop": 220,
+        "add_key": 248, "request_key": 249, "keyctl": 250,
         "kill": 62, "tkill": 200, "tgkill": 234, "rt_sigqueueinfo": 129, "rt_tgsigqueueinfo": 297,
         "pidfd_send_signal": 424,
     },
@@ -123,6 +131,9 @@ _SYSCALL_NUMBERS = {
         "setxattrat": 463, "removexattrat": 466,
         "utimensat": 88,
         "file_setattr": 469, "ioctl": 29, "fcntl": 25, "prlimit64": 261,
+        "shmget": 194, "shmat": 196, "shmctl": 195, "shmdt": 197, "msgget": 186, "msgsnd": 189,
+        "msgrcv": 188, "msgctl": 187, "semget": 190, "semop": 193, "semctl": 191, "semtimedop": 192,
+        "add_key": 217, "request_key": 218, "keyctl": 219,
         "kill": 129, "tkill": 130, "tgkill": 131, "rt_sigqueueinfo": 138, "rt_tgsigqueueinfo": 240,
         "pidfd_send_signal": 424,
     },
