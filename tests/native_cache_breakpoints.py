@@ -111,8 +111,9 @@ def main():
     parser.add_argument("--rubrics", type=int, default=3, help="independent rubric runs over one pull request")
     parser.add_argument("--transport", choices=("two-turn", "single-turn"), default="two-turn",
                         help="the TAUCETI_REVIEW_CLAUDE_TRANSPORT to run under")
-    parser.add_argument("--acknowledgement", choices=("obey", "prose", "tool"), default="obey",
-                        help="how the fake model answers the READY request: as asked, with extra prose, or with a tool call")
+    parser.add_argument("--acknowledgement", choices=("obey", "prose", "tool", "fail"), default="obey",
+                        help="how the fake API answers the READY request: as asked, with extra prose, with a "
+                             "tool call, or with a non-retryable error")
     args = parser.parse_args()
     if args.timeout <= 0 or args.tool_turns < 1 or args.rubrics < 1:
         parser.error("--timeout must be positive and --tool-turns and --rubrics at least 1")
@@ -122,7 +123,7 @@ def main():
     import reviewers
 
     counts, roles, user_roles, errors = [], [], [], []
-    cache, rubric_of, cached, state = PromptCache(), [], [], {"rubric": 0, "tool_turns": 0}
+    cache, rubric_of, cached, state, billed = PromptCache(), [], [], {"rubric": 0, "tool_turns": 0}, []
     with tempfile.TemporaryDirectory(prefix="review-native-cache-") as temporary:
         root = pathlib.Path(temporary)
         bindir = root / "bin"
@@ -176,6 +177,16 @@ def main():
                 # A model that does as the shared turn asks: acknowledge it, then review.
                 acknowledging = (not any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
                                  and "RUBRIC_SENTINEL" not in json.dumps(messages))
+                if acknowledging and args.acknowledgement == "fail":
+                    payload = json.dumps({"type": "error", "error": {"type": "invalid_request_error",
+                                          "message": "fixture: acknowledgement request refused"}}).encode()
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                billed.append(state["rubric"])
                 ack_tool = acknowledging and args.acknowledgement == "tool"
                 tool = ack_tool or (not acknowledging and state["tool_turns"] < args.tool_turns)
                 state["tool_turns"] += tool and not ack_tool
@@ -253,8 +264,8 @@ def main():
                   "local_review_reply": all(r.get("text") == "LOCAL_REVIEW_OK" for r in results),
                   "transport": args.transport, "acknowledgement_mode": args.acknowledgement,
                   "acknowledgement": [r.get("tool_trace_meta", {}).get("acknowledgement") for r in results],
-                  "cost_per_request": [round((r.get("cost_usd") or 0) / max(1, rubric_of.count(i)), 9)
-                                       for i, r in enumerate(results)],
+                  "cost_usd": [r.get("cost_usd") for r in results],
+                  "billed_requests": [billed.count(i) for i in range(len(results))],
                   "shared_pr_chars": len(shared), "modelled_cache": per_rubric, "paid_calls": 0}
         args.report.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report))
@@ -267,11 +278,22 @@ def main():
                     and all(r["returncode"] == 0 for r in results), report)
             # Every request is priced alike, so equal cost per request means the run's cost covers all
             # of its requests: total_cost_usd is the session's running total, not the last turn's.
-            require(len(set(report["cost_per_request"])) == 1 and report["cost_per_request"][0] > 0, report)
+            # Each answered request reports 2,000 input and 10 output tokens, so a run's cost must
+            # cover every request it made, the acknowledgement included: total_cost_usd is the
+            # session's running total, not the last turn's. Refused requests are not billed.
+            import pricing
+            pin, pout = pricing.rates("claude-opus-5-5")[:2]
+            per_request = (2000 * pin + 10 * pout) / 1e6
+            require(all(abs((cost or 0) - n * per_request) <= 0.01 * n * per_request + 1e-9
+                        for cost, n in zip(report["cost_usd"], report["billed_requests"])), report)
             shares = [row["first_request_reads_pr"] for row in per_rubric[1:]]
             if args.transport == "single-turn":
                 # The switch back really is the old transport: nothing past the system prompt is shared.
                 require(not any(shares) and all("acknowledgement" not in r.get("tool_trace_meta", {}) for r in results), report)
+            elif args.acknowledgement == "fail":
+                # The CLI merges both turns after a failed acknowledgement; the review still runs,
+                # without the saving (nothing was written to share).
+                require(report["acknowledgement"] == ["failed"] * args.rubrics, report)
             else:
                 want = {"obey": "ready", "prose": "deviated", "tool": "used_tools"}[args.acknowledgement]
                 require(report["acknowledgement"] == [want] * args.rubrics, report)

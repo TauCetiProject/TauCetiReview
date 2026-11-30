@@ -333,15 +333,22 @@ The transport relies on Claude Code sending queued stdin turns as separate
 requests, which is CLI behaviour, not a documented contract. So:
 - The workflows pin Claude Code (`npm install -g @anthropic-ai/claude-code@2.1.332`),
   and so does TauCetiWorker's Docker image. Move a pin only after
-  `tests/claude_release_check.sh /path/to/new/claude` passes on that version.
+  `tests/claude_release_check.sh /path/to/new/claude` passes on that version. The
+  `claude-native` CI job runs that check on the pinned version and fails if the review
+  workflows pin a different one.
+- If a session ends at the acknowledgement (the CLI dropped the second turn, or a
+  failed acknowledgement request left a merged turn the model answered with READY),
+  `run_claude` repeats that rubric at once as a single turn, keeps both runs' cost,
+  records `tool_trace_meta.transport_fallback: acknowledgement_only` and says so on
+  stderr. A CLI change then costs the saving, not every Claude verdict.
 - `TAUCETI_REVIEW_CLAUDE_TRANSPORT=single-turn` in the runner's environment switches
   back to sending the whole prompt as one turn, with no cross-rubric sharing. The
   default is `two-turn`; any other value is refused.
 
 `tests/claude_release_check.sh` runs `tests/native_cache_breakpoints.py` against a
 local fake API for both transports, with the CLI's tool-turn breakpoint flag off and
-on, and with a fake model that acknowledges as asked, adds prose, or calls a tool
-first. The fixture models the API's prompt cache to check that the rubrics after the
+on, and with a fake API that acknowledges as asked, adds prose, calls a tool first, or
+refuses the acknowledgement request. The fixture models the API's prompt cache to check that the rubrics after the
 first read the pull request instead of writing it again, that no request carries
 more than four breakpoints, and that a run's cost covers all of its requests. The
 model checks the transport, not dollars: it has no TTL or minimum length. It uses

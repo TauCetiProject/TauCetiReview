@@ -61,3 +61,24 @@ jobs:
       - run: python tests/test_claude_turn_billing.py
       - run: python tests/test_native_cache_model.py
       - run: python tests/test_diff_guard_review.py
+
+  # The two-turn Claude transport depends on how Claude Code queues stdin turns, so run the native
+  # release check on the pinned CLI (the version review.yml and shadow-review.yml install) against a
+  # local fake API. Synthetic credentials only; no paid calls.
+  claude-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - run: npm install -g @anthropic-ai/claude-code@2.1.332
+      - name: Check the pin matches the review workflows
+        run: |
+          for f in .github/workflows/review.yml .github/workflows/shadow-review.yml; do
+            grep -q '@anthropic-ai/claude-code@2.1.332 ' "$f" || { echo "::error::$f does not pin Claude Code 2.1.332"; exit 1; }
+          done
+      - run: tests/claude_release_check.sh "$(command -v claude)" python
