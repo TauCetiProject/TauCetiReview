@@ -16,10 +16,13 @@ changes do not bypass build or review gates.
 
 The merge gate counts only scoreboards posted by members of the team named in
 `TAUCETI_SCOREBOARD_SIGNERS` (`runner/signers.py`), so the merge-only and merge-sweep
-tokens request **Organization permissions → Members: Read** to list it. If the
-listing fails, merge-only fails before deciding and the sweep stops before reading
-any PR; neither admits nor withdraws on a guess. Set the variable to a
-comma-separated login list instead to pin the signers without a team.
+tokens request **Organization permissions → Members: Read** to list it. Any other
+token that runs the gate needs the same permission, such as those of TauCeti's
+`pr-status` and `pr-labels` workflows. If the listing fails, merge-only fails before
+deciding and the sweep stops before reading any PR; neither admits nor withdraws on
+a guess. Set the variable to a comma-separated login list instead to pin the signers
+without a team; a deployment on another forge must, since a team is listed through
+the GitHub API. The two review Apps sign under either setting.
 
 ## Fork branches
 

@@ -8,8 +8,9 @@ import re
 
 
 SCOREBOARD_MARKER = "<!--tauceti-scoreboard-->"
-# CI-run reviews post as the review App, which cannot be a member of the signers team.
-APP_SIGNERS = frozenset({"tauceti-review-bot[bot]"})
+# Apps cannot be members of the signers team. CI-run reviews post as tauceti-review-bot; the fleet
+# posts a share of its reviews as tauceti-review-poster (TauCetiWorker review_app.py).
+APP_SIGNERS = frozenset({"tauceti-review-bot[bot]", "tauceti-review-poster[bot]"})
 META_RE = re.compile(r"<!--tauceti-meta:v1 (.*?)-->", re.S)
 REBASE_MARKER_RE = re.compile(r"^<!--tauceti-rebase:v1 ([0-9a-f]{40})-->$", re.M)
 STALLED_MARKER_RE = re.compile(r"^<!--tauceti-merge-stalled:v1 ([0-9a-f]{40})-->$", re.M)
@@ -63,8 +64,8 @@ def with_phased_rubrics(rubrics, repo, pr):
 def rebase_request_heads(comments, *, stalled=False):
     """Existing trusted, head-bound recovery holds, shared by sweep and service intake.
 
-    These are recovery instructions, independently of the intentionally unrestricted authorship
-    of review scoreboards. Accept the sweep's compact comment shape or raw REST issue comments.
+    These are recovery instructions with their own fixed authors, independent of the scoreboard
+    signers. Accept the sweep's compact comment shape or raw REST issue comments.
     """
     marker = STALLED_MARKER_RE if stalled else REBASE_MARKER_RE
     return {head for c in comments

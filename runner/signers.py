@@ -1,15 +1,16 @@
 """The accounts whose scoreboards count toward merging.
 
 TAUCETI_SCOREBOARD_SIGNERS is either `@org/team-slug`, naming an organization team whose members
-are the signers, or a comma-separated list of logins. The review App always signs: an App cannot be
-a team member. A failed or empty listing raises rather than returning a smaller set, because the
-gate reads "no signed scoreboard" as unsafe and withdraws queued approvals.
+are the signers, or a comma-separated list of logins. The review Apps (APP_SIGNERS) always sign: an
+App cannot be a team member. A failed or empty listing raises rather than returning a smaller set,
+because the gate reads "no signed scoreboard" as unsafe and withdraws queued approvals.
+
+A team is listed through the GitHub API; on another forge, configure the login list.
 """
 import functools
 import json
 import os
 import re
-import subprocess
 
 import api_budget
 from admission_policy import APP_SIGNERS
@@ -24,12 +25,9 @@ def configured():
 
 
 def team_members(org, slug):
-    try:
-        r = api_budget.run(["gh", "api", "--paginate", "--slurp",
-                            f"orgs/{org}/teams/{slug}/members?per_page=100"],
-                           text=True, capture_output=True, timeout=30)
-    except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"listing @{org}/{slug} timed out") from e
+    r = api_budget.run(["gh", "api", "--paginate", "--slurp",
+                        f"orgs/{org}/teams/{slug}/members?per_page=100"],
+                       text=True, capture_output=True, timeout=30)
     if r.returncode:
         raise RuntimeError(f"cannot list @{org}/{slug} (the token needs organization Members: read): "
                            f"{r.stderr.strip()}")

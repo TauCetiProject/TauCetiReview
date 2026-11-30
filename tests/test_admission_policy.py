@@ -238,6 +238,16 @@ class SignerTests(unittest.TestCase):
             with self.subTest(spec=spec), self.assertRaises(RuntimeError):
                 signers.resolve(spec)
 
+    def test_both_review_apps_sign_under_any_setting(self):
+        sys.path.insert(0, str(ROOT / "runner"))
+        import signers
+        resolved = signers.resolve("alice")
+        for app in ("tauceti-review-bot[bot]", "tauceti-review-poster[bot]"):
+            with self.subTest(app=app):
+                self.assertTrue(self.decide([self.board(app, "green", raw=True)], resolved)["merge"])
+        # Without the suffix it is an ordinary login that anyone may register.
+        self.assertFalse(self.decide([self.board("tauceti-review-poster", "green")], resolved)["merge"])
+
 
 if __name__ == "__main__":
     unittest.main()

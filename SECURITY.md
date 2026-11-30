@@ -69,7 +69,8 @@ only when **all** of:
 
 - the newest marked scoreboard comment posted by a signer names the current commit and says every
   rubric approves. Signers are the members of the team named by `TAUCETI_SCOREBOARD_SIGNERS`
-  (default `@TauCetiProject/reviewers`) plus the review App; anyone else's board is ignored;
+  (default `@TauCetiProject/reviewers`) plus the two review Apps, `tauceti-review-bot` and
+  `tauceti-review-poster`; anyone else's board is ignored;
 - TauCeti CI's trusted `scope` status is green on the current commit, and every changed path is
   under `TauCeti/` or an explicitly allowed root pin; lakefiles are never allowed;
 - any PR touching a Lake pin has a green trusted `bump-guard`;
@@ -96,7 +97,10 @@ must be re-enabled to resume normal operation.
   can neither approve a PR nor supersede a signer's changes-requested board. A signer's board counts
   on any PR, their own included, since the fleet accounts review their own PRs by design. Anyone with
   write access to the repository can edit any comment, and the REST rows the gate reads do not name
-  the editor, so write access must stay with people trusted as signers. The worker's board reader
+  the editor, so write access must stay with people trusted as signers. Every host holding the
+  `tauceti-review-poster` key signs as that App. Signers are matched by login: a team is listed
+  afresh on each run, but a pinned login list must drop an account that is renamed, because the old
+  name becomes free to register. The worker's board reader
   (TauCetiTools `survey_facts`) and the CLI's prior-board seeding still read every board; neither
   admits a PR. None of this bypasses the trusted `build` (which carries the axiom audit), `scope`,
   path-policy, or `bump-guard` checks.

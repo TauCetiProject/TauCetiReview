@@ -8,7 +8,7 @@ an earlier one instead of making every disagreement a permanent veto. A later bl
 makes the review state unsafe and the reconciler dequeues the PR. It is mergeable when that
 completed review state is safe and the shared `decide_merge` rule also holds (build green, TauCeti/-only + allowed
 root/pins, bump-guard for a pin). Only scoreboards posted by a signer count (runner/signers.py: the
-members of the configured team, plus the review App); anyone else's board is ignored. The CI build +
+members of the configured team, plus the review Apps); anyone else's board is ignored. The CI build +
 scope + axiom audit + bump-guard checks still apply on top.
 
 For comments whose meta predates the `states` field, fall back to reading the rendered scoreboard
