@@ -255,6 +255,7 @@ def _fresh_archive_failure(post_status):
         stack.enter_context(patch.object(cli, 'fetch_thread_replies', return_value=None))
         stack.enter_context(patch.object(cli, 'issue_comments', return_value=[]))
         stack.enter_context(patch.object(cli, 'gh_json', return_value={}))
+        stack.enter_context(patch.object(cli, 'effective_pr_description', return_value=('', '', None)))
         stack.enter_context(patch.object(cli, 'rubrics_repo_sha', return_value=('d' * 40, False)))
         stack.enter_context(patch.object(cli, 'rubrics_publication', return_value=(False, True)))
         stack.enter_context(patch.object(cli, 'cli_sha', return_value=('e' * 40, False)))
