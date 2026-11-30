@@ -667,16 +667,19 @@ def run_claude(prompt, cwd, model, env):
 
 def _acknowledgement_only(out, marker=None):
     """A successful two-turn run that has no review: its final text is just READY, or (when the
-    rubric's marker is known) the session produced no separate acknowledgement turn, used no tool
-    and never wrote the marker, so its only reply is the acknowledgement, whatever it says. Its
-    text is not a review and is never kept."""
+    rubric's marker is known) its acknowledgement turn was missing or failed and the session then
+    used no tool and never wrote the marker, so its reply answered the acknowledgement, whatever it
+    says. Its text is not a review and is never kept."""
     if out.get("returncode") != 0 or out.get("is_error") or out.get("parse_error"):
         return False
     text = str(out.get("text") or "")
     if text.strip() == "READY":
         return True
-    ack = (out.get("tool_trace_meta") or {}).get("acknowledgement")
-    return bool(marker) and ack == "missing" and marker not in text
+    meta = out.get("tool_trace_meta") or {}
+    # No separate acknowledgement turn, or a failed one after which the CLI merged both turns: a
+    # reply that used no tool and never wrote the marker answered the acknowledgement, not the rubric.
+    return (bool(marker) and meta.get("acknowledgement") in ("missing", "failed")
+            and not meta.get("total_calls") and marker not in text)
 
 
 def _run_claude_once(prompt, cwd, model, env, transport):

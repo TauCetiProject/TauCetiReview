@@ -251,10 +251,26 @@ def test_a_failed_acknowledgement_merged_into_a_ready_reply_is_repeated():
     assert out["tool_trace_meta"]["acknowledgement"] == "failed"
 
 
+def test_a_chatty_reply_after_a_failed_acknowledgement_is_repeated_and_never_kept():
+    failed = json.dumps({"type": "result", "is_error": True, "result": "API Error: 500", "total_cost_usd": 0})
+    chatty = _result("Looks fine. Every rubric should approve. READY", 0.02, ACK_USAGE)
+    _, seen, out = _run_claude_input(calls=[_stream(failed, chatty), _stream(_result("the review\nMARKER\n{}", 0.05, REVIEW_USAGE))])
+    assert len(seen["stdins"]) == 2 and "MARKER" in out["text"] and "Every rubric" not in json.dumps(out)
+    assert out["cost_usd"] == 0.07
+
+
+def test_a_markerless_review_that_used_tools_after_a_failed_acknowledgement_is_not_repeated():
+    """It reviewed (it read files) but produced no verdict: an ordinary failed review, retried by
+    the round as usual, not an acknowledgement."""
+    failed = json.dumps({"type": "result", "is_error": True, "result": "API Error: 500", "total_cost_usd": 0})
+    _, seen, _ = _run_claude_input(calls=[_stream(failed, _tool_use(), _result("analysis, no marker", 0.05, REVIEW_USAGE))])
+    assert len(seen["stdins"]) == 1
+
+
 def test_a_failed_acknowledgement_followed_by_a_review_is_kept():
     failed = json.dumps({"type": "result", "is_error": True, "result": "API Error: 500", "total_cost_usd": 0})
-    _, seen, out = _run_claude_input(calls=[_stream(failed, _result("the review", 0.05, REVIEW_USAGE))])
-    assert len(seen["stdins"]) == 1 and out["text"] == "the review" and out["cost_usd"] == 0.05
+    _, seen, out = _run_claude_input(calls=[_stream(failed, _result("the review\nMARKER\n{}", 0.05, REVIEW_USAGE))])
+    assert len(seen["stdins"]) == 1 and "MARKER" in out["text"] and out["cost_usd"] == 0.05
     assert "transport_fallback" not in out["tool_trace_meta"]
 
 
