@@ -30,9 +30,10 @@ BLOCK = """Quality pass:
 PR = {"title": "feat: foo", "body": BODY, "author": "alice", "body_edited_at": "2026-11-01T00:00:00Z"}
 
 
-def comment(id, body, login="alice", at="2026-11-02T00:00:00Z", updated=None, review=False):
+def comment(id, body, login="alice", at="2026-11-02T00:00:00Z", updated=None, review=False, user_id=None):
     kind = f"discussion_r{id}" if review else f"issuecomment-{id}"
-    return {"id": id, "body": body, "user": {"login": login}, "created_at": at,
+    user = {"login": login, **({"id": user_id} if user_id is not None else {})}
+    return {"id": id, "body": body, "user": user, "created_at": at,
             "updated_at": updated or at, "html_url": f"https://github.com/o/r/pull/1#{kind}"}
 
 
@@ -63,9 +64,14 @@ class EffectiveDescription(unittest.TestCase):
         for login in ("mallory", "alice-bot", "maintainer"):
             self.assertEqual(P.effective_description(PR, [comment(7, refusal(BLOCK), login=login)], []),
                              (BODY, None))
-        # The same identity, as GitHub spells an App or a login in other letter case.
-        for login in ("Alice", "alice[bot]"):
-            self.assertIsNotNone(P.effective_description(PR, [comment(7, refusal(BLOCK), login=login)], [])[1])
+        # An App named after the author is another account.
+        self.assertEqual(P.effective_description(PR, [comment(7, refusal(BLOCK), login="alice[bot]")], []),
+                         (BODY, None))
+        self.assertIsNotNone(P.effective_description(PR, [comment(7, refusal(BLOCK), login="Alice")], [])[1])
+        # With account IDs, they decide: a renamed author still counts, a reused login does not.
+        by_id = {**PR, "author": {"login": "alice", "id": 42}}
+        self.assertIsNotNone(P.effective_description(by_id, [comment(7, refusal(BLOCK), login="alice2", user_id=42)], [])[1])
+        self.assertEqual(P.effective_description(by_id, [comment(7, refusal(BLOCK), user_id=43)], []), (BODY, None))
         self.assertEqual(P.effective_description({**PR, "author": ""}, [comment(7, refusal(BLOCK))], []),
                          (BODY, None))
 
@@ -107,16 +113,36 @@ class EffectiveDescription(unittest.TestCase):
             PR, [comment(7, "Please replace the PR description with:\n\n~~~~markdown\n" + replacement + "\n~~~~")], [])
         self.assertEqual(body, replacement)
         self.assertEqual(set(source), {"description"})
-        # Without a mention of the description, a block with a Roadmap line is just a quotation.
+        # Without words offering it as the description, a block is just a quotation.
         self.assertEqual(P.effective_description(PR, [comment(8, "```\n" + replacement + "\n```")], []),
                          (BODY, None))
+        stale = "The description is wrong. Do NOT use this stale example:\n\n```markdown\nRoadmap: Wrong\n```"
+        self.assertEqual(P.effective_description(PR, [comment(9, stale)], []), (BODY, None))
+        # The offer must come before this block, not before an earlier one.
+        late = ("Replacement PR body:\n\n```markdown\nRoadmap: Example\n```\n\nThe old one read:\n\n"
+                "```markdown\nRoadmap: Old\n```")
+        self.assertEqual(P.effective_description(PR, [comment(10, late)], [])[0].split("\n")[0], "Roadmap: Example")
+        # Real phrasings: a title and body pair, and a replacement with no roadmap line.
+        for lead in ("Verified replacement PR title and body matching `0ed0e9b`:\n\n**Body:**",
+                     "Here is the accurate replacement PR body:"):
+            got = P.effective_description(PR, [comment(11, lead + "\n\n```markdown\nThis PR adds `baz`.\n```")], [])
+            self.assertTrue(got[0].startswith("This PR adds `baz`."), lead)
 
     def test_a_replacement_without_a_report_keeps_the_bodys(self):
         replacement = "Roadmap: Example\n\nThis PR adds `foo` and `bar`."
-        body, _ = P.effective_description(
-            PR, [comment(7, "The PR body is stale; replacement:\n\n```markdown\n" + replacement + "\n```")], [])
+        whole = comment(7, "The PR body is stale; replacement:\n\n```markdown\n" + replacement + "\n```",
+                        at="2026-11-02T05:00:00Z")
+        body, source = P.effective_description(PR, [whole], [])
         self.assertTrue(body.startswith(replacement))
         self.assertIn("- Q1 Mathlib duplicates: …", body)
+        self.assertEqual(set(source), {"description"})
+        # A report supplied before the replacement is the one kept, not the body's stale one.
+        earlier = comment(5, refusal(BLOCK), at="2026-11-02T00:00:00Z")
+        body, source = P.effective_description(PR, [earlier, whole], [])
+        self.assertTrue(body.startswith(replacement))
+        self.assertIn(BLOCK, body)
+        self.assertNotIn("…", body)
+        self.assertEqual(set(source), {"description", "section"})
 
     def test_the_explicit_marker(self):
         replacement = "This PR adds `foo`, with no roadmap line."
@@ -143,6 +169,14 @@ class EffectiveDescription(unittest.TestCase):
         section["created_at"] = "2026-11-01T12:00:00Z"
         body, source = P.effective_description(PR, [whole, section], [])
         self.assertEqual((body, set(source)), (replacement, {"description"}))
+
+    def test_section_boundaries(self):
+        spaced = "Intro\n\nQuality pass:\n- Q1 a: …\n\n- Q2 b: …\n  continued\n\nOutro"
+        self.assertEqual(P.splice_section(spaced, BLOCK), "Intro\n\n" + BLOCK + "\n\nOutro")
+        heading = "Quality pass:\n- Q1 a: …\n## Dependencies\n- #12"
+        self.assertEqual(P.splice_section(heading, BLOCK), BLOCK + "\n## Dependencies\n- #12")
+        fenced = "```\nQuality pass:\n- Q1 example\n```\nQuality pass:\n- Q1 a: …"
+        self.assertEqual(P.splice_section(fenced, BLOCK), "```\nQuality pass:\n- Q1 example\n```\n" + BLOCK)
 
     def test_a_body_without_a_section_gets_it_appended(self):
         body, _ = P.effective_description({**PR, "body": "Roadmap: Example\n"}, [comment(7, refusal(BLOCK))], [])
@@ -178,13 +212,14 @@ class Files(unittest.TestCase):
             if "graphql" in cmd:
                 out = json.dumps({"data": {"repository": {"pullRequest": {
                     "title": "t", "body": "b", "createdAt": "2026-11-01T00:00:00Z", "lastEditedAt": None,
-                    "author": {"login": "alice"}}}}})
+                    "author": {"login": "alice", "databaseId": 42}}}}})
             else:
                 out = json.dumps(comment(1, "x")) + "\n" + json.dumps(comment(2, "y")) + "\n"
             return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
 
         pr, issue, review = P.fetch_github("o/r", 1, run=run)
-        self.assertEqual(pr, {"title": "t", "body": "b", "author": "alice", "body_edited_at": "2026-11-01T00:00:00Z"})
+        self.assertEqual(pr, {"title": "t", "body": "b", "author": {"login": "alice", "id": 42},
+                              "body_edited_at": "2026-11-01T00:00:00Z"})
         self.assertEqual([c["id"] for c in issue], [1, 2])
         self.assertEqual(len(review), 2)
         self.assertTrue(any("repos/o/r/issues/1/comments" in c for c in calls))
