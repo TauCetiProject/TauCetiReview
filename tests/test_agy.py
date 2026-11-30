@@ -5,6 +5,7 @@ import os
 import pathlib
 import platform
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -20,6 +21,10 @@ import cli  # noqa: E402
 import pricing  # noqa: E402
 import review  # noqa: E402
 import reviewers  # noqa: E402
+
+# Commands inside the sandbox see only system directories, so they need a system python3 rather
+# than this interpreter, which may live in a virtualenv or a tool cache.
+SANDBOX_PYTHON = shutil.which("python3", path=agy_review_guard._clean_exec_env()["PATH"]) or sys.executable
 
 
 def test_exact_agy_model_and_retired_opus():
@@ -295,7 +300,7 @@ def test_review_guard_kernel_sandbox_enforces_read_only_no_net_and_clean_env():
 
         # All socket creation (TCP, UDP, Unix) fails at seccomp with EPERM.
         py_sock = shlex.join([
-            sys.executable, "-c",
+            SANDBOX_PYTHON, "-c",
             (
                 "import socket, sys\n"
                 "for f, t in ((socket.AF_INET, socket.SOCK_STREAM), "
@@ -317,7 +322,6 @@ def test_review_guard_blocks_each_known_bypass():
     the hook rewrites the command, and /bin/sh runs the rewritten line as agy would."""
     if not sys.platform.startswith("linux"):
         return
-    import shutil
 
     guard = str(ROOT / "runner" / "agy_review_guard.py")
     sandbox_path = agy_review_guard._clean_exec_env()["PATH"]
@@ -401,7 +405,7 @@ def test_review_guard_blocks_each_known_bypass():
             f"chmod 000 {ledger}",
             f"truncate -s 0 {ledger}",
             f"touch -m -d @0 {ledger}",
-            f"{shlex.quote(sys.executable)} -c " + shlex.quote(f"import os; os.truncate({str(ledger)!r}, 0)"),
+            f"{shlex.quote(SANDBOX_PYTHON)} -c " + shlex.quote(f"import os; os.truncate({str(ledger)!r}, 0)"),
             "touch code/pwned",
         ]
         if have("file"):
@@ -444,7 +448,7 @@ def test_review_guard_blocks_each_known_bypass():
                 "n = struct.unpack('i', fcntl.ioctl(r, 0x541B, bytes(4)))[0]\n"
                 "sys.exit(0 if n == 3 else 6)\n"
             )
-            r = run_as_agy(f"{shlex.quote(sys.executable)} code/attr.py")
+            r = run_as_agy(f"{shlex.quote(SANDBOX_PYTHON)} code/attr.py")
             assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
 
         # PR code cannot signal processes outside the sandbox (Landlock scoping from ABI 6, the
@@ -497,7 +501,7 @@ def test_review_guard_blocks_each_known_bypass():
             "        continue\n"
             "    sys.exit(3)\n"
         )
-        r = run_as_agy(f"{shlex.quote(sys.executable)} code/net.py")
+        r = run_as_agy(f"{shlex.quote(SANDBOX_PYTHON)} code/net.py")
         assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
 
 
