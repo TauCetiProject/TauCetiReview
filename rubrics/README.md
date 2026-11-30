@@ -3,8 +3,10 @@
 Each file here is the prompt for one review agent. A PR is reviewed by several independent
 agents, each judging a single angle. An agent's full prompt is `_common.md` (the shared
 protocol), then the pull request, then its angle file. The angle comes last so that every
-rubric of a round shares the same context. Claude Code owns its cache breakpoints; reuse of
-that PR-context prefix across independent rubric calls is not guaranteed.
+rubric of a round shares the same context. A Claude reviewer receives that context as a first
+turn of its own, which it acknowledges before the angle arrives, so every rubric's first request
+is the same, and the rubrics after the first can read the pull request from the prompt cache
+while that entry is live (see REVIEWING.md, "Claude prompt caching").
 
 Agents run only after CI is green, so the mechanical layer (build, axiom audit, the Mathlib
 linter set, the import boundary) is already satisfied and no agent re-checks it.

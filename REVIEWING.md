@@ -309,14 +309,50 @@ A backend with `historical = True` publishes retained commit-bound verdicts afte
 PR closes or its head moves. Native findings then use the existing head-bound
 conversation fallback, preserving required-finding ordering and contestability.
 
-### Claude cache-breakpoint compatibility
+### Claude prompt caching
 
-Review leaves cache-breakpoint allocation to Claude Code. It sends the complete
-rubric prompt as user content, so the CLI can add its own tool-turn markers
-without an extra Review marker exceeding the API limit. Each rubric still runs
-independently. This compatibility path does not promise shared PR-context cache
-hits between rubrics; a future session-caching change must preserve isolation.
+Review leaves cache-breakpoint allocation to Claude Code and adds no
+`cache_control` of its own, so the CLI's tool-turn markers can never take a
+request past the API's limit of four. It sends each rubric's prompt as two user
+turns of one session: first the shared protocol and pull request, with a fixed
+request to reply `READY`, then the rubric. Claude Code sends the first turn as a
+request of its own and puts its last-message breakpoint on it. That request is
+the same for every rubric of a round, so the first rubric writes the pull request
+to the prompt cache and the others read it. Each rubric still runs in its own
+session: no rubric sees another's acknowledgement, thinking or review.
 
-The opt-in `tests/native_cache_breakpoints.py --claude /path/to/claude --report /tmp/cache-result.json`
-checks real CLI tool turns against a local fake API. It uses synthetic credentials
-and makes no paid provider calls.
+The saving is conditional. A later rubric reads the entry only if it starts within
+the cache lifetime (five minutes since a Claude rubric of the round last started),
+and only if the CLI builds the same first request, so a round with one Claude
+rubric pays the acknowledgement turn (about $0.0025) for nothing. Each run's
+`tool_trace_meta.acknowledgement` records how the session handled the READY
+request: `ready`, `deviated` (it said more), `used_tools`, `failed` or `missing`
+(no separate turn). The model's words are not recorded.
+
+The transport relies on Claude Code sending queued stdin turns as separate
+requests, which is CLI behaviour, not a documented contract. So:
+- The workflows pin Claude Code (`npm install -g @anthropic-ai/claude-code@2.1.332`),
+  and so does TauCetiWorker's Docker image. Move a pin only after
+  `tests/claude_release_check.sh /path/to/new/claude` passes on that version. The
+  `claude-native` CI job runs that check on the pinned version and fails if the review
+  workflows pin a different one.
+- If a session ends at the acknowledgement (the CLI dropped the second turn, or a
+  failed acknowledgement request left a merged turn the model answered with READY),
+  `run_claude` repeats that rubric at once as a single turn, keeps both runs' cost,
+  records `tool_trace_meta.transport_fallback: acknowledgement_only` and says so on
+  stderr. A CLI change then costs the saving, not every Claude verdict. Whatever the
+  exit status, an acknowledgement reply's text is dropped (`tool_trace_meta.acknowledgement_text:
+  dropped`), keeping the run's cost and error fields, so it reaches neither the store
+  nor the transcript archive; a failed run is left to the round's ordinary retry.
+- `TAUCETI_REVIEW_CLAUDE_TRANSPORT=single-turn` in the runner's environment switches
+  back to sending the whole prompt as one turn, with no cross-rubric sharing. The
+  default is `two-turn`; any other value is refused.
+
+`tests/claude_release_check.sh` runs `tests/native_cache_breakpoints.py` against a
+local fake API for both transports, with the CLI's tool-turn breakpoint flag off and
+on, and with a fake API that acknowledges as asked, adds prose, calls a tool first, or
+refuses the acknowledgement request. The fixture models the API's prompt cache to check that the rubrics after the
+first read the pull request instead of writing it again, that no request carries
+more than four breakpoints, and that a run's cost covers all of its requests. The
+model checks the transport, not dollars: it has no TTL or minimum length. It uses
+synthetic credentials and makes no paid provider calls.
