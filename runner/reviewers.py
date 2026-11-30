@@ -302,6 +302,9 @@ def reviewer_env(provider, keys, subscription=False):
             if proxy_url:
                 env["HTTPS_PROXY"] = proxy_url
                 env["NO_PROXY"] = _AGY_OAUTH_NO_PROXY
+                ca_file = _agy_oauth_ca_file()
+                if ca_file:
+                    env["SSL_CERT_FILE"] = ca_file
     elif provider in OPENROUTER_MODELS:
         # OpenRouter via pi: there is no subscription/OAuth concept — it is always an API
         # key, in both auth modes. The clean HOME carries ONLY this key, so a prompt-injected
@@ -876,7 +879,6 @@ _AGY_OAUTH_NO_PROXY = (
     "daily-cloudcode-pa.googleapis.com,"
     "cloudcode-pa.googleapis.com,"
     "jetski-webchannel.googleapis.com,"
-    "www.googleapis.com,"
     "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 )
 _AGY_OAUTH_PROXY_RE = re.compile(r"^http://127\.0\.0\.1:(\d{1,5})$")
@@ -893,6 +895,23 @@ def _agy_oauth_proxy_url(env=None):
         return None
     port = int(m.group(1))
     return raw if 1 <= port <= 65535 else None
+
+
+def _agy_oauth_ca_file(env=None):
+    """Return validated ephemeral OAuth CA bundle path only inside a container boundary."""
+    if not _agy_disable_inner_sandbox(env):
+        return None
+    src = env if env is not None else os.environ
+    raw = (src.get("TAUCETI_AGY_OAUTH_CA_FILE") or "").strip()
+    if not raw or "\x00" in raw or not os.path.isabs(raw):
+        return None
+    try:
+        p = pathlib.Path(raw)
+        if p.is_file():
+            return str(p)
+    except OSError:
+        return None
+    return None
 
 
 def _agy_disable_inner_sandbox(env=None):
