@@ -5,7 +5,8 @@ Imported directly by runner/reviewers.py AND staged into a private temp dir (nev
 Antigravity's PreToolUse hook, matching `codex exec -s read-only` + `inherit=none`:
 - Hook mode rewrites each `run_command` via PreToolUse `overwrite` to exec `--exec <root> -- <cmd>`.
 - Launcher mode strips environment secrets, locks `<workspace>` read-only with no `$HOME`/`/etc/bubble`
-  or `/proc` access (Linux Landlock / macOS Seatbelt), blocks all sockets (seccomp-BPF / Seatbelt),
+  or `/proc` access (Linux Landlock / macOS Seatbelt), blocks all sockets and file metadata changes
+  (seccomp-BPF / Seatbelt), closes inherited descriptors,
   and fails closed if OS sandboxing is unavailable.
 """
 
@@ -20,6 +21,10 @@ import struct
 import sys
 
 _ALLOWED_TOOLS = frozenset({"read_file", "run_command"})
+_READ_FILE_PATH_KEYS = ("Path", "path", "file_path", "AbsolutePath")
+# A persistent or daemon terminal would outlive the wrapped command and take later input outside
+# the launcher, and BypassSandbox asks agy to skip its own sandbox.
+_RUN_COMMAND_FORBIDDEN_ARGS = ("BypassSandbox", "IsDaemon", "RunPersistent", "RequestedTerminalID")
 
 # Linux Landlock & prctl constants (syscall numbers identical on x86_64 and aarch64).
 _SYS_LANDLOCK_CREATE_RULESET = 444
@@ -53,10 +58,54 @@ _SECCOMP_RET_KILL_PROCESS = 0x80000000
 _SECCOMP_RET_ERRNO = 0x00050000
 _SECCOMP_RET_ALLOW = 0x7FFF0000
 
+# Syscalls the sandboxed command may not make, per architecture. Sockets (and io_uring, which can
+# open them) are denied so nothing in the sandbox reaches the network or a Unix socket. Landlock does
+# not cover file metadata (chmod, chown, xattrs, timestamps) at any ABI, nor truncate(2) before ABI 3,
+# so those are denied here too: otherwise a command could chmod or truncate a file it cannot open for
+# writing, such as the read-write review store.
+_DENIED_SYSCALLS = (
+    "socket", "connect", "sendto", "sendmsg", "bind", "listen", "socketpair", "sendmmsg",
+    "io_uring_setup",
+    "truncate", "ftruncate",
+    "chmod", "fchmod", "fchmodat", "fchmodat2",
+    "chown", "fchown", "lchown", "fchownat",
+    "setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr", "fremovexattr",
+    "setxattrat", "removexattrat",
+    "utime", "utimes", "futimesat", "utimensat",
+)
+_SYSCALL_NUMBERS = {
+    # From the kernel's asm/unistd_64.h.
+    "x86_64": {
+        "socket": 41, "connect": 42, "sendto": 44, "sendmsg": 46, "bind": 49, "listen": 50,
+        "socketpair": 53, "sendmmsg": 307, "io_uring_setup": 425,
+        "truncate": 76, "ftruncate": 77,
+        "chmod": 90, "fchmod": 91, "fchmodat": 268, "fchmodat2": 452,
+        "chown": 92, "fchown": 93, "lchown": 94, "fchownat": 260,
+        "setxattr": 188, "lsetxattr": 189, "fsetxattr": 190,
+        "removexattr": 197, "lremovexattr": 198, "fremovexattr": 199,
+        "setxattrat": 463, "removexattrat": 466,
+        "utime": 132, "utimes": 235, "futimesat": 261, "utimensat": 280,
+    },
+    # From asm-generic/unistd.h. aarch64 has no chmod, chown, lchown, utime, utimes or futimesat.
+    "aarch64": {
+        "socket": 198, "connect": 203, "sendto": 206, "sendmsg": 211, "bind": 200, "listen": 201,
+        "socketpair": 199, "sendmmsg": 269, "io_uring_setup": 425,
+        "truncate": 45, "ftruncate": 46,
+        "fchmod": 52, "fchmodat": 53, "fchmodat2": 452,
+        "fchown": 55, "fchownat": 54,
+        "setxattr": 5, "lsetxattr": 6, "fsetxattr": 7,
+        "removexattr": 14, "lremovexattr": 15, "fremovexattr": 16,
+        "setxattrat": 463, "removexattrat": 466,
+        "utimensat": 88,
+    },
+}
 _SECCOMP_ARCH = {
-    # (audit_arch, deny_x32_ge, (socket, connect, sendto, sendmsg, bind, listen, socketpair, sendmmsg, io_uring_setup))
-    "x86_64": (0xC000003E, 0x40000000, (41, 42, 44, 46, 49, 50, 53, 307, 425)),
-    "aarch64": (0xC00000B7, None, (198, 203, 206, 211, 200, 201, 199, 269, 425)),
+    # (audit_arch, deny_x32_ge, denied syscall numbers)
+    arch: (audit, x32, tuple(nums[name] for name in _DENIED_SYSCALLS if name in nums))
+    for arch, audit, x32, nums in (
+        ("x86_64", 0xC000003E, 0x40000000, _SYSCALL_NUMBERS["x86_64"]),
+        ("aarch64", 0xC00000B7, None, _SYSCALL_NUMBERS["aarch64"]),
+    )
 }
 
 
@@ -102,14 +151,20 @@ def decide(
 
     real_root = os.path.realpath(workspace_root)
     if name == "read_file":
-        raw = args.get("Path") if "Path" in args else (args.get("path") if "path" in args else args.get("file_path"))
-        ok, reason = _inside_workspace(raw, real_root)
-        return (True, "", None) if ok else (False, reason, None)
+        # Check every path argument the tool might honour, not just the first one present, so a call
+        # that names a workspace file under one key and a secret under another is refused.
+        present = [k for k in _READ_FILE_PATH_KEYS if k in args]
+        if not present:
+            return False, "read_file call names no path", None
+        for key in present:
+            ok, reason = _inside_workspace(args[key], real_root)
+            if not ok:
+                return False, reason, None
+        return True, "", None
 
-    if args.get("BypassSandbox"):
-        return False, "BypassSandbox is forbidden in read-only review mode", None
-    if args.get("IsDaemon"):
-        return False, "IsDaemon is forbidden in read-only review mode", None
+    for key in _RUN_COMMAND_FORBIDDEN_ARGS:
+        if args.get(key):
+            return False, f"{key} is forbidden in read-only review mode", None
     cmd = args.get("CommandLine")
     if not isinstance(cmd, str) or not cmd.strip() or "\x00" in cmd:
         return False, "empty or invalid CommandLine", None
@@ -120,7 +175,12 @@ def decide(
 
 
 def _clean_exec_env() -> dict[str, str]:
-    default_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" if sys.platform == "darwin" else "/usr/local/bin:/usr/bin:/bin"
+    if sys.platform == "darwin":
+        default_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    else:
+        default_path = "/usr/local/bin:/usr/bin:/bin"
+        if os.path.isdir("/run/current-system/sw/bin"):
+            default_path += ":/run/current-system/sw/bin"
     return {
         "PATH": default_path,
         "LC_ALL": "C.UTF-8",
@@ -181,7 +241,8 @@ def _apply_linux_landlock(libc: ctypes.CDLL, real_root: str) -> None:
     try:
         # Workspace + toolchain binaries/libs only. Omit $HOME, /etc/bubble, /etc/profile.d, and /proc.
         add_path(real_root, ro_dir, ro_file)
-        for p in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32"):
+        # /nix/store holds every binary and library on NixOS hosts; it is world-readable by design.
+        for p in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/nix/store"):
             add_path(p, ro_dir, ro_file)
         for p in (
             "/etc/ld.so.cache",
@@ -275,6 +336,8 @@ def _exec_sandboxed(workspace_root: str, cmd: str) -> int:
         print(f"agy_review_guard: invalid workspace root {workspace_root!r}", file=sys.stderr)
         return 126
     clean_env = _clean_exec_env()
+    # Descriptors agy left open (a socket, a writable file) would carry access the sandbox denies.
+    os.closerange(3, os.sysconf("SC_OPEN_MAX") if hasattr(os, "sysconf") else 1024)
 
     if sys.platform.startswith("linux"):
         try:

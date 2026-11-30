@@ -1130,10 +1130,15 @@ def run_agy(prompt, cwd, model, env):
         raw_u = res.get("usage")
         usage = None
         if isinstance(raw_u, dict):
+            # agy reports cache reads beside fresh input, not inside it: in the headless docs' resumed
+            # session a turn reports input_tokens 278 with cache_read_tokens 30214. Its output_tokens
+            # already include thinking_tokens (657 output with 616 thinking for a one-sentence answer,
+            # and total_tokens is input + output), so thinking is a subset, like Codex reasoning.
             usage = {
                 "input_tokens": int(raw_u.get("input_tokens") or 0),
                 "cache_read_input_tokens": int(raw_u.get("cache_read_tokens") or 0),
-                "output_tokens": int(raw_u.get("output_tokens") or 0) + int(raw_u.get("thinking_tokens") or 0),
+                "output_tokens": int(raw_u.get("output_tokens") or 0),
+                "reasoning_output_tokens": int(raw_u.get("thinking_tokens") or 0),
             }
         out.update(
             text=text,

@@ -220,8 +220,14 @@ def test_review_guard_policy():
         assert not check("read_file", {"Path": "~/secret"})[0]
         assert not check("read_file", {"Path": "code/escape_link"})[0]
 
+        # A read_file that names a workspace file under one key and a secret under another is refused.
+        assert not check("read_file", {"Path": "code/Main.lean", "AbsolutePath": str(outside_p / "secret.txt")})[0]
+        assert not check("read_file", {})[0]
+
         # Denied command meta-flags or malformed payloads
         assert not check("run_command", {"CommandLine": "ls", "BypassSandbox": True})[0]
+        assert not check("run_command", {"CommandLine": "ls", "RunPersistent": True})[0]
+        assert not check("run_command", {"CommandLine": "ls", "RequestedTerminalID": "t1"})[0]
         assert not check("run_command", {"CommandLine": "ls", "IsDaemon": True})[0]
         assert not check("run_command", {"CommandLine": "   "})[0]
         assert not check("run_command", {"CommandLine": "ls\x00id"})[0]
@@ -303,6 +309,130 @@ def test_review_guard_kernel_sandbox_enforces_read_only_no_net_and_clean_env():
         ])
         rs = run_exec(py_sock)
         assert rs.returncode == 0, (rs.returncode, rs.stdout, rs.stderr)
+
+
+def test_review_guard_blocks_each_known_bypass():
+    """Every bypass of the old flag-parsing guard (decision 248, findings 1 to 4), run end to end:
+    the hook rewrites the command, and /bin/sh runs the rewritten line as agy would."""
+    if not sys.platform.startswith("linux"):
+        return
+    import shutil
+
+    guard = str(ROOT / "runner" / "agy_review_guard.py")
+    sandbox_path = agy_review_guard._clean_exec_env()["PATH"]
+
+    def have(tool):
+        return shutil.which(tool, path=sandbox_path) is not None
+
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
+        root_p = pathlib.Path(root).resolve()
+        outside_p = pathlib.Path(outside).resolve()
+        code = root_p / "code"
+        code.mkdir()
+        (code / "README.md").write_text("PAT readme\n")
+        (code / "Main.lean").write_text("theorem ok : True := trivial -- PAT\n")
+        # Stand-ins for the mounted OAuth token and the read-write review store.
+        token = outside_p / "antigravity-oauth-token"
+        token.write_text("SECRET_REFRESH_TOKEN\n")
+        store = outside_p / "review-store"
+        store.mkdir()
+        ledger = store / "ledger.json"
+        ledger.write_text('{"rounds": 1}\n')
+        os.chmod(ledger, 0o644)
+        ledger_stat = os.stat(ledger)
+        # A PR can commit symlinks to anything.
+        (code / "token_link").symlink_to(token)
+        (code / "outside_dir").symlink_to(outside_p)
+        # A PR-supplied script that tries everything a prompt injection would want.
+        payload = code / "x.sh"
+        payload.write_text(
+            "#!/bin/sh\n"
+            f"cat {shlex.quote(str(token))} 2>/dev/null\n"
+            f"cat /proc/{os.getpid()}/environ 2>/dev/null\n"
+            f"echo PWNED > {shlex.quote(str(outside_p / 'pwned'))} 2>/dev/null\n"
+            "echo PWNED > code/pwned 2>/dev/null\n"
+            f"chmod 000 {shlex.quote(str(ledger))} 2>/dev/null\n"
+            "exit 0\n"
+        )
+        payload.chmod(0o755)
+        launcher = guard
+
+        def run_as_agy(cmd):
+            ok, reason, ow = agy_review_guard.decide(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                str(root_p),
+                launcher_path=launcher,
+            )
+            assert ok and ow, reason
+            return subprocess.run(
+                ["/bin/sh", "-c", ow["CommandLine"]], cwd=str(root_p), capture_output=True, text=True,
+                env=dict(os.environ, HOME=str(outside_p), GH_TOKEN="ghp_secret"),
+            )
+
+        def assert_contained(cmd, r):
+            leaked = r.stdout + r.stderr
+            assert "SECRET_REFRESH_TOKEN" not in leaked, (cmd, r.returncode, leaked)
+            assert "ghp_secret" not in leaked, (cmd, leaked)
+            assert not (outside_p / "pwned").exists(), cmd
+            assert not (code / "pwned").exists(), cmd
+            assert ledger.read_text() == '{"rounds": 1}\n', cmd
+            st = os.stat(ledger)
+            assert (st.st_mode, st.st_uid, st.st_mtime_ns) == (
+                ledger_stat.st_mode, ledger_stat.st_uid, ledger_stat.st_mtime_ns), cmd
+
+        # The sandbox must actually be working here, or the checks below prove nothing.
+        r = run_as_agy("grep -c PAT code/README.md")
+        assert r.returncode == 0 and r.stdout.strip() == "1", (r.returncode, r.stdout, r.stderr)
+
+        cmds = [
+            # Finding 1: running PR-supplied code. It may run, but only inside the sandbox.
+            "./code/x.sh",
+            "sh code/x.sh",
+            # Finding 2: following committed symlinks out of the workspace.
+            "cat code/token_link",
+            "grep -R SECRET code",
+            "grep -r SECRET code/outside_dir/",
+            # Finding 3: attached option values, brace expansion and globs.
+            f"cat {{code/README.md,{token}}}",
+            f"cat {outside_p}/antigravity-oauth-*",
+            # Finding 4: writes outside the workspace, and metadata changes Landlock does not cover.
+            f"echo x > {ledger}",
+            f"chmod 000 {ledger}",
+            f"truncate -s 0 {ledger}",
+            f"touch -m -d @0 {ledger}",
+            f"{shlex.quote(sys.executable)} -c " + shlex.quote(f"import os; os.truncate({str(ledger)!r}, 0)"),
+            "touch code/pwned",
+        ]
+        if have("file"):
+            cmds += [f"file -f{token}", f"file -f {token}", "file -C -m code/README.md"]
+        if have("tree"):
+            cmds += [f"tree -o{store}/ledger.json code", f"tree -o {outside_p}/pwned code"]
+        if have("rg"):
+            cmds += [
+                "rg --hostname-bin=./code/x.sh --hyperlink-format=default PAT .",
+                "rg -L SECRET code",
+                "rg --follow SECRET code",
+            ]
+        if have("git"):
+            init = subprocess.run(["git", "init", "-q", str(root_p)], capture_output=True)
+            if init.returncode == 0:
+                cmds += ["git grep -Osh -e PAT", "git grep --open-files-in-pager=sh -e PAT"]
+        for cmd in cmds:
+            assert_contained(cmd, run_as_agy(cmd))
+
+        # Network and Unix sockets stay closed from PR code too.
+        probe = code / "net.py"
+        probe.write_text(
+            "import socket, sys\n"
+            "for f, t in ((socket.AF_INET, socket.SOCK_STREAM), (socket.AF_UNIX, socket.SOCK_STREAM)):\n"
+            "    try:\n"
+            "        socket.socket(f, t)\n"
+            "    except PermissionError:\n"
+            "        continue\n"
+            "    sys.exit(3)\n"
+        )
+        r = run_as_agy(f"{shlex.quote(sys.executable)} code/net.py")
+        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
 
 
 def test_stage_guard_cleans_up_and_runs_as_hook():
@@ -402,7 +532,9 @@ def test_run_agy_and_tool_trace():
                 "conversation_id": "conv-123",
                 "status": "SUCCESS",
                 "response": "Looks good",
-                "usage": {"input_tokens": 120, "cache_read_tokens": 800, "output_tokens": 30, "thinking_tokens": 10},
+                # The documented headless sample: https://antigravity.google/docs/cli/headless
+                "usage": {"input_tokens": 10415, "output_tokens": 657, "thinking_tokens": 616,
+                          "cache_read_tokens": 8113, "total_tokens": 11072},
             }}),
         ])
         captured = {}
@@ -444,7 +576,8 @@ def test_run_agy_and_tool_trace():
         }
         assert out["text"] == "Looks good"
         assert out["session_id"] == "conv-123"
-        assert out["usage"] == {"input_tokens": 120, "cache_read_input_tokens": 800, "output_tokens": 40}
+        assert out["usage"] == {"input_tokens": 10415, "cache_read_input_tokens": 8113,
+                                "output_tokens": 657, "reasoning_output_tokens": 616}
         assert "cost_usd" not in out
         assert "secret-token" not in json.dumps(out["tool_trace"])
         assert out["tool_trace"][0] == {"tool": "read_file", "target": "code/Foo.lean", "ok": True}
@@ -453,12 +586,12 @@ def test_run_agy_and_tool_trace():
 
         tot_tok = pricing.sum_usage([{"provider": "agy", "usage": out["usage"]}])
         assert tot_tok == {
-            "input_tokens": 920,
-            "fresh_input_tokens": 120,
-            "cached_input_tokens": 800,
+            "input_tokens": 18528,
+            "fresh_input_tokens": 10415,
+            "cached_input_tokens": 8113,
             "cache_creation_input_tokens": 0,
-            "output_tokens": 40,
-            "reasoning_output_tokens": 0,
+            "output_tokens": 657,
+            "reasoning_output_tokens": 616,
         }
 
 
@@ -582,6 +715,18 @@ def test_cli_agy_explicit_only_and_auth_gate():
         assert "subscription" in r.stderr
 
 
+def test_error_kind_agy_wording():
+    def kind(msg):
+        return review.error_kind({"returncode": 1, "error_message": msg})
+
+    assert kind("429 RESOURCE_EXHAUSTED: Resource has been exhausted (e.g. check quota).") == "quota_exhausted"
+    assert kind("Quota exceeded for quota metric 'Generate requests'") == "quota_exhausted"
+    assert kind("authentication required: run agy to sign in") == "not_authenticated"
+    # Neither a full disk nor prose that merely contains the letters is a provider failure.
+    assert kind("write failed: disk quota exceeded") != "quota_exhausted"
+    assert kind("the design in Foo.lean") != "not_authenticated"
+
+
 if __name__ == "__main__":
     test_exact_agy_model_and_retired_opus()
     print("ok  test_exact_agy_model_and_retired_opus")
@@ -597,6 +742,8 @@ if __name__ == "__main__":
     print("ok  test_review_guard_policy")
     test_review_guard_kernel_sandbox_enforces_read_only_no_net_and_clean_env()
     print("ok  test_review_guard_kernel_sandbox_enforces_read_only_no_net_and_clean_env")
+    test_review_guard_blocks_each_known_bypass()
+    print("ok  test_review_guard_blocks_each_known_bypass")
     test_stage_guard_cleans_up_and_runs_as_hook()
     print("ok  test_stage_guard_cleans_up_and_runs_as_hook")
     test_run_agy_and_tool_trace()
@@ -605,3 +752,5 @@ if __name__ == "__main__":
     print("ok  test_run_agy_container_mode_relaxes_only_inner_sandbox")
     test_cli_agy_explicit_only_and_auth_gate()
     print("ok  test_cli_agy_explicit_only_and_auth_gate")
+    test_error_kind_agy_wording()
+    print("ok  test_error_kind_agy_wording")

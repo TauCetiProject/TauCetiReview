@@ -63,12 +63,14 @@ _ERROR_KINDS = (
     ("local_admission", re.compile(r"^tauceti-local-admission:", re.M)),
     ("not_authenticated", re.compile(r"not logged in|/login|invalid authentication|unauthorized|401"
                                      r"|token has been revoked|failed to authenticate"
-                                     r"|authentication required|not authenticated|sign in", re.I)),
+                                     r"|authentication required|not authenticated|\bsign in\b", re.I)),
     # The subscription CLIs report an exhausted plan as prose, with no status code anywhere:
     # "You've hit your session limit · resets 9:30pm (UTC)", "You've hit your weekly limit",
     # "You've hit your monthly spend limit". Every one of those is a wait, never a review.
     ("quota_exhausted", re.compile(r"hit your (?:session|weekly|monthly|usage)\b"
-                                   r"|usage limit reached|spend limit|quota exceeded|out of quota", re.I)),
+                                   r"|usage limit reached|spend limit|(?<!disk )quota exceeded|out of quota"
+                                   # Google APIs report an exhausted quota as gRPC status RESOURCE_EXHAUSTED (HTTP 429).
+                                   r"|\bRESOURCE_EXHAUSTED\b", re.I)),
     ("rate_limited", re.compile(r"rate limit|too many requests|429", re.I)),
     ("overloaded", re.compile(r"overloaded|service unavailable|\b(?:502|503|529)\b", re.I)),
     ("timed_out", re.compile(r"timed? ?out|deadline exceeded|\b504\b", re.I)),
