@@ -67,7 +67,9 @@ Merging is performed by the `tauceti-review-bot` GitHub App, which is a **review
 on `main` (no machine user account is used; a GitHub App cannot be a CODEOWNER). A PR is merged
 only when **all** of:
 
-- the newest marked scoreboard comment names the current commit and says every rubric approves;
+- the newest marked scoreboard comment posted by a signer names the current commit and says every
+  rubric approves. Signers are the members of the team named by `TAUCETI_SCOREBOARD_SIGNERS`
+  (default `@TauCetiProject/reviewers`) plus the review App; anyone else's board is ignored;
 - TauCeti CI's trusted `scope` status is green on the current commit, and every changed path is
   under `TauCeti/` or an explicitly allowed root pin; lakefiles are never allowed;
 - any PR touching a Lake pin has a green trusted `bump-guard`;
@@ -90,13 +92,14 @@ must be re-enabled to resume normal operation.
 - **R3 — fork auto-review depends on the sandbox staying airtight.** GitHub-hosted runners are
   not a hard boundary against a determined attacker with network egress; we mitigate to "no
   secret is reachable to exfiltrate," which is the achievable bar.
-- **R7 — scoreboard trust is social.** The merge workflows deliberately apply no
-  author-association gate to scoreboard comments. A PR author without repository write access can
-  post their own all-green board; because the newest board by `updated_at` wins, posting a new board
-  or editing an old one also supersedes a genuine changes-requested board. This can satisfy the
-  review signal, although it cannot bypass the trusted `build` (which carries the axiom audit),
-  `scope`, path-policy, or `bump-guard` checks. Restricting who may supply the review signal would be
-  a separate policy change.
+- **R7 — a signer is trusted wholesale.** Only boards posted by a signer count, so an outsider
+  can neither approve a PR nor supersede a signer's changes-requested board. A signer's board counts
+  on any PR, their own included, since the fleet accounts review their own PRs by design. Anyone with
+  write access to the repository can edit any comment, and the REST rows the gate reads do not name
+  the editor, so write access must stay with people trusted as signers. The worker's board reader
+  (TauCetiTools `survey_facts`) and the CLI's prior-board seeding still read every board; neither
+  admits a PR. None of this bypasses the trusted `build` (which carries the axiom audit), `scope`,
+  path-policy, or `bump-guard` checks.
 - **R6 — a reviewer can read its *own* provider key** via `/proc/self/environ` (the CLI needs
   it to function). Blast radius is one key, only on model compliance with injection. Tracked in
   issue #22; the real fix is uid-separation or a local auth proxy.

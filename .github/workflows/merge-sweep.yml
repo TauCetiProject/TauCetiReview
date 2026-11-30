@@ -110,6 +110,7 @@ jobs:
           permission-checks: write
           permission-issues: write  # create recovery/reservation labels when absent
           permission-workflows: write
+          permission-members: read  # list the scoreboard signers team
         env:
           INPUT_PERMISSION-ACTIONS-VARIABLES: read
 

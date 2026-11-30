@@ -12,6 +12,15 @@ callers should not pass `review_ref`; it exists only to test a different policy
 commit. The sweep runs trusted pinned code and never executes a PR. Permission
 changes do not bypass build or review gates.
 
+## Scoreboard signers
+
+The merge gate counts only scoreboards posted by members of the team named in
+`TAUCETI_SCOREBOARD_SIGNERS` (`runner/signers.py`), so the merge-only and merge-sweep
+tokens request **Organization permissions → Members: Read** to list it. If the
+listing fails, merge-only fails before deciding and the sweep stops before reading
+any PR; neither admits nor withdraws on a guess. Set the variable to a
+comma-separated login list instead to pin the signers without a team.
+
 ## Fork branches
 
 An upstream installation token does not confer write access to contributor
@@ -32,7 +41,8 @@ GitHub login successfully requested the #7077 update. These are separate from
 1. Open https://github.com/organizations/TauCetiProject/settings/apps/tauceti-review-bot/permissions
 2. Set **Repository permissions → Workflows → Read and write**, then **Save changes**.
 3. Open https://github.com/organizations/TauCetiProject/settings/installations/143500674
-4. Click **Review request → Accept new permissions**, if pending.
+4. Set **Organization permissions → Members → Read-only**, if not already granted.
+5. Click **Review request → Accept new permissions**, if pending.
 
 ## Verification
 

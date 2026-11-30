@@ -7,9 +7,9 @@ newest completed scoreboard at the current head is the verdict: a later complete
 an earlier one instead of making every disagreement a permanent veto. A later blocking scoreboard
 makes the review state unsafe and the reconciler dequeues the PR. It is mergeable when that
 completed review state is safe and the shared `decide_merge` rule also holds (build green, TauCeti/-only + allowed
-root/pins, bump-guard for a pin). This is the "no bar" model: trust is the posted comment itself, so a
-contributor with no repo write can still have their review count. The HARD boundary that a forged
-scoreboard cannot bypass remains the CI build + scope + axiom audit + bump-guard checks.
+root/pins, bump-guard for a pin). Only scoreboards posted by a signer count (runner/signers.py: the
+members of the configured team, plus the review App); anyone else's board is ignored. The CI build +
+scope + axiom audit + bump-guard checks still apply on top.
 
 For comments whose meta predates the `states` field, fall back to reading the rendered scoreboard
 table (one row per rubric; the 3rd cell is the state word). Writes `merge.json` like before.
@@ -32,9 +32,12 @@ if os.environ.get("TAUCETI_CONF") or any(arg == "--conf" or arg.startswith("--co
 from merge import read_paths
 from handoff import DEFAULT_RUBRICS, rubrics_for, table_rubrics
 from admission_policy import (SCOREBOARD_MARKER, META_RE, TABLE_ROW_RE, WORD_STATE,
-                              parse_meta, states_from_table as policy_states_from_table, current_scoreboards,
-                              latest_current_scoreboard, load_comments, default_allow_files,
+                              parse_meta, states_from_table as policy_states_from_table,
+                              current_scoreboards as policy_current_scoreboards,
+                              latest_current_scoreboard as policy_latest_current_scoreboard,
+                              load_comments, default_allow_files,
                               decide_from_comments as evaluate_admission)
+import signers as scoreboard_signers
 
 DEFAULT_ALLOW = default_allow_files(os.environ.get("TAUCETI_LEAN_ROOT", "TauCeti"))
 
@@ -46,13 +49,27 @@ def states_from_table(body):
 
 def decide_from_comments(comments, head_sha, required, paths, ci_build, bump_guard,
                          merge_path_prefix=os.environ.get("TAUCETI_LEAN_ROOT", "TauCeti").replace(".", "/") + "/",
-                         merge_allow_file=None, scope="", now=None, merge_base_sha="", self_tested=False):
-    """CLI configuration adapter for the shared, pure admission evaluator."""
+                         merge_allow_file=None, scope="", now=None, merge_base_sha="", self_tested=False,
+                         signers=None):
+    """CLI configuration adapter for the shared, pure admission evaluator. `signers` defaults to
+    the configured set and raises if it cannot be resolved, so no decision is made without one."""
     return evaluate_admission(comments, head_sha, required, paths, ci_build, bump_guard,
                               merge_path_prefix=merge_path_prefix,
                               merge_allow_file=DEFAULT_ALLOW if merge_allow_file is None else merge_allow_file,
-                              table_rubrics=table_rubrics(), scope=scope, now=now,
-                              merge_base_sha=merge_base_sha, self_tested=self_tested)
+                              table_rubrics=table_rubrics(),
+                              signers=scoreboard_signers.resolve() if signers is None else signers,
+                              scope=scope, now=now, merge_base_sha=merge_base_sha,
+                              self_tested=self_tested)
+
+
+def current_scoreboards(comments, head_sha, signers=None):
+    return policy_current_scoreboards(
+        comments, head_sha, scoreboard_signers.resolve() if signers is None else signers)
+
+
+def latest_current_scoreboard(comments, head_sha, signers=None):
+    return policy_latest_current_scoreboard(
+        comments, head_sha, scoreboard_signers.resolve() if signers is None else signers)
 
 
 def resolve_commit_status(repo, head_sha, context):

@@ -8,6 +8,8 @@ import re
 
 
 SCOREBOARD_MARKER = "<!--tauceti-scoreboard-->"
+# CI-run reviews post as the review App, which cannot be a member of the signers team.
+APP_SIGNERS = frozenset({"tauceti-review-bot[bot]"})
 META_RE = re.compile(r"<!--tauceti-meta:v1 (.*?)-->", re.S)
 REBASE_MARKER_RE = re.compile(r"^<!--tauceti-rebase:v1 ([0-9a-f]{40})-->$", re.M)
 STALLED_MARKER_RE = re.compile(r"^<!--tauceti-merge-stalled:v1 ([0-9a-f]{40})-->$", re.M)
@@ -136,13 +138,30 @@ def states_from_table(body, rubrics):
             out[rubric] = WORD_STATE[w]
     return out
 
-def current_scoreboards(comments, head_sha):
-    """Valid scoreboard comments for this exact head. There is deliberately no author access bar:
-    ordinary contributors' posted reviews count, just as they did in the original merge gate."""
+def comment_author(comment):
+    """The posting login, lowercased, from the sweep's compact shape or a raw REST comment."""
+    login = comment.get("author") or (comment.get("user") or {}).get("login") or ""
+    return login.lower() if isinstance(login, str) else ""
+
+
+def signer_set(signers):
+    """`signers` as lowercased logins; None when it names nobody, which every gate refuses."""
+    if signers is None or isinstance(signers, str):
+        return None
+    out = frozenset(s.lower() for s in signers if isinstance(s, str) and s)
+    return out or None
+
+
+def current_scoreboards(comments, head_sha, signers):
+    """Valid scoreboard comments for this exact head posted by one of `signers` (see signers.py).
+    A board from anyone else is ignored, so it can neither approve nor supersede a signed one."""
+    signers = signer_set(signers)
+    if signers is None:
+        return []
     out = []
     for comment in comments:
         body = comment.get("body") or ""
-        if SCOREBOARD_MARKER not in body:
+        if SCOREBOARD_MARKER not in body or comment_author(comment) not in signers:
             continue
         meta = parse_meta(body)
         if meta and meta.get("head_sha") == head_sha:
@@ -155,7 +174,7 @@ def comment_id(comment):
     text = str(value) if isinstance(value, (int, str)) and not isinstance(value, bool) else ""
     return int(text) if re.fullmatch(r"[0-9]+", text) else -1
 
-def latest_current_scoreboard(comments, head_sha):
+def latest_current_scoreboard(comments, head_sha, signers):
     """The newest completed scoreboard for this exact head.
 
     Review init posts an in-progress scoreboard before running models. Ignore those while any
@@ -166,7 +185,7 @@ def latest_current_scoreboard(comments, head_sha):
     scoreboards edited in the same second resolve the same way whatever order a source returns
     them in. Input position is the last tie-break, for comments without a numeric id.
     """
-    boards = current_scoreboards(comments, head_sha)
+    boards = current_scoreboards(comments, head_sha, signers)
     if not boards:
         return None
     completed = [b for b in boards if b[1].get("mode") != "init"]
@@ -202,9 +221,12 @@ def load_comments(text):
     return out
 
 def decide_from_comments(comments, head_sha, required, paths, ci_build, bump_guard, *,
-                         merge_path_prefix, merge_allow_file, table_rubrics, scope="", now=None,
-                         merge_base_sha="", self_tested=False):
+                         merge_path_prefix, merge_allow_file, table_rubrics, signers, scope="",
+                         now=None, merge_base_sha="", self_tested=False):
     """The gate shared by merge-only and the sweep.
+
+    Only scoreboards posted by `signers` (lowercased logins, see signers.py) are read; with no
+    signers every PR is refused.
 
     A verdict is bound to the diff it judged, which `head_sha` alone does not pin: retargeting the
     PR or rewriting the base branch changes the diff under the same head. The diff is fully
@@ -223,7 +245,10 @@ def decide_from_comments(comments, head_sha, required, paths, ci_build, bump_gua
     if not required:
         return {"review_safe": False, "merge": False,
                 "reason": "no rubric set; refusing to merge", "head_sha": head_sha}
-    latest = latest_current_scoreboard(comments, head_sha)
+    if signer_set(signers) is None:
+        return {"review_safe": False, "merge": False,
+                "reason": "no scoreboard signers configured; refusing", "head_sha": head_sha}
+    latest = latest_current_scoreboard(comments, head_sha, signers)
     if latest is None:
         return {"review_safe": False, "merge": False,
                 "reason": "no scoreboard comment for the current head; refusing",

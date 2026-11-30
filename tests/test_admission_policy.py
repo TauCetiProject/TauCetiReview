@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -80,7 +81,8 @@ from runner import admission_policy
 assert not any(name in sys.modules for name in ('review', 'runner.review', 'reviewers', 'tauceti_tools'))
 assert not admission_policy.decide_from_comments([], 'a' * 40, {'correctness'},
     {'TauCeti/A.lean'}, 'SUCCESS', '', scope='SUCCESS',
-    merge_path_prefix='TauCeti/', merge_allow_file=[], table_rubrics=['correctness'])['merge']
+    merge_path_prefix='TauCeti/', merge_allow_file=[], table_rubrics=['correctness'],
+    signers={'reviewer'})['merge']
 """
         result = subprocess.run([sys.executable, "-c", script], cwd=ROOT,
                                 env={**os.environ, "TAUCETI_CONF": "/nonexistent/policy-test.toml"},
@@ -92,10 +94,10 @@ assert not admission_policy.decide_from_comments([], 'a' * 40, {'correctness'},
         meta = {"head_sha": head, "merge_base_sha": base, "mode": "commit"}
         board = "<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 " + json.dumps(meta) + "-->\n"
         board += "| 🟢 | [custom-rubric](url) | approved | judge | reason |"
-        decision = policy.decide_from_comments([{"body": board}], head, {"custom-rubric"},
-                                              {"Project/A.lean"}, "SUCCESS", "",
+        decision = policy.decide_from_comments([{"body": board, "author": "reviewer"}], head,
+                                              {"custom-rubric"}, {"Project/A.lean"}, "SUCCESS", "",
                                               merge_path_prefix="Project/", merge_allow_file=[],
-                                              table_rubrics=["custom-rubric"],
+                                              table_rubrics=["custom-rubric"], signers={"reviewer"},
                                               scope="SUCCESS", merge_base_sha=base)
         self.assertTrue(decision["review_safe"] and decision["merge"], decision)
 
@@ -119,8 +121,9 @@ assert not admission_policy.decide_from_comments([], 'a' * 40, {'correctness'},
                         states["security"] = state
                         meta = {"head_sha": head, "merge_base_sha": base, "states": states}
                         comments.write_text(json.dumps([{"body": "<!--tauceti-scoreboard-->\n"
-                            "<!--tauceti-meta:v1 " + json.dumps(meta) + "-->"}]))
+                            "<!--tauceti-meta:v1 " + json.dumps(meta) + "-->", "author": "reviewer"}]))
                         env = {k: v for k, v in os.environ.items() if not k.startswith("TAUCETI_")}
+                        env["TAUCETI_SCOREBOARD_SIGNERS"] = "reviewer"
                         argv = [sys.executable, str(ROOT / "runner/merge_from_scoreboard.py"),
                                 "--pr", "1", "--head-sha", head, "--merge-base-sha", base,
                                 "--comments-file", str(comments), "--paths-file", str(paths),
@@ -138,13 +141,13 @@ assert not admission_policy.decide_from_comments([], 'a' * 40, {'correctness'},
 
         def board(cid, state):
             meta = {"head_sha": head, "merge_base_sha": "b" * 40, "states": {"reuse": state}}
-            return {"id": cid, "updated_at": "2026-11-16T18:00:00Z",
+            return {"id": cid, "updated_at": "2026-11-16T18:00:00Z", "author": "reviewer",
                     "body": "<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 " + json.dumps(meta) + "-->"}
 
         boards = [board(7, "green"), board(12, "blocking_request"), board(9, "green")]
         for comments in itertools.permutations(boards):
             with self.subTest(order=[c["id"] for c in comments]):
-                self.assertEqual(policy.latest_current_scoreboard(list(comments), head)[0]["id"], 12)
+                self.assertEqual(policy.latest_current_scoreboard(list(comments), head, {"reviewer"})[0]["id"], 12)
         self.assertEqual(policy.comment_id({"id": True}), -1)
         self.assertEqual(policy.comment_id({"id": " 5"}), -1)
 
@@ -165,7 +168,7 @@ assert not admission_policy.decide_from_comments([], 'a' * 40, {'correctness'},
                         "states": {"reuse": rng.choice(["green", "blocking_request"])}, "n": cid}
                 if rng.random() < 0.2:
                     meta["mode"] = "init"
-                comments.append({"id": cid, "created_at": "2026-11-16T00:00:00Z",
+                comments.append({"id": cid, "created_at": "2026-11-16T00:00:00Z", "author": "reviewer",
                                  "updated_at": "2026-11-16T0%d:00:00Z" % rng.randrange(3),
                                  "body": "<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 "
                                          + json.dumps(meta) + "-->"})
@@ -174,8 +177,66 @@ assert not admission_policy.decide_from_comments([], 'a' * 40, {'correctness'},
             if not seen or seen["head_sha"] != head:
                 continue
             compared += 1
-            self.assertEqual(policy.latest_current_scoreboard(comments, head)[1]["n"], seen["n"])
+            self.assertEqual(policy.latest_current_scoreboard(comments, head, {"reviewer"})[1]["n"], seen["n"])
         self.assertGreater(compared, 100)
+
+
+class SignerTests(unittest.TestCase):
+    HEAD, BASE = "a" * 40, "b" * 40
+
+    def board(self, author, state, updated="2026-11-20T00:00:00Z", raw=False):
+        meta = {"head_sha": self.HEAD, "merge_base_sha": self.BASE, "mode": "commit",
+                "states": {"correctness": state}}
+        row = {"body": "<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 " + json.dumps(meta) + "-->",
+               "updated_at": updated}
+        return row | ({"user": {"login": author}} if raw else {"author": author})
+
+    def decide(self, comments, signers):
+        return policy.decide_from_comments(
+            comments, self.HEAD, {"correctness"}, {"TauCeti/A.lean"}, "SUCCESS", "", scope="SUCCESS",
+            merge_path_prefix="TauCeti/", merge_allow_file=[], table_rubrics=["correctness"],
+            signers=signers, merge_base_sha=self.BASE)
+
+    def test_only_a_signer_board_can_approve(self):
+        self.assertTrue(self.decide([self.board("Reviewer", "green")], {"reviewer"})["merge"])
+        self.assertTrue(self.decide([self.board("reviewer", "green", raw=True)], {"REVIEWER"})["merge"])
+        refused = self.decide([self.board("author", "green")], {"reviewer"})
+        self.assertFalse(refused["review_safe"] or refused["merge"], refused)
+        self.assertFalse(self.decide([self.board("", "green")], {"reviewer"})["merge"])
+
+    def test_an_outsider_board_cannot_supersede_a_signed_one(self):
+        comments = [self.board("reviewer", "blocking_request", "2026-11-20T00:00:00Z"),
+                    self.board("author", "green", "2026-11-21T00:00:00Z")]
+        self.assertFalse(self.decide(comments, {"reviewer"})["review_safe"])
+        self.assertEqual(policy.comment_author(
+            policy.latest_current_scoreboard(comments, self.HEAD, {"reviewer"})[0]), "reviewer")
+
+    def test_no_signers_refuses_everything(self):
+        for signers in (None, set(), "reviewer", {""}):
+            with self.subTest(signers=signers):
+                decision = self.decide([self.board("reviewer", "green")], signers)
+                self.assertFalse(decision["review_safe"] or decision["merge"])
+                self.assertIn("signers", decision["reason"])
+
+    def test_resolve_reads_a_team_or_a_login_list(self):
+        sys.path.insert(0, str(ROOT / "runner"))
+        import signers
+        signers.resolve.cache_clear()
+        self.assertEqual(signers.resolve("Alice, bob"), {"alice", "bob"} | policy.APP_SIGNERS)
+        pages = json.dumps([[{"login": "Alice"}], [{"login": "carol"}]])
+        ok = subprocess.CompletedProcess([], 0, pages, "")
+        with unittest.mock.patch.object(signers.api_budget, "run", return_value=ok) as run:
+            self.assertEqual(signers.resolve("@Org/team-x"), {"alice", "carol"} | policy.APP_SIGNERS)
+        self.assertIn("orgs/Org/teams/team-x/members?per_page=100", run.call_args.args[0])
+        for stdout, code in (("[[]]", 0), ("", 1), ("{}", 0), ('[[{"login": 3}]]', 0)):
+            with self.subTest(stdout=stdout, code=code), unittest.mock.patch.object(
+                    signers.api_budget, "run", return_value=subprocess.CompletedProcess([], code, stdout, "no")):
+                signers.resolve.cache_clear()
+                with self.assertRaises(RuntimeError):
+                    signers.resolve("@Org/team-x")
+        for spec in ("", "@team", "@Org/team/extra", "bob; rm -rf /"):
+            with self.subTest(spec=spec), self.assertRaises(RuntimeError):
+                signers.resolve(spec)
 
 
 if __name__ == "__main__":

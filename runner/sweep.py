@@ -55,6 +55,7 @@ import time
 import backend
 import api_budget
 from merge_from_scoreboard import decide_from_comments
+import signers
 from admission_policy import REBASE_MARKER_RE, STALLED_MARKER_RE, rebase_request_heads
 from pr_diff import pr_diff
 from review import rubrics_for
@@ -746,7 +747,7 @@ def sweep_direct(prs):
                 continue
             head = v["headRefOid"]
             comments = gh_jsonl(["api", "--paginate", f"repos/{REPO}/issues/{n}/comments?per_page=100",
-                                 "--jq", ".[] | {body, updated_at, created_at}"])
+                                 "--jq", ".[] | {body, updated_at, created_at, author: .user.login}"])
             cmp = gh_json(["api", f"repos/{REPO}/compare/{v['baseRefOid']}...{head}?per_page=1"])
             mb = cmp["merge_base_commit"]["sha"]
             paths = pr_diff(REPO, n, head, mb)
@@ -768,6 +769,16 @@ def sweep_direct(prs):
 def main():
     if not REPO:
         print("merge-sweep: REPO env is required", file=sys.stderr)
+        return 1
+    # Resolve before reading any PR: an unresolved set would read every board as unsigned and
+    # withdraw every queued approval.
+    try:
+        signers.resolve()
+    except api_budget.Exhausted:
+        raise
+    except Exception as e:
+        print(f"merge-sweep: scoreboard signers unavailable ({e}); not reconciling", file=sys.stderr)
+        api_budget.check_result(False)
         return 1
     try:
         mode = backend.selected(REPO)["backend"]

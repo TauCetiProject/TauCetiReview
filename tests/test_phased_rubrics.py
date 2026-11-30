@@ -20,6 +20,7 @@ from unittest.mock import patch
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "runner"))
 sys.path.insert(0, str(ROOT / "tests"))
+os.environ.setdefault("TAUCETI_SCOREBOARD_SIGNERS", "reviewer")
 import admission_policy  # noqa: E402
 import handoff  # noqa: E402
 import merge_from_scoreboard as gate  # noqa: E402
@@ -46,7 +47,7 @@ def cutoff(value, repo=REPO):
 def scoreboard(states):
     meta = {"head_sha": HEAD, "merge_base_sha": BASE, "mode": "commit", "states": states}
     return [{"body": f"<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 {json.dumps(meta)}-->",
-             "updated_at": "2026-01-01T00:00:00Z"}]
+             "updated_at": "2026-01-01T00:00:00Z", "author": "reviewer"}]
 
 
 def table_scoreboard(words):
@@ -55,7 +56,7 @@ def table_scoreboard(words):
     rows = [f"| ✅ | [{rubric}](url) | {word} | `judge` | summary |" for rubric, word in words.items()]
     body = "\n".join(["<!--tauceti-scoreboard-->", "| | rubric | state | judge | summary |",
                       "|---|---|---|---|---|", *rows, f"<!--tauceti-meta:v1 {json.dumps(meta)}-->"])
-    return [{"body": body, "updated_at": "2026-01-01T00:00:00Z"}]
+    return [{"body": body, "updated_at": "2026-01-01T00:00:00Z", "author": "reviewer"}]
 
 
 TEN_GREEN = {r: "green" for r in TEN}
