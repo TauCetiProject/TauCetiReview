@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Shared prompt layout and CLI-owned cache-breakpoint compatibility.
+"""Shared prompt layout and the two-turn Claude transport that lets rubrics share a cache entry.
 
-PR context remains user data. Each rubric runs independently; adding our own
+PR context remains user data. Each rubric runs in its own session; adding our own
 breakpoint can exceed the API's four-block limit after a tool call.
 """
 import json, pathlib, sys
@@ -28,40 +28,60 @@ def test_rubrics_share_a_prefix_that_holds_the_pull_request():
     assert "# Naming and notation" in prompts[1].rubric
 
 
-def test_claude_input_keeps_the_whole_prompt_in_one_unmarked_user_block():
-    p = reviewers.build_prompt(RUBRICS, "naming", CTX, "MARKER")
-    msg = json.loads(reviewers.claude_input(p))
-    assert msg["type"] == "user" and msg["message"]["role"] == "user"
-    assert msg["message"]["content"] == [{"type": "text", "text": str(p)}]
-    assert "cache_control" not in json.dumps(msg)
+def _turns(stdin_text):
+    lines = stdin_text.splitlines()
+    msgs = [json.loads(line) for line in lines]
+    assert all(m["type"] == "user" and m["message"]["role"] == "user" for m in msgs)
+    return [[block["text"] for block in m["message"]["content"]] for m in msgs]
+
+
+def test_claude_input_sends_the_shared_part_as_a_first_turn_of_its_own():
+    p = reviewers.build_prompt(RUBRICS, "naming", CTX, "MARKER", "\nreactivation\n")
+    stdin = reviewers.claude_input(p)
+    assert stdin.endswith("\n") and stdin.count("\n") == 2
+    first, second = _turns(stdin)
+    assert first == [p.shared + reviewers._SHARED_TURN_ACK]
+    assert second == [p.rubric]
+    # The rubric, its secret marker and any reactivation block arrive only in the second turn.
+    assert "MARKER" not in first[0] and "reactivation" not in first[0] and "MARKER" in second[0]
+    # We add no breakpoint of our own: Claude Code's four are the API's limit.
+    assert "cache_control" not in stdin
+
+
+def test_every_rubric_of_a_round_sends_the_same_first_turn():
+    stdins = [reviewers.claude_input(reviewers.build_prompt(RUBRICS, r, CTX, f"MARKER-{r}", f"\nre {r}\n"))
+              for r in ("correctness", "naming", "scope")]
+    assert len({s.splitlines()[0] for s in stdins}) == 1
+    assert len({s.splitlines()[1] for s in stdins}) == 3
 
 
 def test_claude_input_accepts_a_plain_prompt():
-    msg = json.loads(reviewers.claude_input("just text"))
-    assert msg["message"]["content"] == [{"type": "text", "text": "just text"}]
+    assert _turns(reviewers.claude_input("just text")) == [["just text"]]
 
 
-def _run_claude_input():
+def _run_claude_input(stdout=""):
     seen = {}
 
     class R:
-        returncode, stdout, stderr = 0, "", ""
+        returncode, stderr = 0, ""
 
+    R.stdout = stdout
     orig_sh = reviewers.sh
     reviewers.sh = lambda argv, **kw: (seen.update(argv=list(argv), **kw), R)[1]
     try:
         p = reviewers.build_prompt(RUBRICS, "naming", CTX, "MARKER")
-        reviewers.run_claude(p, ".", "claude-opus-5-5", {"HOME": "/h"})
+        out = reviewers.run_claude(p, ".", "claude-opus-5-5", {"HOME": "/h"})
     finally:
         reviewers.sh = orig_sh
-    return p, seen
+    return p, seen, out
 
 
-def test_run_claude_streams_one_unmarked_block_with_existing_cli_ttl():
-    p, seen = _run_claude_input()
+def test_run_claude_streams_two_unmarked_turns_with_existing_cli_ttl():
+    p, seen, _ = _run_claude_input()
     argv = seen["argv"]
     assert argv[argv.index("--input-format") + 1] == "stream-json"
-    assert json.loads(seen["stdin_text"])["message"]["content"][0]["text"] == str(p)
+    assert seen["stdin_text"] == reviewers.claude_input(p)
+    assert "".join(t[0] for t in _turns(seen["stdin_text"])) == p.shared + reviewers._SHARED_TURN_ACK + p.rubric
     assert "cache_control" not in seen["stdin_text"]
     # Preserve the existing CLI TTL policy without reserving an extra breakpoint.
     assert seen["env"] == {"HOME": "/h", "CLAUDE_CODE_PROMPT_CACHE_TTL": "5m"}
@@ -70,8 +90,55 @@ def test_run_claude_streams_one_unmarked_block_with_existing_cli_ttl():
 def test_transport_does_not_probe_cli_version_or_add_version_dependent_markers():
     from unittest.mock import patch
     with patch.object(reviewers, "_claude_honours_cache_ttl", side_effect=AssertionError("transport must not probe CLI version")):
-        p, seen = _run_claude_input()
-    assert json.loads(seen["stdin_text"])["message"]["content"] == [{"type": "text", "text": str(p)}]
+        p, seen, _ = _run_claude_input()
+    assert seen["stdin_text"] == reviewers.claude_input(p)
+
+
+def _result(text, cost, usage, denials=()):
+    return json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text,
+                       "total_cost_usd": cost, "session_id": "s", "usage": usage,
+                       "permission_denials": list(denials)})
+
+
+ACK_USAGE = {"input_tokens": 3, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 30000,
+             "output_tokens": 40, "output_tokens_details": {"thinking_tokens": 30},
+             "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+             "service_tier": "standard", "iterations": []}
+REVIEW_USAGE = {"input_tokens": 9, "cache_creation_input_tokens": 5000, "cache_read_input_tokens": 120000,
+                "output_tokens": 2000, "output_tokens_details": {"thinking_tokens": 900},
+                "cache_creation": {"ephemeral_5m_input_tokens": 5000, "ephemeral_1h_input_tokens": 0},
+                "service_tier": "standard", "iterations": []}
+
+
+def test_run_claude_keeps_the_last_turns_review_and_adds_up_both_turns_usage():
+    stdout = "\n".join([json.dumps({"type": "system", "subtype": "init"}),
+                        _result("READY", 0.007, ACK_USAGE, [{"tool_name": "Bash"}]),
+                        json.dumps({"type": "system", "subtype": "init"}),
+                        _result("the review", 0.09, REVIEW_USAGE)]) + "\n"
+    _, _, out = _run_claude_input(stdout)
+    assert out["text"] == "the review" and out["is_error"] is False
+    # total_cost_usd is already the session's running total, so the last one is the cost.
+    assert out["cost_usd"] == 0.09
+    u = out["usage"]
+    assert (u["input_tokens"], u["cache_creation_input_tokens"], u["cache_read_input_tokens"], u["output_tokens"]) \
+        == (12, 5000, 150000, 2040)
+    assert u["output_tokens_details"] == {"thinking_tokens": 930}
+    assert u["cache_creation"] == {"ephemeral_5m_input_tokens": 5000, "ephemeral_1h_input_tokens": 0}
+    assert u["service_tier"] == "standard"
+    assert out["tool_trace_meta"]["denied_calls"] == 1
+
+
+def test_a_failed_last_turn_is_a_failed_run_even_after_a_good_acknowledgement():
+    failed = json.dumps({"type": "result", "subtype": "success", "is_error": True, "api_error_status": 529,
+                         "result": "API Error: overloaded", "total_cost_usd": 0.007, "usage": {"input_tokens": 1}})
+    _, _, out = _run_claude_input(_result("READY", 0.007, ACK_USAGE) + "\n" + failed + "\n")
+    assert out["text"] == "" and out["is_error"] is True and out["error_status"] == 529
+    assert out["usage"]["input_tokens"] == 4
+
+
+def test_one_result_stream_is_unchanged():
+    _, _, out = _run_claude_input(_result("the review", 0.09, REVIEW_USAGE) + "\n")
+    assert out["text"] == "the review" and out["usage"] == REVIEW_USAGE
 
 
 def test_version_check():

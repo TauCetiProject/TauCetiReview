@@ -126,8 +126,8 @@ def reject_retired_opus(model):
 
 
 # One unguessable token per review process. Claude Code writes paths under HOME into its system
-# prompt. Reusing the path keeps the CLI's system/tool prefix stable between independent rubrics;
-# it does not guarantee shared PR-context cache hits. Each attempt still gets an empty HOME:
+# prompt. Reusing the path keeps the CLI's system/tool prefix, and so every rubric's first request
+# (see claude_input), the same for all rubrics of a round. Each attempt still gets an empty HOME:
 # the same path, wiped before and after use.
 _CLAUDE_HOME_TOKEN = secrets.token_hex(8)
 
@@ -332,9 +332,9 @@ class ReviewPrompt(str):
 
     The text is the whole prompt, so every runner can keep treating it as a string. `shared` is the
     part every rubric of a review round has in common (the shared protocol and the pull request), and
-    `rubric` is the rest. Every runner receives the complete text in the same order. Claude sends
-    one unmarked user-content block, leaving cache-breakpoint allocation to the CLI; sharing a
-    prefix alone does not guarantee that independent rubrics reuse the PR context from cache."""
+    `rubric` is the rest. Every runner receives the complete text in the same order. Claude gets
+    them as two user turns of one session (see claude_input), so the first request of every rubric
+    in a round is the same and later rubrics read the pull request from the prompt cache."""
 
     def __new__(cls, shared, rubric):
         self = super().__new__(cls, shared + rubric)
@@ -350,8 +350,8 @@ def build_prompt(rubrics_dir, rubric, context, marker, rubric_context=""):
 
     `context` must be identical for every rubric in a round (it describes the pull request);
     anything rubric-specific, such as a reactivation block, goes in `rubric_context`, which follows
-    the rubric text. This keeps shared context identical without promising cache reuse across
-    independent rubric calls."""
+    the rubric text. Anything rubric-specific in `context` would make each rubric's first request
+    different and lose the cross-rubric cache reuse."""
     common = (rubrics_dir / "_common.md").read_text()
     angle = (rubrics_dir / f"{rubric}.md").read_text()
     refs = "".join(_reference_block(rubrics_dir, p) for p in RUBRIC_REFERENCES.get(rubric, []))
@@ -439,7 +439,8 @@ def _tool_trace(stream_lines, root):
     outcome: a denied or failed Read must not read as a successful one.
 
     Returns `(trace, meta, result_event)`. Events are consumed as they are parsed and only the
-    terminal result is retained, so a long review does not sit in memory twice."""
+    terminal result is retained, so a long review does not sit in memory twice. With more than one
+    result event (one per user turn), the terminal one carries the summed usage of all of them."""
     trace, pending, result = [], {}, None
     total = malformed = successful = denied = 0
     for line in stream_lines:
@@ -453,7 +454,14 @@ def _tool_trace(stream_lines, root):
             continue
         kind = ev.get("type")
         if kind == "result":
-            result = ev  # last one wins; multi-result streams are not expected
+            # One result event per user turn (claude_input sends two). The last one is the review;
+            # `total_cost_usd` is already the session total, but `usage` and the refusals are per
+            # turn, so add those up.
+            if result is not None:
+                ev = dict(ev, usage=_sum_usage(result.get("usage"), ev.get("usage")),
+                          permission_denials=[*(result.get("permission_denials") or []),
+                                              *(ev.get("permission_denials") or [])])
+            result = ev
             continue
         # The CLI's own announcement that it refused a tool call. Counted, never read further: its
         # `message` names the command that was refused, which is the reviewer's input, not ours.
@@ -504,7 +512,8 @@ def _tool_trace(stream_lines, root):
 
 
 # Keep the existing five-minute CLI cache policy. Review adds no user breakpoint;
-# Claude Code owns the request's breakpoint allocation, including tool turns.
+# Claude Code owns the request's breakpoint allocation, including tool turns. A round's rubrics
+# run back to back, and every rubric's first request reads and so refreshes the shared entry.
 _CLAUDE_CACHE_TTL = "5m"
 
 
@@ -528,14 +537,51 @@ def _claude_cache_env(env):
     return {**env, "CLAUDE_CODE_PROMPT_CACHE_TTL": _CLAUDE_CACHE_TTL}
 
 
-def claude_input(prompt):
-    """Keep PR context in user content and let Claude Code own all cache breakpoints.
+# Sent after the shared part, as the end of the first user turn. It must be identical for every
+# rubric of a round: it is part of the request every rubric's session sends first.
+_SHARED_TURN_ACK = ("---\n\nThe above is reference material for a review. Your rubric, and the "
+                    "instructions for your review and its output, follow in the next message. Do "
+                    "not start reviewing yet and do not use any tools: reply with exactly READY "
+                    "and nothing else.")
 
-    An extra user breakpoint exceeds the API limit after Claude Code adds its
-    own tool-result breakpoints, including with deployment-pinned 2.1.280.
+
+def claude_input(prompt):
+    """The stream-json input for one rubric: a ReviewPrompt becomes two user turns of one session.
+
+    The first turn is the shared part (protocol and pull request) plus a fixed request to
+    acknowledge it; the second is the rubric. Claude Code sends the first turn as a request of its
+    own and puts its own last-message cache breakpoint on it, so that request is identical for every
+    rubric of a round: the first rubric writes the pull request to the prompt cache and the others
+    read it, at about 1/25 of the price. We add no `cache_control` ourselves. A fifth breakpoint is
+    what the API rejected (Claude Code 2.1.280 and later use up to four after a tool call), and
+    the CLI's own breakpoints already land where they are needed.
+
+    Each rubric acknowledges the pull request in its own session, so one rubric's reply, thinking
+    included, never reaches another rubric. If the CLI ever merged the two turns, or the model used
+    a tool instead of acknowledging, the review would still run with the same content; only the
+    cache saving would be lost. A plain string prompt is one turn, as before.
     """
-    content = [{"type": "text", "text": str(prompt)}]
-    return json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
+    shared, rubric = getattr(prompt, "shared", ""), getattr(prompt, "rubric", "")
+    turns = [shared + _SHARED_TURN_ACK, rubric] if shared and rubric else [str(prompt)]
+    return "".join(json.dumps({"type": "user", "message": {"role": "user", "content": [
+        {"type": "text", "text": text}]}}) + "\n" for text in turns)
+
+
+def _sum_usage(total, usage):
+    """Add one result event's usage to a running total: numbers add, nested counters add, and any
+    other field keeps its latest value."""
+    if not isinstance(usage, dict):
+        return total
+    out = dict(total or {})
+    for key, value in usage.items():
+        prior = out.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float, dict)):
+            out[key] = value
+        elif isinstance(value, dict):
+            out[key] = _sum_usage(prior if isinstance(prior, dict) else {}, value)
+        else:
+            out[key] = (prior if isinstance(prior, (int, float)) and not isinstance(prior, bool) else 0) + value
+    return out
 
 
 def run_claude(prompt, cwd, model, env):

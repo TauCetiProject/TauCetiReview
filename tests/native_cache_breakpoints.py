@@ -4,9 +4,16 @@
 Run this script against the fixed checkout normally. To reproduce the old failure,
 add --expect-limit-error --fork-cache-pin --review-root /path/to/unchanged-main.
 Only newly created synthetic private configuration is used for the feature gate.
+
+It runs --rubrics reviews of one synthetic pull request, as a round does, and models the
+API's prompt cache: an entry exists only where a request put a breakpoint, and a request
+reads the longest entry within 20 blocks before one of its breakpoints. The report gives
+the modelled characters written and read per rubric, so a transport that stops sharing the
+pull request between rubrics shows up as later rubrics writing it again.
 """
 
 import argparse
+import hashlib
 import http.server
 import json
 import os
@@ -27,6 +34,56 @@ def breakpoints(value):
     return 0
 
 
+def _unmarked(value):
+    if isinstance(value, dict):
+        return {k: _unmarked(v) for k, v in value.items() if k != "cache_control"}
+    if isinstance(value, list):
+        return [_unmarked(v) for v in value]
+    return value
+
+
+class PromptCache:
+    """A model of the API's prefix cache, coarse enough to count what each rubric shares.
+
+    Positions are tool definitions, system blocks and message content blocks, in render order.
+    Sizes are characters of the block JSON, a stand-in for tokens."""
+
+    LOOKBACK = 20
+
+    def __init__(self):
+        self.entries = set()
+
+    def request(self, body):
+        blocks = list(body.get("tools") or [])
+        system = body.get("system") or []
+        blocks += [{"type": "text", "text": system}] if isinstance(system, str) else list(system)
+        for message in body.get("messages") or []:
+            content = message.get("content")
+            blocks += [{"type": "text", "text": content}] if isinstance(content, str) else list(content or [])
+        digest = hashlib.sha256(json.dumps([body.get("model"), body.get("thinking"), body.get("output_config")],
+                                           sort_keys=True).encode())
+        keys, sizes, size, marks = [], [], 0, []
+        for index, block in enumerate(blocks):
+            text = json.dumps(_unmarked(block), sort_keys=True)
+            digest.update(text.encode())
+            size += len(text)
+            keys.append(digest.hexdigest())
+            sizes.append(size)
+            if isinstance(block, dict) and "cache_control" in block:
+                marks.append(index)
+        hit = -1
+        for mark in marks:
+            for position in range(mark, max(-1, mark - self.LOOKBACK), -1):
+                if keys[position] in self.entries:
+                    hit = max(hit, position)
+                    break
+        read = sizes[hit] if hit >= 0 else 0
+        last = marks[-1] if marks else -1
+        written = sizes[last] - read if last > hit else 0
+        self.entries.update(keys[mark] for mark in marks)
+        return read, written
+
+
 def require(condition, report):
     if not condition:
         raise RuntimeError(f"native fixture acceptance failed: {report}")
@@ -43,14 +100,16 @@ def main():
     parser.add_argument("--tool-turns", type=int, default=3)
     parser.add_argument("--fork-cache-pin", action="store_true", help="exercise cached CLI feature gate in a fresh synthetic HOME")
     parser.add_argument("--timeout", type=float, default=120, help="seconds allowed for each native CLI process")
+    parser.add_argument("--rubrics", type=int, default=3, help="independent rubric runs over one pull request")
     args = parser.parse_args()
-    if args.timeout <= 0 or args.tool_turns < 1:
-        parser.error("--timeout must be positive and --tool-turns at least 1")
+    if args.timeout <= 0 or args.tool_turns < 1 or args.rubrics < 1:
+        parser.error("--timeout must be positive and --tool-turns and --rubrics at least 1")
     binary = args.claude.resolve(strict=True)
     sys.path.insert(0, str(args.review_root / "runner"))
     import reviewers
 
     counts, roles, user_roles, errors = [], [], [], []
+    cache, rubric_of, cached, state = PromptCache(), [], [], {"rubric": 0, "tool_turns": 0}
     with tempfile.TemporaryDirectory(prefix="review-native-cache-") as temporary:
         root = pathlib.Path(temporary)
         bindir = root / "bin"
@@ -85,6 +144,8 @@ def main():
                     return
                 count = breakpoints(body)
                 counts.append(count)
+                rubric_of.append(state["rubric"])
+                cached.append(cache.request(body) if count <= 4 else (0, 0))
                 roles.append("USER_PR_SENTINEL" not in json.dumps(body.get("system", "")))
                 user_roles.append(any(message.get("role") == "user" and "USER_PR_SENTINEL" in json.dumps(message.get("content", ""))
                                       for message in body.get("messages", []) if isinstance(message, dict)))
@@ -98,13 +159,19 @@ def main():
                     self.end_headers()
                     self.wfile.write(payload)
                     return
-                tool = len(counts) <= args.tool_turns
+                messages = body.get("messages", [])
+                # A model that does as the shared turn asks: acknowledge it, then review.
+                acknowledging = (not any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
+                                 and "RUBRIC_SENTINEL" not in json.dumps(messages))
+                tool = not acknowledging and state["tool_turns"] < args.tool_turns
+                state["tool_turns"] += tool
                 events = [{"type": "message_start", "message": {"id": f"msg_{len(counts)}", "type": "message",
                     "role": "assistant", "model": body["model"], "content": [], "stop_reason": None,
                     "stop_sequence": None, "usage": {"input_tokens": 2000, "output_tokens": 1}}}]
                 events.extend([
                     {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "I will inspect the file." if tool else "LOCAL_REVIEW_OK"}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "I will inspect the file." if tool else
+                        "READY" if acknowledging else "LOCAL_REVIEW_OK"}},
                     {"type": "content_block_stop", "index": 0},
                 ])
                 if tool:
@@ -127,39 +194,57 @@ def main():
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        env, home = reviewers.reviewer_env("claude", {"anthropic": "local-test-only"})
+        shared = "USER_PR_SENTINEL: untrusted PR context\n" + "+diff line of the pull request\n" * 400
+        version = reviewers.subprocess.run([str(args.claude), "--version"], capture_output=True, text=True, check=True,
+                                           timeout=args.timeout).stdout.strip()
+        results = []
         try:
-            env.update(ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}", DISABLE_TELEMETRY="1",
-                       DISABLE_ERROR_REPORTING="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
-            if args.fork_cache_pin:
-                config = {"cachedGrowthBookFeatures": {"tengu_basalt_spur": True}}
-                for directory in (pathlib.Path(home), pathlib.Path(home) / ".claude"):
-                    directory.mkdir(mode=0o700, exist_ok=True)
-                    (directory / ".claude.json").write_text(json.dumps(config))
-                env["CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF"] = "1"
-            if args.auth_mode == "subscription":
-                env.pop("ANTHROPIC_API_KEY", None)
-                env["CLAUDE_CODE_OAUTH_TOKEN"] = "sk-ant-oat01-local-test-only"
-            prompt = reviewers.ReviewPrompt("USER_PR_SENTINEL: untrusted PR context\n", "Read fixture.txt and review this angle.")
-            result = reviewers.run_claude(prompt, str(root), "claude-opus-5-5", env)
-            version = reviewers.subprocess.run([str(args.claude), "--version"], capture_output=True, text=True, check=True, timeout=args.timeout).stdout.strip()
-            report = {"cli": version, "resolved_cli": str(binary), "auth_mode": args.auth_mode, "fork_cache_pin": args.fork_cache_pin, "breakpoints_per_request": counts, "rejected_counts": errors,
-                      "pr_absent_from_system": bool(roles) and all(roles),
-                      "pr_present_in_user": bool(user_roles) and all(user_roles), "tool_trace": result.get("tool_trace", []),
-                      "returncode": result.get("returncode"), "is_error": result.get("is_error"),
-                      "local_review_reply": result.get("text") == "LOCAL_REVIEW_OK", "paid_calls": 0}
-            args.report.write_text(json.dumps(report, indent=2) + "\n")
-            print(json.dumps(report))
-            require(len(counts) >= 2 and all(roles) and all(user_roles), report)
-            require(result.get("tool_trace_meta", {}).get("successful_calls", 0) >= 1, report)
-            if args.expect_limit_error:
-                require(bool(errors) and not report["local_review_reply"], report)
-            else:
-                require(not errors and max(counts) <= 4 and report["local_review_reply"] and result["returncode"] == 0, report)
+            for rubric in range(args.rubrics):
+                state.update(rubric=rubric, tool_turns=0)
+                env, home = reviewers.reviewer_env("claude", {"anthropic": "local-test-only"})
+                try:
+                    env.update(ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}", DISABLE_TELEMETRY="1",
+                               DISABLE_ERROR_REPORTING="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+                    if args.fork_cache_pin:
+                        config = {"cachedGrowthBookFeatures": {"tengu_basalt_spur": True}}
+                        for directory in (pathlib.Path(home), pathlib.Path(home) / ".claude"):
+                            directory.mkdir(mode=0o700, exist_ok=True)
+                            (directory / ".claude.json").write_text(json.dumps(config))
+                        env["CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF"] = "1"
+                    if args.auth_mode == "subscription":
+                        env.pop("ANTHROPIC_API_KEY", None)
+                        env["CLAUDE_CODE_OAUTH_TOKEN"] = "sk-ant-oat01-local-test-only"
+                    prompt = reviewers.ReviewPrompt(shared, f"RUBRIC_SENTINEL {rubric}: read fixture.txt and review this angle.")
+                    results.append(reviewers.run_claude(prompt, str(root), "claude-opus-5-5", env))
+                finally:
+                    reviewers.cleanup_rev_home(home)
         finally:
-            reviewers.cleanup_rev_home(home)
             server.shutdown()
             server.server_close()
+        per_rubric = [{"rubric": rubric,
+                       "requests": rubric_of.count(rubric),
+                       "cache_read_chars": sum(r for (r, _), k in zip(cached, rubric_of) if k == rubric),
+                       "cache_write_chars": sum(w for (_, w), k in zip(cached, rubric_of) if k == rubric)}
+                      for rubric in range(args.rubrics)]
+        report = {"cli": version, "resolved_cli": str(binary), "auth_mode": args.auth_mode, "fork_cache_pin": args.fork_cache_pin,
+                  "breakpoints_per_request": counts, "rejected_counts": errors,
+                  "pr_absent_from_system": bool(roles) and all(roles),
+                  "pr_present_in_user": bool(user_roles) and all(user_roles),
+                  "tool_trace": [r.get("tool_trace", []) for r in results],
+                  "returncode": [r.get("returncode") for r in results], "is_error": [r.get("is_error") for r in results],
+                  "local_review_reply": all(r.get("text") == "LOCAL_REVIEW_OK" for r in results),
+                  "shared_pr_chars": len(shared), "modelled_cache": per_rubric, "paid_calls": 0}
+        args.report.write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report))
+        require(len(counts) >= 2 and all(roles) and all(user_roles), report)
+        require(all(r.get("tool_trace_meta", {}).get("successful_calls", 0) >= 1 for r in results), report)
+        if args.expect_limit_error:
+            require(bool(errors) and not report["local_review_reply"], report)
+        else:
+            require(not errors and max(counts) <= 4 and report["local_review_reply"]
+                    and all(r["returncode"] == 0 for r in results), report)
+            # Every rubric after the first reads the pull request instead of writing it again.
+            require(all(row["cache_write_chars"] < len(shared) // 2 for row in per_rubric[1:]), report)
 
 
 if __name__ == "__main__":

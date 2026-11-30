@@ -309,14 +309,20 @@ A backend with `historical = True` publishes retained commit-bound verdicts afte
 PR closes or its head moves. Native findings then use the existing head-bound
 conversation fallback, preserving required-finding ordering and contestability.
 
-### Claude cache-breakpoint compatibility
+### Claude prompt caching
 
-Review leaves cache-breakpoint allocation to Claude Code. It sends the complete
-rubric prompt as user content, so the CLI can add its own tool-turn markers
-without an extra Review marker exceeding the API limit. Each rubric still runs
-independently. This compatibility path does not promise shared PR-context cache
-hits between rubrics; a future session-caching change must preserve isolation.
+Review leaves cache-breakpoint allocation to Claude Code and adds no
+`cache_control` of its own, so the CLI's tool-turn markers can never take a
+request past the API's limit of four. It sends each rubric's prompt as two user
+turns of one session: first the shared protocol and pull request, with a fixed
+request to reply `READY`, then the rubric. Claude Code sends the first turn as a
+request of its own and puts its last-message breakpoint on it. That request is
+the same for every rubric of a round, so the first rubric writes the pull request
+to the prompt cache and the others read it. Each rubric still runs in its own
+session: no rubric sees another's acknowledgement, thinking or review.
 
 The opt-in `tests/native_cache_breakpoints.py --claude /path/to/claude --report /tmp/cache-result.json`
-checks real CLI tool turns against a local fake API. It uses synthetic credentials
-and makes no paid provider calls.
+runs several rubrics through real CLI tool turns against a local fake API, and
+models the API's prompt cache to check that the rubrics after the first don't
+write the pull request again. It uses synthetic credentials and makes no paid
+provider calls.
