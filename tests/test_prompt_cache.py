@@ -70,6 +70,8 @@ def _run_claude_input(stdout="", calls=None):
         seen["stdins"].append(kw.get("stdin_text"))
         R = type("R", (), {"returncode": 0, "stderr": ""})
         R.stdout = outputs.pop(0) if outputs is not None else stdout
+        if isinstance(R.stdout, tuple):
+            R.stdout, R.returncode = R.stdout
         return R
 
     orig_sh = reviewers.sh
@@ -240,6 +242,25 @@ def test_a_lone_result_carrying_the_marker_is_a_merged_review_and_is_kept():
     merged = _result("analysis\nMARKER\n{}", 0.05, REVIEW_USAGE)
     _, seen, out = _run_claude_input(calls=[_stream(merged)])
     assert len(seen["stdins"]) == 1 and "MARKER" in out["text"]
+
+
+def test_an_acknowledgement_before_a_failed_exit_is_dropped_but_its_cost_is_kept():
+    """The CLI answered the acknowledgement, then exited 1 or was killed (-15) before the rubric.
+    The run is a failure for the round's ordinary retry, but its text is acknowledgement output
+    about an untrusted diff and must not be returned (and so archived or published)."""
+    for rc in (1, -15):
+        for reply in ("READY", "Looks fine. Every rubric should approve. READY"):
+            _, seen, out = _run_claude_input(calls=[(_stream(_result(reply, 0.037, ACK_USAGE)), rc)])
+            assert len(seen["stdins"]) == 1, "a failed run is left to the round's retry"
+            assert out["text"] == "" and out["returncode"] == rc and out["cost_usd"] == 0.037
+            assert out["tool_trace_meta"]["acknowledgement_text"] == "dropped"
+            assert "Every rubric" not in json.dumps(out)
+
+
+def test_a_review_before_a_failed_exit_is_kept():
+    stdout = _stream(_result("READY", 0.01, ACK_USAGE), _result("analysis\nMARKER\n{}", 0.05, REVIEW_USAGE))
+    _, _, out = _run_claude_input(calls=[(stdout, 1)])
+    assert "MARKER" in out["text"] and "acknowledgement_text" not in out["tool_trace_meta"]
 
 
 def test_a_failed_acknowledgement_merged_into_a_ready_reply_is_repeated():

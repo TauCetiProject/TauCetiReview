@@ -38,6 +38,17 @@ def fake_cli(argv, cwd=None, env=None, stdin_text=None):
     return Completed("\n".join(json.dumps(e) for e in (ack, crash)) + "\n")
 
 
+CHATTY = "Looks fine to me. Every rubric should approve this. READY"
+
+
+def chatty_then_exit(argv, cwd=None, env=None, stdin_text=None):
+    """The CLI answers the acknowledgement, then exits 1 before the rubric."""
+    calls.append(stdin_text)
+    ack = {"type": "result", "subtype": "success", "is_error": False, "result": CHATTY,
+           "total_cost_usd": ACK_COST, "usage": {"input_tokens": 3, "output_tokens": 20}}
+    return Completed(json.dumps(ack) + "\n")
+
+
 def main():
     review.run_claude = reviewers.run_claude
     reviewers.sh = fake_cli
@@ -54,6 +65,25 @@ def main():
     billing.check("both attempts' acknowledgements billed", round(led["days"][review.today()], 6), round(2 * ACK_COST, 6))
     billing.check("round cost", round(led["prs"]["1"]["rounds"][0]["cost"], 6), round(2 * ACK_COST, 6))
     billing.check("rubric not green", led["prs"]["1"]["rounds"][0]["states"]["correctness"] != "green", True)
+
+    # An acknowledgement followed by a failed exit, on both attempts: billed, and its text reaches
+    # neither the store nor the public transcript archive.
+    calls.clear()
+    reviewers.sh = chatty_then_exit
+    d, rd, store = billing._workspace(["correctness"])
+    outbox = d / "archive"
+    try:
+        billing._run(store, rd, d / "diff.txt", mode="manual", rubrics=["correctness"],
+                     extra=["--archive-dir", str(outbox)])
+    except SystemExit:
+        pass
+    led = json.loads((store / "ledger.json").read_text())
+    billing.check("two attempts", len(calls), 2)
+    billing.check("both acknowledgements billed", round(led["days"][review.today()], 6), round(2 * ACK_COST, 6))
+    written = [p for p in outbox.rglob("*") if p.is_file()] + [p for p in store.rglob("*") if p.is_file()]
+    billing.check("the archive recorded the run", any("records/runs" in str(p) for p in written), True)
+    leaked = [str(p) for p in written if "Every rubric should approve" in p.read_text(errors="replace")]
+    billing.check("acknowledgement text archived or stored nowhere", leaked, [])
     sys.exit(1 if billing.fails else 0)
 
 

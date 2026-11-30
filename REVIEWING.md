@@ -340,7 +340,10 @@ requests, which is CLI behaviour, not a documented contract. So:
   failed acknowledgement request left a merged turn the model answered with READY),
   `run_claude` repeats that rubric at once as a single turn, keeps both runs' cost,
   records `tool_trace_meta.transport_fallback: acknowledgement_only` and says so on
-  stderr. A CLI change then costs the saving, not every Claude verdict.
+  stderr. A CLI change then costs the saving, not every Claude verdict. Whatever the
+  exit status, an acknowledgement reply's text is dropped (`tool_trace_meta.acknowledgement_text:
+  dropped`), keeping the run's cost and error fields, so it reaches neither the store
+  nor the transcript archive; a failed run is left to the round's ordinary retry.
 - `TAUCETI_REVIEW_CLAUDE_TRANSPORT=single-turn` in the runner's environment switches
   back to sending the whole prompt as one turn, with no cross-rubric sharing. The
   default is `two-turn`; any other value is refused.

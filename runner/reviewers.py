@@ -642,16 +642,23 @@ def _sum_usage(total, usage):
 
 
 def run_claude(prompt, cwd, model, env):
-    """One Claude rubric review. With the two-turn transport, a session whose last reply is only the
+    """One Claude rubric review. With the two-turn transport, a session whose only reply is the
     acknowledgement never received or never answered the rubric: the CLI dropped the second turn,
-    or the acknowledgement request failed and the CLI merged both turns into one that the model
-    answered with READY. That run is repeated at once as a single turn, so a CLI change costs the
-    saving rather than every Claude verdict, and both runs' cost and usage are kept. The fallback is
-    recorded in `tool_trace_meta.transport_fallback` and said on stderr. A repeated run is the
-    result, so the first run's acknowledgement text is never returned, stored or published."""
+    stopped or was killed after the first, or the acknowledgement request failed and the CLI merged
+    both turns into one that the model answered as an acknowledgement.
+
+    Such a reply is model output about an untrusted diff, not a review, so its text is dropped
+    whatever the exit status, keeping the run's cost, exit code and error fields, and
+    `tool_trace_meta.acknowledgement_text` says it was dropped. If the run otherwise succeeded, it
+    is repeated at once as a single turn, so a CLI change costs the saving rather than every Claude
+    verdict, and both runs' cost and usage are kept; `tool_trace_meta.transport_fallback` records
+    it and stderr says so. A failed run is left to the round's ordinary retry."""
     transport = claude_transport()
     first = _run_claude_once(prompt, cwd, model, env, transport)
-    if not (transport == "two-turn" and _acknowledgement_only(first, getattr(prompt, "marker", None))):
+    if not (transport == "two-turn" and _acknowledgement_reply(first, getattr(prompt, "marker", None))):
+        return first
+    first.update(text="", tool_trace_meta={**(first.get("tool_trace_meta") or {}), "acknowledgement_text": "dropped"})
+    if first.get("returncode") != 0 or first.get("is_error") or first.get("parse_error"):
         return first
     print("claude: the session ended at the acknowledgement; repeating this rubric as a single turn",
           file=sys.stderr)
@@ -665,14 +672,14 @@ def run_claude(prompt, cwd, model, env):
     return second
 
 
-def _acknowledgement_only(out, marker=None):
-    """A successful two-turn run that has no review: its final text is just READY, or (when the
-    rubric's marker is known) its acknowledgement turn was missing or failed and the session then
-    used no tool and never wrote the marker, so its reply answered the acknowledgement, whatever it
-    says. Its text is not a review and is never kept."""
-    if out.get("returncode") != 0 or out.get("is_error") or out.get("parse_error"):
-        return False
+def _acknowledgement_reply(out, marker=None):
+    """Whether a two-turn run's final text answered the acknowledgement rather than the rubric,
+    whatever its exit status: it is just READY, or (when the rubric's marker is known) the
+    acknowledgement turn was missing or failed and the session then used no tool and never wrote
+    the marker. A parse failure or CLI error result already carries no model text."""
     text = str(out.get("text") or "")
+    if not text:
+        return False
     if text.strip() == "READY":
         return True
     meta = out.get("tool_trace_meta") or {}

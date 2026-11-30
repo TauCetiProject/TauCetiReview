@@ -123,7 +123,7 @@ def main():
     import reviewers
 
     counts, roles, user_roles, errors = [], [], [], []
-    cache, rubric_of, cached, state, billed = PromptCache(), [], [], {"rubric": 0, "tool_turns": 0}, []
+    cache, rubric_of, cached, state, billed, accepted = PromptCache(), [], [], {"rubric": 0, "tool_turns": 0}, [], []
     with tempfile.TemporaryDirectory(prefix="review-native-cache-") as temporary:
         root = pathlib.Path(temporary)
         bindir = root / "bin"
@@ -159,7 +159,17 @@ def main():
                 count = breakpoints(body)
                 counts.append(count)
                 rubric_of.append(state["rubric"])
-                cached.append(cache.request(body) if count <= 4 else (0, 0, False))
+                messages = body.get("messages", [])
+                # A model that does as the shared turn asks: acknowledge it, then review.
+                acknowledging = (not any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
+                                 and "RUBRIC_SENTINEL" not in json.dumps(messages))
+                # The API refuses these before any caching, so they read and write nothing.
+                refused = count > 4 or (acknowledging and args.acknowledgement == "fail")
+                if refused:
+                    cached.append((0, 0, False))
+                else:
+                    cached.append(cache.request(body))
+                    accepted.append(body)
                 roles.append("USER_PR_SENTINEL" not in json.dumps(body.get("system", "")))
                 user_roles.append(any(message.get("role") == "user" and "USER_PR_SENTINEL" in json.dumps(message.get("content", ""))
                                       for message in body.get("messages", []) if isinstance(message, dict)))
@@ -173,10 +183,6 @@ def main():
                     self.end_headers()
                     self.wfile.write(payload)
                     return
-                messages = body.get("messages", [])
-                # A model that does as the shared turn asks: acknowledge it, then review.
-                acknowledging = (not any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
-                                 and "RUBRIC_SENTINEL" not in json.dumps(messages))
                 if acknowledging and args.acknowledgement == "fail":
                     payload = json.dumps({"type": "error", "error": {"type": "invalid_request_error",
                                           "message": "fixture: acknowledgement request refused"}}).encode()
@@ -269,6 +275,12 @@ def main():
                   "shared_pr_chars": len(shared), "modelled_cache": per_rubric, "paid_calls": 0}
         args.report.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report))
+        # Only answered requests created cache entries: replaying them alone gives the same cache.
+        replay = PromptCache()
+        for request_body in accepted:
+            replay.request(request_body)
+        require(replay.entries == cache.entries, "refused requests created cache entries")
+        require(all(c == (0, 0, False) for c, n in zip(cached, counts) if n > 4), report)
         require(len(counts) >= 2 and all(roles) and all(user_roles), report)
         require(all(r.get("tool_trace_meta", {}).get("successful_calls", 0) >= 1 for r in results), report)
         if args.expect_limit_error:
@@ -294,6 +306,9 @@ def main():
                 # The CLI merges both turns after a failed acknowledgement; the review still runs,
                 # without the saving (nothing was written to share).
                 require(report["acknowledgement"] == ["failed"] * args.rubrics, report)
+                # A refused acknowledgement caches nothing, so no later rubric can read the PR from it.
+                # (The CLI may retry a refused request; every attempt is refused and caches nothing.)
+                require(len(accepted) == len(billed) < len(counts) and not any(shares), report)
             else:
                 want = {"obey": "ready", "prose": "deviated", "tool": "used_tools"}[args.acknowledgement]
                 require(report["acknowledgement"] == [want] * args.rubrics, report)
