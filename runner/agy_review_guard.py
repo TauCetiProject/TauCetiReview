@@ -107,7 +107,7 @@ _SYSCALL_NUMBERS = {
         "removexattr": 197, "lremovexattr": 198, "fremovexattr": 199,
         "setxattrat": 463, "removexattrat": 466,
         "utime": 132, "utimes": 235, "futimesat": 261, "utimensat": 280,
-        "file_setattr": 469, "ioctl": 16, "fcntl": 72,
+        "file_setattr": 469, "ioctl": 16, "fcntl": 72, "prlimit64": 302,
         "kill": 62, "tkill": 200, "tgkill": 234, "rt_sigqueueinfo": 129, "rt_tgsigqueueinfo": 297,
         "pidfd_send_signal": 424,
     },
@@ -122,7 +122,7 @@ _SYSCALL_NUMBERS = {
         "removexattr": 14, "lremovexattr": 15, "fremovexattr": 16,
         "setxattrat": 463, "removexattrat": 466,
         "utimensat": 88,
-        "file_setattr": 469, "ioctl": 29, "fcntl": 25,
+        "file_setattr": 469, "ioctl": 29, "fcntl": 25, "prlimit64": 261,
         "kill": 129, "tkill": 130, "tgkill": 131, "rt_sigqueueinfo": 138, "rt_tgsigqueueinfo": 240,
         "pidfd_send_signal": 424,
     },
@@ -225,6 +225,10 @@ def _apply_linux_landlock(libc: ctypes.CDLL, real_root: str) -> int:
     abi = libc.syscall(_SYS_LANDLOCK_CREATE_RULESET, None, 0, _LANDLOCK_CREATE_RULESET_VERSION)
     if abi < 1:
         raise RuntimeError(f"Landlock unavailable (abi={abi}, errno={ctypes.get_errno()})")
+    if abi < 3:
+        # Before ABI 3 (Linux 6.2) Landlock does not restrict truncation, and open(O_TRUNC) on a
+        # read-only rule empties any file the user may write, so there is no read-only sandbox.
+        raise RuntimeError(f"Landlock ABI {abi} cannot restrict truncation; Linux 6.2 or later is required")
 
     fs_all = _FS_ALL_V1
     if abi >= 2:
@@ -331,6 +335,15 @@ def _seccomp_program(mach: str, *, deny_signals: bool = False) -> list[bytes]:
         emit(_BPF_JMP | _BPF_JEQ | _BPF_K, nr, jt="deny")
     emit(_BPF_JMP | _BPF_JEQ | _BPF_K, ioctl_nr, jt="ioctl")
     emit(_BPF_JMP | _BPF_JEQ | _BPF_K, _SYSCALL_NUMBERS[mach]["fcntl"], jt="fcntl")
+    emit(_BPF_JMP | _BPF_JEQ | _BPF_K, _SYSCALL_NUMBERS[mach]["prlimit64"], jt="prlimit")
+    emit(_BPF_RET | _BPF_K, _SECCOMP_RET_ALLOW)
+    label("prlimit")
+    # prlimit64 on another process could lower its CPU limit and so have the kernel kill it.
+    # glibc's getrlimit and setrlimit call it with pid 0 (this process), which stays allowed.
+    emit(_BPF_LD | _BPF_W | _BPF_ABS, 16)
+    emit(_BPF_JMP | _BPF_JEQ | _BPF_K, 0, jf="deny")
+    emit(_BPF_LD | _BPF_W | _BPF_ABS, 20)
+    emit(_BPF_JMP | _BPF_JEQ | _BPF_K, 0, jf="deny")
     emit(_BPF_RET | _BPF_K, _SECCOMP_RET_ALLOW)
     label("fcntl")
     emit(_BPF_LD | _BPF_W | _BPF_ABS, 16 + 8 * 1)
@@ -412,6 +425,10 @@ def _exec_sandboxed(workspace_root: str, cmd: str) -> int:
             libc.syscall.restype = ctypes.c_long
             if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
                 raise RuntimeError(f"PR_SET_NO_NEW_PRIVS failed (errno={ctypes.get_errno()})")
+            # A session of its own, so job-control signals (SIGHUP, SIGCONT to orphaned groups)
+            # that the kernel sends when the command exits stay inside the sandbox.
+            if os.getsid(0) != os.getpid():
+                os.setsid()
             abi = _apply_linux_landlock(libc, real_root)
             _apply_linux_seccomp(libc, deny_signals=abi < 6)
         except Exception as e:
