@@ -81,7 +81,8 @@ class PromptCache:
         last = marks[-1] if marks else -1
         written = sizes[last] - read if last > hit else 0
         self.entries.update(keys[mark] for mark in marks)
-        return read, written
+        pr_block = next((i for i, block in enumerate(blocks) if "USER_PR_SENTINEL" in json.dumps(block)), len(blocks))
+        return read, written, hit >= pr_block
 
 
 def require(condition, report):
@@ -145,7 +146,7 @@ def main():
                 count = breakpoints(body)
                 counts.append(count)
                 rubric_of.append(state["rubric"])
-                cached.append(cache.request(body) if count <= 4 else (0, 0))
+                cached.append(cache.request(body) if count <= 4 else (0, 0, False))
                 roles.append("USER_PR_SENTINEL" not in json.dumps(body.get("system", "")))
                 user_roles.append(any(message.get("role") == "user" and "USER_PR_SENTINEL" in json.dumps(message.get("content", ""))
                                       for message in body.get("messages", []) if isinstance(message, dict)))
@@ -223,8 +224,9 @@ def main():
             server.server_close()
         per_rubric = [{"rubric": rubric,
                        "requests": rubric_of.count(rubric),
-                       "cache_read_chars": sum(r for (r, _), k in zip(cached, rubric_of) if k == rubric),
-                       "cache_write_chars": sum(w for (_, w), k in zip(cached, rubric_of) if k == rubric)}
+                       "cache_read_chars": sum(r for (r, _, _), k in zip(cached, rubric_of) if k == rubric),
+                       "cache_write_chars": sum(w for (_, w, _), k in zip(cached, rubric_of) if k == rubric),
+                       "first_request_reads_pr": next(c for (_, _, c), k in zip(cached, rubric_of) if k == rubric)}
                       for rubric in range(args.rubrics)]
         report = {"cli": version, "resolved_cli": str(binary), "auth_mode": args.auth_mode, "fork_cache_pin": args.fork_cache_pin,
                   "breakpoints_per_request": counts, "rejected_counts": errors,
@@ -243,8 +245,12 @@ def main():
         else:
             require(not errors and max(counts) <= 4 and report["local_review_reply"]
                     and all(r["returncode"] == 0 for r in results), report)
-            # Every rubric after the first reads the pull request instead of writing it again.
-            require(all(row["cache_write_chars"] < len(shared) // 2 for row in per_rubric[1:]), report)
+            # The first rubric writes the pull request to the cache. Every later rubric's first request
+            # reads it, and the rubric doesn't write it again. Uncached input counts as neither a read
+            # nor a write, so both sides are checked.
+            require(per_rubric[0]["cache_write_chars"] >= len(shared), report)
+            require(all(row["first_request_reads_pr"] and row["cache_write_chars"] < len(shared) // 2
+                        for row in per_rubric[1:]), report)
 
 
 if __name__ == "__main__":
