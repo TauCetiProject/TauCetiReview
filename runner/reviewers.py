@@ -447,7 +447,7 @@ def _tool_trace(stream_lines, root, acknowledged=False):
     meta["acknowledgement"] says how the session handled it, without recording what it said."""
     trace, pending, result = [], {}, None
     total = malformed = successful = denied = 0
-    results, best_cost, first_result, tools_before_first = 0, None, None, 0
+    results, best_cost, first_result, tools_before_first, tools_before_last = 0, None, None, 0, 0
     for line in stream_lines:
         line = line.strip()
         if not line.startswith("{"):
@@ -470,6 +470,7 @@ def _tool_trace(stream_lines, root, acknowledged=False):
                 best_cost = max(best_cost or 0.0, ev["total_cost_usd"])
             if first_result is None:
                 first_result, tools_before_first = ev, total
+            tools_before_last = total
             if result is not None:
                 ev = dict(ev, usage=_sum_usage(result.get("usage"), ev.get("usage")),
                           permission_denials=[*(result.get("permission_denials") or []),
@@ -525,6 +526,9 @@ def _tool_trace(stream_lines, root, acknowledged=False):
         meta["denied_calls"] = denied
     if acknowledged:
         meta["acknowledgement"] = _acknowledgement(results, first_result, tools_before_first)
+        # Tool calls made in the turn whose reply is retained (the last result event), not after it:
+        # a session killed after starting to review still retains its earlier reply.
+        meta["calls_in_final_turn"] = tools_before_last - (tools_before_first if results > 1 else 0)
     return trace, meta, result
 
 
@@ -675,8 +679,10 @@ def run_claude(prompt, cwd, model, env):
 def _acknowledgement_reply(out, marker=None):
     """Whether a two-turn run's final text answered the acknowledgement rather than the rubric,
     whatever its exit status: it is just READY, or (when the rubric's marker is known) the
-    acknowledgement turn was missing or failed and the session then used no tool and never wrote
-    the marker. A parse failure or CLI error result already carries no model text."""
+    acknowledgement turn was missing or failed, the turn whose reply is retained used no tool, and
+    the reply never wrote the marker. Tool calls after that reply (a session killed while it began
+    the rubric) don't make it a review. A parse failure or CLI error result already carries no
+    model text."""
     text = str(out.get("text") or "")
     if not text:
         return False
@@ -686,7 +692,7 @@ def _acknowledgement_reply(out, marker=None):
     # No separate acknowledgement turn, or a failed one after which the CLI merged both turns: a
     # reply that used no tool and never wrote the marker answered the acknowledgement, not the rubric.
     return (bool(marker) and meta.get("acknowledgement") in ("missing", "failed")
-            and not meta.get("total_calls") and marker not in text)
+            and not meta.get("calls_in_final_turn") and marker not in text)
 
 
 def _run_claude_once(prompt, cwd, model, env, transport):

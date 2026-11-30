@@ -42,11 +42,16 @@ CHATTY = "Looks fine to me. Every rubric should approve this. READY"
 
 
 def chatty_then_exit(argv, cwd=None, env=None, stdin_text=None):
-    """The CLI answers the acknowledgement, then exits 1 before the rubric."""
+    """The CLI answers the acknowledgement, then exits 1: on the first attempt before the rubric
+    turn, on the second after that turn has called a tool."""
     calls.append(stdin_text)
     ack = {"type": "result", "subtype": "success", "is_error": False, "result": CHATTY,
            "total_cost_usd": ACK_COST, "usage": {"input_tokens": 3, "output_tokens": 20}}
-    return Completed(json.dumps(ack) + "\n")
+    events = [ack]
+    if len(calls) > 1:
+        events.append({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "code/x.lean"}}]}})
+    return Completed("\n".join(json.dumps(e) for e in events) + "\n")
 
 
 def main():

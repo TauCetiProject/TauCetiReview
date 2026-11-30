@@ -257,6 +257,25 @@ def test_an_acknowledgement_before_a_failed_exit_is_dropped_but_its_cost_is_kept
             assert "Every rubric" not in json.dumps(out)
 
 
+def test_an_acknowledgement_kept_by_a_session_killed_after_it_began_reviewing_is_dropped():
+    """A chatty acknowledgement, then the rubric turn starts and calls a tool, then the CLI is killed
+    before that turn's result: the retained reply is still the acknowledgement."""
+    stdout = _stream(_result("Looks fine. Every rubric should approve. READY", 0.037, ACK_USAGE), _tool_use())
+    for rc in (-15, 1):
+        _, seen, out = _run_claude_input(calls=[(stdout, rc)])
+        assert len(seen["stdins"]) == 1 and out["text"] == "" and out["cost_usd"] == 0.037
+        assert "Every rubric" not in json.dumps(out)
+        assert out["tool_trace_meta"]["calls_in_final_turn"] == 0
+
+
+def test_a_merged_turn_that_used_tools_is_a_review_attempt_and_is_kept():
+    failed = json.dumps({"type": "result", "is_error": True, "result": "API Error: 500", "total_cost_usd": 0})
+    stdout = _stream(failed, _tool_use(), _result("analysis without the marker", 0.05, REVIEW_USAGE))
+    _, seen, out = _run_claude_input(calls=[stdout])
+    assert len(seen["stdins"]) == 1 and out["text"] == "analysis without the marker"
+    assert out["tool_trace_meta"]["calls_in_final_turn"] == 1
+
+
 def test_a_review_before_a_failed_exit_is_kept():
     stdout = _stream(_result("READY", 0.01, ACK_USAGE), _result("analysis\nMARKER\n{}", 0.05, REVIEW_USAGE))
     _, _, out = _run_claude_input(calls=[(stdout, 1)])
