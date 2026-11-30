@@ -100,6 +100,19 @@ def main():
     check("MCP is limited to an explicit config", "--strict-mcp-config" in argv)
     check("...and none is given", "--mcp-config" not in argv)
 
+    # 6) Except where an organization's managed-mcp.json exists: Claude Code refuses the flag beside
+    # it, and that file then controls MCP exclusively. Leave the flag out rather than fail to start.
+    orig_exists = reviewers.os.path.exists
+    managed = reviewers.os.path.join(reviewers._MANAGED_MCP_DIRS.get(reviewers.sys.platform, "/etc/claude-code"),
+                                     "managed-mcp.json")
+    reviewers.os.path.exists = lambda p: p == managed or orig_exists(p)
+    try:
+        managed_argv = captured_argv()
+    finally:
+        reviewers.os.path.exists = orig_exists
+    check("a managed MCP config drops the strict flag", "--strict-mcp-config" not in managed_argv)
+    check("...and adds no MCP config of ours", "--mcp-config" not in managed_argv)
+
     print("FAIL" if fails else "PASS")
     return 1 if fails else 0
 

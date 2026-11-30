@@ -538,6 +538,24 @@ def claude_input(prompt):
     return json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
 
 
+# Where Claude Code reads an organization's managed MCP configuration, per platform.
+_MANAGED_MCP_DIRS = {"darwin": "/Library/Application Support/ClaudeCode", "win32": r"C:\Program Files\ClaudeCode"}
+
+
+def _managed_mcp_config():
+    path = os.path.join(_MANAGED_MCP_DIRS.get(sys.platform, "/etc/claude-code"), "managed-mcp.json")
+    return path if os.path.exists(path) else None
+
+
+def _strict_mcp_args():
+    managed = _managed_mcp_config()
+    if managed:
+        print(f"claude: {managed} is present, so reviewer MCP servers are left to that managed policy "
+              "(Claude Code refuses --strict-mcp-config beside it)", file=sys.stderr)
+        return []
+    return ["--strict-mcp-config"]
+
+
 def run_claude(prompt, cwd, model, env):
     # --disable-slash-commands drops skills entirely; read-only tools only. With the clean HOME in
     # reviewer_env this keeps the review independent of the runner's personal claude config. Stream
@@ -574,7 +592,10 @@ def run_claude(prompt, cwd, model, env):
             # the model. Their calls are denied by permission today, but the review's "nothing that
             # reaches the network" property must not rest on a permission default, and the listing
             # costs about 3,800 input tokens per rubric. With no --mcp-config, strict mode loads none.
-            "--strict-mcp-config",
+            # Claude Code refuses the flag when an organization's managed-mcp.json is present; that
+            # file then has exclusive control of MCP (connectors are not loaded beside it), so leave
+            # the flag out there rather than fail every Claude review on that host.
+            *_strict_mcp_args(),
             "--input-format", "stream-json"],
            cwd=cwd, env=_claude_cache_env(env), stdin_text=claude_input(prompt))
     out = {"returncode": r.returncode, "raw_stderr": r.stderr[-3000:]}
