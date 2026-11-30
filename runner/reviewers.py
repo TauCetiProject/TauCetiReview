@@ -568,6 +568,13 @@ def run_claude(prompt, cwd, model, env):
             # leaves Write and Edit in the set.
             "--tools", *_REVIEW_TOOLS,
             "--allowedTools", *_REVIEW_TOOLS,
+            # No MCP servers at all. --tools governs only the built-in set: on a subscription host
+            # Claude Code otherwise connects the account's claude.ai connectors (Gmail, Drive,
+            # Calendar, ...) into the reviewer session and lists their tools and instructions to
+            # the model. Their calls are denied by permission today, but the review's "nothing that
+            # reaches the network" property must not rest on a permission default, and the listing
+            # costs about 3,800 input tokens per rubric. With no --mcp-config, strict mode loads none.
+            "--strict-mcp-config",
             "--input-format", "stream-json"],
            cwd=cwd, env=_claude_cache_env(env), stdin_text=claude_input(prompt))
     out = {"returncode": r.returncode, "raw_stderr": r.stderr[-3000:]}

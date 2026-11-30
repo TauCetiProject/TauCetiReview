@@ -95,6 +95,11 @@ def main():
         check(f"the launch does not pass {danger}", danger not in argv)
     check("slash commands stay disabled", "--disable-slash-commands" in argv)
 
+    # 5) No MCP servers: --tools restricts only built-in tools, and on a subscription host Claude
+    # Code would otherwise connect the account's claude.ai connectors into the session.
+    check("MCP is limited to an explicit config", "--strict-mcp-config" in argv)
+    check("...and none is given", "--mcp-config" not in argv)
+
     print("FAIL" if fails else "PASS")
     return 1 if fails else 0
 
