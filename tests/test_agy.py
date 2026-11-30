@@ -421,19 +421,19 @@ def test_review_guard_blocks_each_known_bypass():
         for cmd in cmds:
             assert_contained(cmd, run_as_agy(cmd))
 
-        # Inode flag changes through ioctl and file_setattr are refused by the filter itself
-        # (EPERM), while ordinary ioctls such as FIONREAD on a pipe still work.
+        # Filesystem ioctls (FS_IOC_SETFLAGS, FS_IOC_FSSETXATTR, FICLONE, even FS_IOC_GETFLAGS) fail
+        # with ENOTTY and file_setattr with EPERM, while FIONREAD on a pipe still works.
         if platform.machine().lower() in ("x86_64", "aarch64"):
             attr = code / "attr.py"
             attr.write_text(
                 "import ctypes, errno, fcntl, os, struct, sys\n"
                 "fd = os.open('code/README.md', os.O_RDONLY)\n"
-                "for req in (0x40086602, 0x401C5820):\n"
+                "for req in (0x40086602, 0x401C5820, 0x40049409, 0x80086601):\n"
                 "    try:\n"
                 "        fcntl.ioctl(fd, req, bytes(32))\n"
                 "        sys.exit(3)\n"
                 "    except OSError as e:\n"
-                "        if e.errno != errno.EPERM:\n"
+                "        if e.errno != errno.ENOTTY:\n"
                 "            sys.exit(4)\n"
                 "libc = ctypes.CDLL(None, use_errno=True)\n"
                 "libc.syscall.restype = ctypes.c_long\n"
@@ -446,6 +446,45 @@ def test_review_guard_blocks_each_known_bypass():
             )
             r = run_as_agy(f"{shlex.quote(sys.executable)} code/attr.py")
             assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+
+        # PR code cannot signal processes outside the sandbox (Landlock scoping from ABI 6, the
+        # seccomp filter below it).
+        victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            r = run_as_agy(f"kill -TERM {victim.pid}")
+            assert r.returncode != 0 and victim.poll() is None, (r.returncode, r.stderr)
+        finally:
+            victim.kill()
+            victim.wait()
+        if platform.machine().lower() in ("x86_64", "aarch64"):
+            # The filter alone, as used below Landlock ABI 6, refuses kill(2) to another process.
+            victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                probe = subprocess.run(
+                    [
+                        sys.executable, "-c",
+                        "import ctypes, os, sys\n"
+                        f"sys.path.insert(0, {str(ROOT / 'runner')!r})\n"
+                        "import agy_review_guard as g\n"
+                        "libc = ctypes.CDLL(None, use_errno=True)\n"
+                        "assert libc.prctl(g._PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0\n"
+                        "g._apply_linux_seccomp(libc, deny_signals=True)\n"
+                        "try:\n"
+                        f"    os.kill({victim.pid}, 15)\n"
+                        "except PermissionError:\n"
+                        "    sys.exit(0)\n"
+                        "sys.exit(3)\n",
+                    ],
+                    capture_output=True, text=True,
+                )
+                assert probe.returncode == 0 and victim.poll() is None, (probe.returncode, probe.stderr)
+            finally:
+                victim.kill()
+                victim.wait()
+        for mach in ("x86_64", "aarch64"):
+            plain = agy_review_guard._seccomp_program(mach)
+            strict = agy_review_guard._seccomp_program(mach, deny_signals=True)
+            assert len(strict) == len(plain) + len(agy_review_guard._SIGNAL_SYSCALLS)
 
         # Network and Unix sockets stay closed from PR code too.
         probe = code / "net.py"

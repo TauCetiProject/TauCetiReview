@@ -74,15 +74,23 @@ _DENIED_SYSCALLS = (
     "utime", "utimes", "futimesat", "utimensat",
     "file_setattr",
 )
-# Inode flag and attribute changes through ioctl (chattr, project ids, inode versions), which need
-# only a read-only descriptor and so pass Landlock on any file the command can read. Values are
-# from linux/fs.h on 64-bit kernels.
-_DENIED_IOCTLS = (
-    0x40086602,  # FS_IOC_SETFLAGS
-    0x40046602,  # FS_IOC32_SETFLAGS
-    0x401C5820,  # FS_IOC_FSSETXATTR
-    0x40087602,  # FS_IOC_SETVERSION
-    0x40047602,  # FS_IOC32_SETVERSION
+# Landlock scopes signals only from ABI 6 (Linux 6.12). Below that a sandboxed command could signal
+# any process of the same user, such as other workers, so the signal syscalls are denied outright.
+_SIGNAL_SYSCALLS = ("kill", "tkill", "tgkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo", "pidfd_send_signal")
+# The only ioctl requests a sandboxed command may make: terminal and descriptor queries that
+# ordinary read-only tools use (isatty, window size, bytes readable, close-on-exec, non-blocking).
+# Everything else fails with ENOTTY, as it would on a descriptor that does not support it. A
+# denylist cannot keep up: many filesystem ioctls (inode flags, attributes, reflinks, btrfs and
+# fscrypt controls) need only a read-only descriptor, which Landlock grants on readable files.
+# Values are from asm-generic/ioctls.h, which x86_64 and aarch64 share.
+_ALLOWED_IOCTLS = (
+    0x5401,  # TCGETS
+    0x540F,  # TIOCGPGRP
+    0x5413,  # TIOCGWINSZ
+    0x541B,  # FIONREAD
+    0x5421,  # FIONBIO
+    0x5450,  # FIONCLEX
+    0x5451,  # FIOCLEX
 )
 _SYSCALL_NUMBERS = {
     # From the kernel's asm/unistd_64.h.
@@ -97,6 +105,8 @@ _SYSCALL_NUMBERS = {
         "setxattrat": 463, "removexattrat": 466,
         "utime": 132, "utimes": 235, "futimesat": 261, "utimensat": 280,
         "file_setattr": 469, "ioctl": 16,
+        "kill": 62, "tkill": 200, "tgkill": 234, "rt_sigqueueinfo": 129, "rt_tgsigqueueinfo": 297,
+        "pidfd_send_signal": 424,
     },
     # From asm-generic/unistd.h. aarch64 has no chmod, chown, lchown, utime, utimes or futimesat.
     "aarch64": {
@@ -110,6 +120,8 @@ _SYSCALL_NUMBERS = {
         "setxattrat": 463, "removexattrat": 466,
         "utimensat": 88,
         "file_setattr": 469, "ioctl": 29,
+        "kill": 129, "tkill": 130, "tgkill": 131, "rt_sigqueueinfo": 138, "rt_tgsigqueueinfo": 240,
+        "pidfd_send_signal": 424,
     },
 }
 _SECCOMP_ARCH = {
@@ -205,7 +217,8 @@ def _clean_exec_env() -> dict[str, str]:
     }
 
 
-def _apply_linux_landlock(libc: ctypes.CDLL, real_root: str) -> None:
+def _apply_linux_landlock(libc: ctypes.CDLL, real_root: str) -> int:
+    """Restrict this process with Landlock and return the kernel's Landlock ABI version."""
     abi = libc.syscall(_SYS_LANDLOCK_CREATE_RULESET, None, 0, _LANDLOCK_CREATE_RULESET_VERSION)
     if abi < 1:
         raise RuntimeError(f"Landlock unavailable (abi={abi}, errno={ctypes.get_errno()})")
@@ -280,15 +293,19 @@ def _apply_linux_landlock(libc: ctypes.CDLL, real_root: str) -> None:
             raise RuntimeError(f"landlock_restrict_self failed (errno={ctypes.get_errno()})")
     finally:
         os.close(rs_fd)
+    return abi
 
 
 def _bpf(code: int, jt: int, jf: int, k: int) -> bytes:
     return struct.pack("@HBBI", code, jt, jf, k)
 
 
-def _seccomp_program(mach: str) -> list[bytes]:
-    """The classic-BPF filter for `mach`: kill foreign ABIs, EPERM the denied syscalls and ioctls."""
+def _seccomp_program(mach: str, *, deny_signals: bool = False) -> list[bytes]:
+    """The classic-BPF filter for `mach`: kill foreign ABIs, EPERM the denied syscalls, and allow only
+    the listed ioctls."""
     audit_arch, x32_ge, deny_nrs = _SECCOMP_ARCH[mach]
+    if deny_signals:
+        deny_nrs = (*deny_nrs, *(_SYSCALL_NUMBERS[mach][name] for name in _SIGNAL_SYSCALLS))
     ioctl_nr = _SYSCALL_NUMBERS[mach]["ioctl"]
     # Instructions as (code, true_label, false_label, k); a label is a name or None (fall through).
     insns: list[tuple[int, str | None, str | None, int]] = []
@@ -314,8 +331,10 @@ def _seccomp_program(mach: str) -> list[bytes]:
     label("ioctl")
     # The request is an unsigned int, so its low 32 bits (little-endian) are the whole value.
     emit(_BPF_LD | _BPF_W | _BPF_ABS, 16 + 8 * 1)
-    for req in _DENIED_IOCTLS:
-        emit(_BPF_JMP | _BPF_JEQ | _BPF_K, req, jt="deny")
+    for req in _ALLOWED_IOCTLS:
+        emit(_BPF_JMP | _BPF_JEQ | _BPF_K, req, jt="allow")
+    emit(_BPF_RET | _BPF_K, _SECCOMP_RET_ERRNO | errno.ENOTTY)
+    label("allow")
     emit(_BPF_RET | _BPF_K, _SECCOMP_RET_ALLOW)
     label("deny")
     emit(_BPF_RET | _BPF_K, _SECCOMP_RET_ERRNO | errno.EPERM)
@@ -332,11 +351,11 @@ def _seccomp_program(mach: str) -> list[bytes]:
     return prog
 
 
-def _apply_linux_seccomp(libc: ctypes.CDLL) -> None:
+def _apply_linux_seccomp(libc: ctypes.CDLL, *, deny_signals: bool = False) -> None:
     mach = platform.machine().lower()
     if mach not in _SECCOMP_ARCH:
         raise RuntimeError(f"unsupported architecture for seccomp sandbox: {mach!r}")
-    prog = _seccomp_program(mach)
+    prog = _seccomp_program(mach, deny_signals=deny_signals)
     buf = ctypes.create_string_buffer(b"".join(prog))
     fprog = _SockFprog(len(prog), ctypes.addressof(buf))
     if libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, ctypes.byref(fprog), 0, 0) != 0:
@@ -384,8 +403,8 @@ def _exec_sandboxed(workspace_root: str, cmd: str) -> int:
             libc.syscall.restype = ctypes.c_long
             if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
                 raise RuntimeError(f"PR_SET_NO_NEW_PRIVS failed (errno={ctypes.get_errno()})")
-            _apply_linux_landlock(libc, real_root)
-            _apply_linux_seccomp(libc)
+            abi = _apply_linux_landlock(libc, real_root)
+            _apply_linux_seccomp(libc, deny_signals=abi < 6)
         except Exception as e:
             print(f"agy_review_guard: kernel read-only sandbox unavailable: {e}", file=sys.stderr)
             return 126
