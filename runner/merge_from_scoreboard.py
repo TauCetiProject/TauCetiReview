@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compute the auto-merge decision from the PR's scoreboard COMMENTS (the live verdict source).
 
-Any reviewer — the worker, or anyone running tauceti-review — posts a scoreboard comment on the PR
+A reviewer — a worker, or a team member running tauceti-review — posts a scoreboard comment on the PR
 carrying a `<!--tauceti-meta:v1 {...}-->` block with `head_sha` and a full per-rubric `states` map. The
 newest completed scoreboard at the current head is the verdict: a later completed review supersedes
 an earlier one instead of making every disagreement a permanent veto. A later blocking scoreboard
