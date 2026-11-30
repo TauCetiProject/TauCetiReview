@@ -76,6 +76,9 @@ _DENIED_SYSCALLS = (
 )
 # Landlock scopes signals only from ABI 6 (Linux 6.12). Below that a sandboxed command could signal
 # any process of the same user, such as other workers, so the signal syscalls are denied outright.
+# fcntl commands that make the kernel send SIGIO (or a chosen signal) to another process when a
+# descriptor becomes ready, which would bypass the signal syscall denial. Read tools never use them.
+_DENIED_FCNTLS = (8, 10, 15)  # F_SETOWN, F_SETSIG, F_SETOWN_EX
 _SIGNAL_SYSCALLS = ("kill", "tkill", "tgkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo", "pidfd_send_signal")
 # The only ioctl requests a sandboxed command may make: terminal and descriptor queries that
 # ordinary read-only tools use (isatty, window size, bytes readable, close-on-exec, non-blocking).
@@ -104,7 +107,7 @@ _SYSCALL_NUMBERS = {
         "removexattr": 197, "lremovexattr": 198, "fremovexattr": 199,
         "setxattrat": 463, "removexattrat": 466,
         "utime": 132, "utimes": 235, "futimesat": 261, "utimensat": 280,
-        "file_setattr": 469, "ioctl": 16,
+        "file_setattr": 469, "ioctl": 16, "fcntl": 72,
         "kill": 62, "tkill": 200, "tgkill": 234, "rt_sigqueueinfo": 129, "rt_tgsigqueueinfo": 297,
         "pidfd_send_signal": 424,
     },
@@ -119,7 +122,7 @@ _SYSCALL_NUMBERS = {
         "removexattr": 14, "lremovexattr": 15, "fremovexattr": 16,
         "setxattrat": 463, "removexattrat": 466,
         "utimensat": 88,
-        "file_setattr": 469, "ioctl": 29,
+        "file_setattr": 469, "ioctl": 29, "fcntl": 25,
         "kill": 129, "tkill": 130, "tgkill": 131, "rt_sigqueueinfo": 138, "rt_tgsigqueueinfo": 240,
         "pidfd_send_signal": 424,
     },
@@ -327,6 +330,12 @@ def _seccomp_program(mach: str, *, deny_signals: bool = False) -> list[bytes]:
     for nr in deny_nrs:
         emit(_BPF_JMP | _BPF_JEQ | _BPF_K, nr, jt="deny")
     emit(_BPF_JMP | _BPF_JEQ | _BPF_K, ioctl_nr, jt="ioctl")
+    emit(_BPF_JMP | _BPF_JEQ | _BPF_K, _SYSCALL_NUMBERS[mach]["fcntl"], jt="fcntl")
+    emit(_BPF_RET | _BPF_K, _SECCOMP_RET_ALLOW)
+    label("fcntl")
+    emit(_BPF_LD | _BPF_W | _BPF_ABS, 16 + 8 * 1)
+    for cmd in _DENIED_FCNTLS:
+        emit(_BPF_JMP | _BPF_JEQ | _BPF_K, cmd, jt="deny")
     emit(_BPF_RET | _BPF_K, _SECCOMP_RET_ALLOW)
     label("ioctl")
     # The request is an unsigned int, so its low 32 bits (little-endian) are the whole value.
