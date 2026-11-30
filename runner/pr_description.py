@@ -7,24 +7,28 @@ without this the PR waits on a maintainer to paste the text in. This module acce
 
 Only comments by the PR's author count: the same GitHub account, compared by numeric account ID
 (by login, ignoring case, where an ID is missing). An App named after the author is a different
-account. Review output posted under the author's login, which
-carries the engine's hidden markers, is skipped. A comment supplies a description in one of two
-ways, written in either an issue comment or a review-thread reply:
+account. Review output posted under the author's login, which carries the engine's hidden
+markers, is skipped. A comment supplies a description in one of three ways, written in either an
+issue comment or a review-thread reply:
+
+- The explicit command: a comment whose first line is exactly `<!--tauceti-description:v1-->`
+  supplies the rest of the comment as the whole description. It is the command TauCeti's
+  `description-from-comment` workflow applies to the PR body, and the one TauCetiWorker's prompt
+  tells agents to post; until the workflow has applied it (or where it never runs), the rubrics
+  read it from here.
 
 - A fenced block whose first line is `Quality pass:` replaces the PR body's `Quality pass:`
   section (or is appended when the body has none). The same block written unfenced, a
   `Quality pass:` line followed directly by `- Q` lines, counts too: some agents post it so.
 - A fenced block that is a whole description replaces the body. It is recognised by the
   author's words just before it (since any earlier block) offering a replacement for the
-  description or body ("Please replace the PR body with", "Suggested PR description:"), or by
-  the explicit info string `tauceti-description`. Without the marker the block must also look
-  like a description: a `Roadmap:` line, or a first line opening "This PR" or a heading. When it has no `Quality pass:` section, the
-  newest section supplied in a comment is kept, else the body's: most such replacements answer
-  another rubric and leave the report out.
+  description or body ("Please replace the PR body with", "Suggested PR description:"), and
+  the block must look like a description: a `Roadmap:` line, or a first line opening "This PR"
+  or a heading.
 
-A fenced block counts only with info string `markdown`, `md`, `text`, none, or
-`tauceti-description`, the documented marker for future agents: its content is the new
-description, or with a first line `Quality pass:`, the new section.
+A fenced block counts only with info string `markdown`, `md`, `text` or none. When a whole
+description has no `Quality pass:` section, the newest section supplied in a comment is kept,
+else the body's: most replacements answer another rubric and leave the report out.
 
 A section runs from its `Quality pass:` line through its list items, their indented
 continuations, and blank lines only between `- Q` items. An unfenced whole description is not
@@ -54,8 +58,8 @@ import re
 import subprocess
 import sys
 
-MARKER_INFO = "tauceti-description"
-FENCE_INFOS = {"", "markdown", "md", "text", MARKER_INFO}
+COMMAND = "<!--tauceti-description:v1-->"
+FENCE_INFOS = {"", "markdown", "md", "text"}
 # The engine's own comments (scoreboards, findings, contest replies, receipts, queue notes), which a
 # fleet may post under the same login as the PRs it authors. Never an author's description.
 ENGINE_MARKER_RE = re.compile(r"<!--tauceti-(?:scoreboard|rubric:|reply:|meta:|source|rebase:|merge-stalled:)")
@@ -134,6 +138,9 @@ def supplied(body):
     correction supplies the correction."""
     if not isinstance(body, str) or ENGINE_MARKER_RE.search(body):
         return None
+    first, _, rest = body.replace("\r\n", "\n").partition("\n")
+    if first.strip() == COMMAND:
+        return ("description", rest.strip("\n")) if rest.strip() else None
     blocks = fenced_blocks(body)
     lines = body.split("\n")
     fenced_lines = {k for _, _, start, end in blocks for k in range(start, end + 1)}
@@ -147,8 +154,6 @@ def supplied(body):
         content = content.strip("\n")
         if QUALITY_PASS_RE.match(_first_line(content)):
             found = (start, ("section", content))
-        elif info == MARKER_INFO and content.strip():
-            found = (start, ("description", content))
         elif looks_like_description(content) and OFFER_RE.search(lead) and DESCRIPTION_WORD_RE.search(lead):
             found = (start, ("description", content))
     loose = _unfenced_section([line if k not in fenced_lines else "" for k, line in enumerate(lines)])

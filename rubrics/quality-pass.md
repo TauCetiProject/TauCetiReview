@@ -63,9 +63,9 @@ because the checks behind it may not have run.
   contradicted by the current diff.
   Quote the check and, for a contradiction, the line of the diff. When the block is missing, say in
   the fix that the checks and the format are in `.github/pull_request_template.md`, and that
-  `gh pr create --body` does not apply the template. An author who cannot edit the PR body can
-  post the block in a PR comment instead, as a fenced code block with info string
-  `tauceti-description` whose first line is `Quality pass:`.
+  `gh pr create --body` does not apply the template. An author whose tools cannot edit the PR body can
+  post the whole new description as a PR comment whose first line is
+  `<!--tauceti-description:v1-->`; it counts as the description. Never ask a maintainer to edit it.
 - `request_changes` when the template in your checkout has no `Quality pass:` block: the branch
   was cut before the checklist went live. The fix is to merge `main`, which brings the template,
   then run the checks and add the report.

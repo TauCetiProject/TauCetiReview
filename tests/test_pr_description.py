@@ -144,13 +144,16 @@ class EffectiveDescription(unittest.TestCase):
         self.assertNotIn("…", body)
         self.assertEqual(set(source), {"description", "section"})
 
-    def test_the_explicit_marker(self):
-        replacement = "This PR adds `foo`, with no roadmap line."
-        body, source = P.effective_description(PR, [comment(7, f"```tauceti-description\n{replacement}\n```")], [])
-        self.assertTrue(body.startswith(replacement))
-        body, source = P.effective_description(PR, [comment(8, refusal(BLOCK, info="tauceti-description"))], [])
-        self.assertIn(BLOCK, body)
-        self.assertEqual(set(source), {"section"})
+    def test_the_description_command(self):
+        replacement = "This PR adds `foo`, with no roadmap line.\n\n" + BLOCK
+        body, source = P.effective_description(PR, [comment(7, P.COMMAND + "\r\n" + replacement)], [])
+        self.assertEqual((body, set(source)), (replacement, {"description"}))
+        # Only as the first line, and never empty.
+        self.assertEqual(P.effective_description(PR, [comment(8, "Note:\n" + P.COMMAND + "\nThis PR adds `foo`.")], []),
+                         (BODY, None))
+        self.assertEqual(P.effective_description(PR, [comment(9, P.COMMAND + "\n\n")], []), (BODY, None))
+        # A fenced block with an unknown info string is not a description.
+        self.assertEqual(P.effective_description(PR, [comment(10, refusal(BLOCK, info="lean"))], []), (BODY, None))
 
     def test_a_section_newer_than_the_replacement_is_spliced_into_it(self):
         replacement = "Roadmap: Example\n\nThis PR adds `bar`.\n\nQuality pass:\n- Q1 Mathlib duplicates: stale"
