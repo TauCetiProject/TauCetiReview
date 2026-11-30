@@ -388,6 +388,13 @@ def test_review_guard_blocks_each_known_bypass():
         # The sandbox must actually be working here, or the checks below prove nothing.
         r = run_as_agy("grep -c PAT code/README.md")
         assert r.returncode == 0 and r.stdout.strip() == "1", (r.returncode, r.stdout, r.stderr)
+        # It also works when agy starts the launcher as a process group leader, which setsid(2)
+        # alone would refuse, and passes the command's exit status through.
+        led = subprocess.run(
+            [sys.executable, guard, "--exec", str(root_p), "--", "grep -c PAT code/README.md; exit 7"],
+            capture_output=True, text=True, process_group=0,
+        )
+        assert led.returncode == 7 and led.stdout.strip() == "1", (led.returncode, led.stdout, led.stderr)
 
         cmds = [
             # Finding 1: running PR-supplied code. It may run, but only inside the sandbox.

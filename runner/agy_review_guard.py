@@ -410,6 +410,19 @@ def _darwin_seatbelt_profile(real_root: str) -> str:
     )
 
 
+def _enter_new_session() -> None:
+    """Make this process the leader of a new session, forking first if it already leads a process
+    group (setsid(2) refuses a group leader). The parent only waits and passes on the exit status."""
+    if os.getsid(0) == os.getpid():
+        return
+    if os.getpgrp() == os.getpid():
+        pid = os.fork()
+        if pid:
+            _, status = os.waitpid(pid, 0)
+            os._exit(os.waitstatus_to_exitcode(status) & 0xFF if os.WIFEXITED(status) else 128 + os.WTERMSIG(status))
+    os.setsid()
+
+
 def _exec_sandboxed(workspace_root: str, cmd: str) -> int:
     real_root = os.path.realpath(workspace_root)
     if not os.path.isdir(real_root):
@@ -427,8 +440,7 @@ def _exec_sandboxed(workspace_root: str, cmd: str) -> int:
                 raise RuntimeError(f"PR_SET_NO_NEW_PRIVS failed (errno={ctypes.get_errno()})")
             # A session of its own, so job-control signals (SIGHUP, SIGCONT to orphaned groups)
             # that the kernel sends when the command exits stay inside the sandbox.
-            if os.getsid(0) != os.getpid():
-                os.setsid()
+            _enter_new_session()
             abi = _apply_linux_landlock(libc, real_root)
             _apply_linux_seccomp(libc, deny_signals=abi < 6)
         except Exception as e:
