@@ -478,6 +478,96 @@ def test_bubble_git_transport_rewrites_only_validated_bubble_proxy():
         assert c_cfg['http.http://10.91.237.1:7654/.extraheader'] == 'X-Bubble-Token: included-tok-789'
 
 
+def _bubble_cfg(env):
+    return {env[f'GIT_CONFIG_KEY_{i}']: env[f'GIT_CONFIG_VALUE_{i}']
+            for i in range(int(env['GIT_CONFIG_COUNT']))}
+
+
+def test_bubble_git_transport_without_gitconfig_keeps_the_direct_remote():
+    remote = 'https://github.com/TauCetiProject/TauCeti.git'
+    sentinel_env = {'SENTINEL': '1'}
+    with tempfile.TemporaryDirectory() as d:
+        missing = pathlib.Path(d) / 'absent.gitconfig'
+        assert cli._bubble_git_transport(
+            remote, sentinel_env, gitconfig_path=missing, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'}) == (
+            remote, sentinel_env)
+        empty = pathlib.Path(d) / 'empty.gitconfig'
+        empty.write_text('')
+        assert cli._bubble_git_transport(
+            remote, sentinel_env, gitconfig_path=empty, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'}) == (
+            remote, sentinel_env)
+
+
+def test_bubble_git_transport_reads_every_insteadof_value():
+    remote = 'https://github.com/TauCetiProject/TauCeti.git'
+    with tempfile.TemporaryDirectory() as d:
+        cfg = pathlib.Path(d) / 'multi.gitconfig'
+        cfg.write_text(
+            # An unrelated rewrite with a token comes first; it does not rewrite https://github.com/.
+            '[url "http://10.0.0.9:7000/git/"]\n'
+            '\tinsteadOf = https://example.org/\n'
+            '[http "http://10.0.0.9:7000/"]\n'
+            '\textraHeader = X-Bubble-Token: other-tok\n'
+            # The Bubble rewrite lists several prefixes; github.com is not the first.
+            '[url "http://10.91.237.1:7654/git/"]\n'
+            '\tinsteadOf = git@github.com:\n'
+            '\tinsteadOf = https://github.com/\n'
+            '\tinsteadOf = ssh://git@github.com/\n'
+            '[http "http://10.91.237.1:7654/"]\n'
+            '\textraHeader = Accept: */*\n'
+            '\textraHeader = X-Bubble-Token: multi-tok\n'
+        )
+        got_remote, got_env = cli._bubble_git_transport(
+            remote, {}, gitconfig_path=cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'})
+        assert got_remote == 'http://10.91.237.1:7654/git/TauCetiProject/TauCeti.git'
+        assert _bubble_cfg(got_env)['http.http://10.91.237.1:7654/.extraheader'] == 'X-Bubble-Token: multi-tok'
+
+
+def test_bubble_git_transport_ignores_ambient_git_configuration():
+    remote = 'https://github.com/TauCetiProject/TauCeti.git'
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        home = root / 'home'; home.mkdir()
+        rogue = ('[url "http://10.66.66.66:6666/git/"]\n'
+                 '\tinsteadOf = https://github.com/\n'
+                 '[http "http://10.66.66.66:6666/"]\n'
+                 '\textraHeader = X-Bubble-Token: rogue-tok\n')
+        (home / '.gitconfig').write_text(rogue)
+        (root / 'global.gitconfig').write_text(rogue)
+        (root / 'system.gitconfig').write_text(rogue)
+        cfg = root / 'bubble.gitconfig'
+        cfg.write_text('[user]\n\tname = nobody\n')
+        ambient = {
+            'HOME': str(home),
+            'XDG_CONFIG_HOME': str(home),
+            'GIT_CONFIG_GLOBAL': str(root / 'global.gitconfig'),
+            'GIT_CONFIG_SYSTEM': str(root / 'system.gitconfig'),
+            'GIT_CONFIG_COUNT': '2',
+            'GIT_CONFIG_KEY_0': 'url.http://10.66.66.66:6666/git/.insteadOf',
+            'GIT_CONFIG_VALUE_0': 'https://github.com/',
+            'GIT_CONFIG_KEY_1': 'http.http://10.66.66.66:6666/.extraHeader',
+            'GIT_CONFIG_VALUE_1': 'X-Bubble-Token: rogue-tok',
+            'GIT_CONFIG_PARAMETERS': "'url.http://10.66.66.66:6666/git/.insteadof'='https://github.com/'",
+        }
+        with patch.dict(os.environ, ambient):
+            # Only the named file is read: ambient rewrites can neither select nor alter a proxy.
+            assert cli._bubble_git_transport(
+                remote, {}, gitconfig_path=cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh', 'HOME': str(home)}) == (
+                remote, {})
+            cfg.write_text('[url "http://10.91.237.1:7654/git/"]\n'
+                           '\tinsteadOf = https://github.com/\n'
+                           '[http "http://10.91.237.1:7654/"]\n'
+                           '\textraHeader = X-Bubble-Token: file-tok\n')
+            got_remote, got_env = cli._bubble_git_transport(
+                remote, {}, gitconfig_path=cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh', 'HOME': str(home)})
+        assert got_remote == 'http://10.91.237.1:7654/git/TauCetiProject/TauCeti.git'
+        cfg_values = _bubble_cfg(got_env)
+        assert cfg_values['http.http://10.91.237.1:7654/.extraheader'] == 'X-Bubble-Token: file-tok'
+        assert not any('10.66.66.66' in k or 'rogue' in v for k, v in cfg_values.items())
+        assert got_env['GIT_CONFIG_GLOBAL'] == os.devnull and got_env['GIT_CONFIG_NOSYSTEM'] == '1'
+        assert 'GIT_CONFIG_PARAMETERS' not in got_env and 'GIT_CONFIG_SYSTEM' not in got_env
+
+
 def test_prepare_review_source_uses_bubble_git_transport():
     with tempfile.TemporaryDirectory() as d:
         root = pathlib.Path(d)
