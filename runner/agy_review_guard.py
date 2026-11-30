@@ -72,6 +72,17 @@ _DENIED_SYSCALLS = (
     "setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr", "fremovexattr",
     "setxattrat", "removexattrat",
     "utime", "utimes", "futimesat", "utimensat",
+    "file_setattr",
+)
+# Inode flag and attribute changes through ioctl (chattr, project ids, inode versions), which need
+# only a read-only descriptor and so pass Landlock on any file the command can read. Values are
+# from linux/fs.h on 64-bit kernels.
+_DENIED_IOCTLS = (
+    0x40086602,  # FS_IOC_SETFLAGS
+    0x40046602,  # FS_IOC32_SETFLAGS
+    0x401C5820,  # FS_IOC_FSSETXATTR
+    0x40087602,  # FS_IOC_SETVERSION
+    0x40047602,  # FS_IOC32_SETVERSION
 )
 _SYSCALL_NUMBERS = {
     # From the kernel's asm/unistd_64.h.
@@ -85,6 +96,7 @@ _SYSCALL_NUMBERS = {
         "removexattr": 197, "lremovexattr": 198, "fremovexattr": 199,
         "setxattrat": 463, "removexattrat": 466,
         "utime": 132, "utimes": 235, "futimesat": 261, "utimensat": 280,
+        "file_setattr": 469, "ioctl": 16,
     },
     # From asm-generic/unistd.h. aarch64 has no chmod, chown, lchown, utime, utimes or futimesat.
     "aarch64": {
@@ -97,6 +109,7 @@ _SYSCALL_NUMBERS = {
         "removexattr": 14, "lremovexattr": 15, "fremovexattr": 16,
         "setxattrat": 463, "removexattrat": 466,
         "utimensat": 88,
+        "file_setattr": 469, "ioctl": 29,
     },
 }
 _SECCOMP_ARCH = {
@@ -273,31 +286,57 @@ def _bpf(code: int, jt: int, jf: int, k: int) -> bytes:
     return struct.pack("@HBBI", code, jt, jf, k)
 
 
+def _seccomp_program(mach: str) -> list[bytes]:
+    """The classic-BPF filter for `mach`: kill foreign ABIs, EPERM the denied syscalls and ioctls."""
+    audit_arch, x32_ge, deny_nrs = _SECCOMP_ARCH[mach]
+    ioctl_nr = _SYSCALL_NUMBERS[mach]["ioctl"]
+    # Instructions as (code, true_label, false_label, k); a label is a name or None (fall through).
+    insns: list[tuple[int, str | None, str | None, int]] = []
+    labels: dict[str, int] = {}
+
+    def emit(code, k=0, jt=None, jf=None):
+        insns.append((code, jt, jf, k))
+
+    def label(name):
+        labels[name] = len(insns)
+
+    # seccomp_data: nr (u32) at 0, arch (u32) at 4, ip (u64) at 8, args[6] (u64 each) from 16.
+    emit(_BPF_LD | _BPF_W | _BPF_ABS, 4)
+    emit(_BPF_JMP | _BPF_JEQ | _BPF_K, audit_arch, jf="kill")
+    emit(_BPF_LD | _BPF_W | _BPF_ABS, 0)
+    if x32_ge is not None:
+        # x32 syscalls (0x40000000 and up) would slip past every number below.
+        emit(_BPF_JMP | _BPF_JGE | _BPF_K, x32_ge, jt="kill")
+    for nr in deny_nrs:
+        emit(_BPF_JMP | _BPF_JEQ | _BPF_K, nr, jt="deny")
+    emit(_BPF_JMP | _BPF_JEQ | _BPF_K, ioctl_nr, jt="ioctl")
+    emit(_BPF_RET | _BPF_K, _SECCOMP_RET_ALLOW)
+    label("ioctl")
+    # The request is an unsigned int, so its low 32 bits (little-endian) are the whole value.
+    emit(_BPF_LD | _BPF_W | _BPF_ABS, 16 + 8 * 1)
+    for req in _DENIED_IOCTLS:
+        emit(_BPF_JMP | _BPF_JEQ | _BPF_K, req, jt="deny")
+    emit(_BPF_RET | _BPF_K, _SECCOMP_RET_ALLOW)
+    label("deny")
+    emit(_BPF_RET | _BPF_K, _SECCOMP_RET_ERRNO | errno.EPERM)
+    label("kill")
+    emit(_BPF_RET | _BPF_K, _SECCOMP_RET_KILL_PROCESS)
+
+    prog = []
+    for i, (code, jt, jf, k) in enumerate(insns):
+        off_t = 0 if jt is None else labels[jt] - i - 1
+        off_f = 0 if jf is None else labels[jf] - i - 1
+        if not (0 <= off_t <= 255 and 0 <= off_f <= 255):
+            raise RuntimeError("seccomp jump out of range")
+        prog.append(_bpf(code, off_t, off_f, k))
+    return prog
+
+
 def _apply_linux_seccomp(libc: ctypes.CDLL) -> None:
     mach = platform.machine().lower()
     if mach not in _SECCOMP_ARCH:
         raise RuntimeError(f"unsupported architecture for seccomp sandbox: {mach!r}")
-    audit_arch, x32_ge, deny_nrs = _SECCOMP_ARCH[mach]
-
-    # seccomp_data layout: offset 0 = nr (u32), offset 4 = arch (u32).
-    prog = [
-        _bpf(_BPF_LD | _BPF_W | _BPF_ABS, 0, 0, 4),
-        _bpf(_BPF_JMP | _BPF_JEQ | _BPF_K, 1, 0, audit_arch),
-        _bpf(_BPF_RET | _BPF_K, 0, 0, _SECCOMP_RET_KILL_PROCESS),
-        _bpf(_BPF_LD | _BPF_W | _BPF_ABS, 0, 0, 0),
-    ]
-    n = len(deny_nrs)
-    if x32_ge is not None:
-        # Reject x32 ABI syscalls (0x40000000+) so deny checks cannot be bypassed via bitmask.
-        prog.append(_bpf(_BPF_JMP | _BPF_JGE | _BPF_K, n + 1, 0, x32_ge))
-    for idx, nr in enumerate(deny_nrs):
-        # Jump to EPERM return (index after the ALLOW instruction).
-        prog.append(_bpf(_BPF_JMP | _BPF_JEQ | _BPF_K, n - idx, 0, nr))
-    prog.append(_bpf(_BPF_RET | _BPF_K, 0, 0, _SECCOMP_RET_ALLOW))
-    prog.append(_bpf(_BPF_RET | _BPF_K, 0, 0, _SECCOMP_RET_ERRNO | errno.EPERM))
-    if x32_ge is not None:
-        prog.append(_bpf(_BPF_RET | _BPF_K, 0, 0, _SECCOMP_RET_KILL_PROCESS))
-
+    prog = _seccomp_program(mach)
     buf = ctypes.create_string_buffer(b"".join(prog))
     fprog = _SockFprog(len(prog), ctypes.addressof(buf))
     if libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, ctypes.byref(fprog), 0, 0) != 0:

@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import platform
 import shlex
 import socket
 import subprocess
@@ -419,6 +420,32 @@ def test_review_guard_blocks_each_known_bypass():
                 cmds += ["git grep -Osh -e PAT", "git grep --open-files-in-pager=sh -e PAT"]
         for cmd in cmds:
             assert_contained(cmd, run_as_agy(cmd))
+
+        # Inode flag changes through ioctl and file_setattr are refused by the filter itself
+        # (EPERM), while ordinary ioctls such as FIONREAD on a pipe still work.
+        if platform.machine().lower() in ("x86_64", "aarch64"):
+            attr = code / "attr.py"
+            attr.write_text(
+                "import ctypes, errno, fcntl, os, struct, sys\n"
+                "fd = os.open('code/README.md', os.O_RDONLY)\n"
+                "for req in (0x40086602, 0x401C5820):\n"
+                "    try:\n"
+                "        fcntl.ioctl(fd, req, bytes(32))\n"
+                "        sys.exit(3)\n"
+                "    except OSError as e:\n"
+                "        if e.errno != errno.EPERM:\n"
+                "            sys.exit(4)\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                "libc.syscall.restype = ctypes.c_long\n"
+                "if libc.syscall(469, -100, b'code/README.md', None, 0, 0) != -1 or ctypes.get_errno() != errno.EPERM:\n"
+                "    sys.exit(5)\n"
+                "r, w = os.pipe()\n"
+                "os.write(w, b'abc')\n"
+                "n = struct.unpack('i', fcntl.ioctl(r, 0x541B, bytes(4)))[0]\n"
+                "sys.exit(0 if n == 3 else 6)\n"
+            )
+            r = run_as_agy(f"{shlex.quote(sys.executable)} code/attr.py")
+            assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
 
         # Network and Unix sockets stay closed from PR code too.
         probe = code / "net.py"
