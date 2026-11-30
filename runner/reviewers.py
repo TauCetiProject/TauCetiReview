@@ -429,7 +429,7 @@ def _trace_target(name, tool_input, root):
         return _OUTSIDE
 
 
-def _tool_trace(stream_lines, root):
+def _tool_trace(stream_lines, root, acknowledged=False):
     """Which tools a reviewer used, on what, and whether the call worked.
 
     The engine kept only the final answer, so nothing said whether a finding came from reading the
@@ -440,9 +440,14 @@ def _tool_trace(stream_lines, root):
 
     Returns `(trace, meta, result_event)`. Events are consumed as they are parsed and only the
     terminal result is retained, so a long review does not sit in memory twice. With more than one
-    result event (one per user turn), the terminal one carries the summed usage of all of them."""
+    result event (one per user turn), the terminal one carries the summed usage of all of them,
+    and the highest valid session cost any of them reported.
+
+    With `acknowledged`, the input asked for a READY acknowledgement first (claude_input), and
+    meta["acknowledgement"] says how the session handled it, without recording what it said."""
     trace, pending, result = [], {}, None
     total = malformed = successful = denied = 0
+    results, best_cost, first_result, tools_before_first = 0, None, None, 0
     for line in stream_lines:
         line = line.strip()
         if not line.startswith("{"):
@@ -457,6 +462,14 @@ def _tool_trace(stream_lines, root):
             # One result event per user turn (claude_input sends two). The last one is the review;
             # `total_cost_usd` is already the session total, but `usage` and the refusals are per
             # turn, so add those up.
+            # A crash or startup failure can report a zero or missing cost after an earlier turn
+            # was already paid for, so keep the highest cost any turn reported. The values are
+            # running totals of one fresh session: never add them up.
+            results += 1
+            if _valid_cost(ev.get("total_cost_usd")):
+                best_cost = max(best_cost or 0.0, ev["total_cost_usd"])
+            if first_result is None:
+                first_result, tools_before_first = ev, total
             if result is not None:
                 ev = dict(ev, usage=_sum_usage(result.get("usage"), ev.get("usage")),
                           permission_denials=[*(result.get("permission_denials") or []),
@@ -498,6 +511,8 @@ def _tool_trace(stream_lines, root):
                     if (entry["ok"] and entry["tool"] in _REVIEW_TOOLS
                             and entry.get("target") not in (_OUTSIDE, _MISSING)):
                         successful += 1
+    if result is not None and best_cost is not None:
+        result = dict(result, total_cost_usd=best_cost)
     meta = {"total_calls": total, "successful_calls": successful,
             "trace_truncated": total > len(trace)}
     if malformed:
@@ -508,7 +523,32 @@ def _tool_trace(stream_lines, root):
     denied = max(denied, len(refusals) if isinstance(refusals, list) else 0)
     if denied:
         meta["denied_calls"] = denied
+    if acknowledged:
+        meta["acknowledgement"] = _acknowledgement(results, first_result, tools_before_first)
     return trace, meta, result
+
+
+def _valid_cost(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
+def _acknowledgement(results, first, tools_before_first):
+    """How a two-turn session handled the READY request, as a closed vocabulary (the text itself is
+    model output about an untrusted diff, so it is not recorded):
+    - "ready": a turn of its own that replied exactly READY, with no tool call;
+    - "used_tools": the model called a tool before its first turn ended, so Claude Code merged the
+      rubric into that turn;
+    - "deviated": a turn of its own that said something other than READY;
+    - "failed": the acknowledgement turn itself ended in an error;
+    - "missing": no separate acknowledgement turn (the CLI merged the turns, or stopped early)."""
+    if tools_before_first:
+        return "used_tools"
+    if results < 2 or first is None:
+        return "missing"
+    if first.get("is_error"):
+        return "failed"
+    return "ready" if str(first.get("result") or "").strip() == "READY" else "deviated"
 
 
 # Keep the existing five-minute CLI cache policy. Review adds no user breakpoint;
@@ -545,7 +585,23 @@ _SHARED_TURN_ACK = ("---\n\nThe above is reference material for a review. Your r
                     "and nothing else.")
 
 
-def claude_input(prompt):
+# TAUCETI_REVIEW_CLAUDE_TRANSPORT selects how a rubric prompt reaches Claude Code: "two-turn" (the
+# default; see claude_input) or "single-turn", the whole prompt as one turn with no cross-rubric
+# cache sharing. The two-turn transport relies on Claude Code sending queued stdin turns as separate
+# requests, validated per CLI release by tests/native_cache_breakpoints.py; "single-turn" is the
+# switch back if a CLI release changes that.
+_TRANSPORT_ENV = "TAUCETI_REVIEW_CLAUDE_TRANSPORT"
+_TRANSPORTS = ("two-turn", "single-turn")
+
+
+def claude_transport():
+    value = os.environ.get(_TRANSPORT_ENV, "").strip() or "two-turn"
+    if value not in _TRANSPORTS:
+        raise ValueError(f"{_TRANSPORT_ENV} must be one of {', '.join(_TRANSPORTS)}, not {value!r}")
+    return value
+
+
+def claude_input(prompt, transport="two-turn"):
     """The stream-json input for one rubric: a ReviewPrompt becomes two user turns of one session.
 
     The first turn is the shared part (protocol and pull request) plus a fixed request to
@@ -559,10 +615,11 @@ def claude_input(prompt):
     Each rubric acknowledges the pull request in its own session, so one rubric's reply, thinking
     included, never reaches another rubric. If the CLI ever merged the two turns, or the model used
     a tool instead of acknowledging, the review would still run with the same content; only the
-    cache saving would be lost. A plain string prompt is one turn, as before.
+    cache saving would be lost. A plain string prompt, or the "single-turn" transport, is one turn.
     """
     shared, rubric = getattr(prompt, "shared", ""), getattr(prompt, "rubric", "")
-    turns = [shared + _SHARED_TURN_ACK, rubric] if shared and rubric else [str(prompt)]
+    two_turn = transport == "two-turn" and bool(shared and rubric)
+    turns = [shared + _SHARED_TURN_ACK, rubric] if two_turn else [str(prompt)]
     return "".join(json.dumps({"type": "user", "message": {"role": "user", "content": [
         {"type": "text", "text": text}]}}) + "\n" for text in turns)
 
@@ -585,6 +642,8 @@ def _sum_usage(total, usage):
 
 
 def run_claude(prompt, cwd, model, env):
+    transport = claude_transport()
+    acknowledged = transport == "two-turn" and bool(getattr(prompt, "shared", "") and getattr(prompt, "rubric", ""))
     # --disable-slash-commands drops skills entirely; read-only tools only. With the clean HOME in
     # reviewer_env this keeps the review independent of the runner's personal claude config. Stream
     # the prompt over stdin: large PR diffs can make a rendered rubric exceed the OS argv limit.
@@ -615,13 +674,13 @@ def run_claude(prompt, cwd, model, env):
             "--tools", *_REVIEW_TOOLS,
             "--allowedTools", *_REVIEW_TOOLS,
             "--input-format", "stream-json"],
-           cwd=cwd, env=_claude_cache_env(env), stdin_text=claude_input(prompt))
+           cwd=cwd, env=_claude_cache_env(env), stdin_text=claude_input(prompt, transport))
     out = {"returncode": r.returncode, "raw_stderr": r.stderr[-3000:]}
     trace, meta = [], {}
     try:
         # Keep the external stream parse inside this boundary so an unforeseen event shape becomes
         # a diagnosable failed attempt rather than unwinding the whole review round.
-        trace, meta, d = _tool_trace(r.stdout.splitlines(), cwd or ".")
+        trace, meta, d = _tool_trace(r.stdout.splitlines(), cwd or ".", acknowledged)
         # A stream that ends without its terminal event is as unusable as a malformed json document
         # was, and takes the same path — but say so, because an empty diagnosis is what made
         # TauCetiReview#105 unreadable.

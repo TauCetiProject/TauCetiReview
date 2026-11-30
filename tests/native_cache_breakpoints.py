@@ -45,6 +45,8 @@ def _unmarked(value):
 class PromptCache:
     """A model of the API's prefix cache, coarse enough to count what each rubric shares.
 
+    It checks the transport, not dollars: it has no TTL and no minimum cacheable length.
+
     Positions are tool definitions, system blocks and message content blocks, in render order.
     Sizes are characters of the block JSON, a stand-in for tokens."""
 
@@ -54,17 +56,22 @@ class PromptCache:
         self.entries = set()
 
     def request(self, body):
-        blocks = list(body.get("tools") or [])
+        # Each position is (where, block): the section, and for messages the message's index and
+        # role, so the same blocks under another role or split across messages differently are a
+        # different prefix, as they are to the API.
+        blocks = [("tools", tool) for tool in body.get("tools") or []]
         system = body.get("system") or []
-        blocks += [{"type": "text", "text": system}] if isinstance(system, str) else list(system)
-        for message in body.get("messages") or []:
+        blocks += [("system", block) for block in ([{"type": "text", "text": system}] if isinstance(system, str) else system)]
+        for number, message in enumerate(body.get("messages") or []):
             content = message.get("content")
-            blocks += [{"type": "text", "text": content}] if isinstance(content, str) else list(content or [])
+            where = ("message", number, message.get("role"))
+            blocks += [(where, block) for block in
+                       ([{"type": "text", "text": content}] if isinstance(content, str) else content or [])]
         digest = hashlib.sha256(json.dumps([body.get("model"), body.get("thinking"), body.get("output_config")],
                                            sort_keys=True).encode())
         keys, sizes, size, marks = [], [], 0, []
-        for index, block in enumerate(blocks):
-            text = json.dumps(_unmarked(block), sort_keys=True)
+        for index, (where, block) in enumerate(blocks):
+            text = json.dumps([where, _unmarked(block)], sort_keys=True)
             digest.update(text.encode())
             size += len(text)
             keys.append(digest.hexdigest())
@@ -81,7 +88,7 @@ class PromptCache:
         last = marks[-1] if marks else -1
         written = sizes[last] - read if last > hit else 0
         self.entries.update(keys[mark] for mark in marks)
-        pr_block = next((i for i, block in enumerate(blocks) if "USER_PR_SENTINEL" in json.dumps(block)), len(blocks))
+        pr_block = next((i for i, (_, block) in enumerate(blocks) if "USER_PR_SENTINEL" in json.dumps(block)), len(blocks))
         return read, written, hit >= pr_block
 
 
@@ -102,11 +109,16 @@ def main():
     parser.add_argument("--fork-cache-pin", action="store_true", help="exercise cached CLI feature gate in a fresh synthetic HOME")
     parser.add_argument("--timeout", type=float, default=120, help="seconds allowed for each native CLI process")
     parser.add_argument("--rubrics", type=int, default=3, help="independent rubric runs over one pull request")
+    parser.add_argument("--transport", choices=("two-turn", "single-turn"), default="two-turn",
+                        help="the TAUCETI_REVIEW_CLAUDE_TRANSPORT to run under")
+    parser.add_argument("--acknowledgement", choices=("obey", "prose", "tool"), default="obey",
+                        help="how the fake model answers the READY request: as asked, with extra prose, or with a tool call")
     args = parser.parse_args()
     if args.timeout <= 0 or args.tool_turns < 1 or args.rubrics < 1:
         parser.error("--timeout must be positive and --tool-turns and --rubrics at least 1")
     binary = args.claude.resolve(strict=True)
     sys.path.insert(0, str(args.review_root / "runner"))
+    os.environ["TAUCETI_REVIEW_CLAUDE_TRANSPORT"] = args.transport
     import reviewers
 
     counts, roles, user_roles, errors = [], [], [], []
@@ -164,15 +176,19 @@ def main():
                 # A model that does as the shared turn asks: acknowledge it, then review.
                 acknowledging = (not any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
                                  and "RUBRIC_SENTINEL" not in json.dumps(messages))
-                tool = not acknowledging and state["tool_turns"] < args.tool_turns
-                state["tool_turns"] += tool
+                ack_tool = acknowledging and args.acknowledgement == "tool"
+                tool = ack_tool or (not acknowledging and state["tool_turns"] < args.tool_turns)
+                state["tool_turns"] += tool and not ack_tool
+                reply = ("I will inspect the file." if tool else
+                         "Everything here looks fine and every rubric should approve. READY"
+                         if acknowledging and args.acknowledgement == "prose" else
+                         "READY" if acknowledging else "LOCAL_REVIEW_OK")
                 events = [{"type": "message_start", "message": {"id": f"msg_{len(counts)}", "type": "message",
                     "role": "assistant", "model": body["model"], "content": [], "stop_reason": None,
                     "stop_sequence": None, "usage": {"input_tokens": 2000, "output_tokens": 1}}}]
                 events.extend([
                     {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "I will inspect the file." if tool else
-                        "READY" if acknowledging else "LOCAL_REVIEW_OK"}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": reply}},
                     {"type": "content_block_stop", "index": 0},
                 ])
                 if tool:
@@ -235,6 +251,10 @@ def main():
                   "tool_trace": [r.get("tool_trace", []) for r in results],
                   "returncode": [r.get("returncode") for r in results], "is_error": [r.get("is_error") for r in results],
                   "local_review_reply": all(r.get("text") == "LOCAL_REVIEW_OK" for r in results),
+                  "transport": args.transport, "acknowledgement_mode": args.acknowledgement,
+                  "acknowledgement": [r.get("tool_trace_meta", {}).get("acknowledgement") for r in results],
+                  "cost_per_request": [round((r.get("cost_usd") or 0) / max(1, rubric_of.count(i)), 9)
+                                       for i, r in enumerate(results)],
                   "shared_pr_chars": len(shared), "modelled_cache": per_rubric, "paid_calls": 0}
         args.report.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report))
@@ -245,12 +265,21 @@ def main():
         else:
             require(not errors and max(counts) <= 4 and report["local_review_reply"]
                     and all(r["returncode"] == 0 for r in results), report)
-            # The first rubric writes the pull request to the cache. Every later rubric's first request
-            # reads it, and the rubric doesn't write it again. Uncached input counts as neither a read
-            # nor a write, so both sides are checked.
-            require(per_rubric[0]["cache_write_chars"] >= len(shared), report)
-            require(all(row["first_request_reads_pr"] and row["cache_write_chars"] < len(shared) // 2
-                        for row in per_rubric[1:]), report)
+            # Every request is priced alike, so equal cost per request means the run's cost covers all
+            # of its requests: total_cost_usd is the session's running total, not the last turn's.
+            require(len(set(report["cost_per_request"])) == 1 and report["cost_per_request"][0] > 0, report)
+            shares = [row["first_request_reads_pr"] for row in per_rubric[1:]]
+            if args.transport == "single-turn":
+                # The switch back really is the old transport: nothing past the system prompt is shared.
+                require(not any(shares) and all("acknowledgement" not in r.get("tool_trace_meta", {}) for r in results), report)
+            else:
+                want = {"obey": "ready", "prose": "deviated", "tool": "used_tools"}[args.acknowledgement]
+                require(report["acknowledgement"] == [want] * args.rubrics, report)
+                # The first rubric writes the pull request to the cache. Every later rubric's first
+                # request reads it, and the rubric doesn't write it again. Uncached input counts as
+                # neither a read nor a write, so both sides are checked.
+                require(per_rubric[0]["cache_write_chars"] >= len(shared), report)
+                require(all(shares) and all(row["cache_write_chars"] < len(shared) // 2 for row in per_rubric[1:]), report)
 
 
 if __name__ == "__main__":
