@@ -318,6 +318,28 @@ def test_local_timeout_is_not_a_transport_wait_and_disk_errors_are_host_failures
             raise AssertionError('host disk failure was not recognized')
 
 
+def _wait_for_pid(pidfile, process):
+    """The pid the fixture's git alias writes to `pidfile`. The shell creates the file before it
+    writes the pid, so the file can exist and still be empty; wait for the whole line."""
+    deadline = time.monotonic() + 10
+    while process.poll() is None and time.monotonic() < deadline:
+        if pidfile.exists() and (text := pidfile.read_text()).endswith('\n'):
+            return int(text)
+        time.sleep(.02)
+    raise AssertionError(f'the fixture wrote no pid (exit status {process.poll()})')
+
+
+def _running(pid):
+    """Whether `pid` exists and is not a zombie. The process can be reaped between any two steps,
+    including between opening /proc/<pid>/stat and reading it (ESRCH), so failing to read the file
+    means the process is gone."""
+    try:
+        stat = pathlib.Path('/proc', str(pid), 'stat').read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return stat.rsplit(')', 1)[1].split()[0] != 'Z'
+
+
 def test_signal_cleans_git_group_and_temporary_repository():
     with tempfile.TemporaryDirectory() as d:
         root = pathlib.Path(d); pidfile = root / 'child.pid'
@@ -330,17 +352,12 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2],prefix='objects-') as repo:
 '''
         process = subprocess.Popen([sys.executable, '-c', program, str(pathlib.Path(cli.__file__).parent), d, str(pidfile)])
         try:
-            deadline = time.monotonic() + 10
-            while not pidfile.exists() and process.poll() is None and time.monotonic() < deadline:
-                time.sleep(.02)
-            assert pidfile.exists()
-            child = int(pidfile.read_text())
+            child = _wait_for_pid(pidfile, process)
             process.send_signal(signal.SIGTERM)
             assert process.wait(timeout=10) == 143
             assert not list(root.glob('objects-*'))
             # A killed shell may remain briefly as an orphan zombie, but must not run.
-            status = pathlib.Path('/proc', str(child), 'stat')
-            assert not status.exists() or status.read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+            assert not _running(child)
         finally:
             if process.poll() is None:
                 process.kill(); process.wait()
@@ -356,16 +373,11 @@ pr_diff._git(sys.argv[2],['-c','alias.wait=!echo $$ > '+sys.argv[3]+'; sleep 90'
 '''
         process = subprocess.Popen([sys.executable, '-c', program, str(pathlib.Path(cli.__file__).parent), d, str(pidfile)])
         try:
-            deadline = time.monotonic() + 10
-            while not pidfile.exists() and process.poll() is None and time.monotonic() < deadline:
-                time.sleep(.02)
-            assert pidfile.exists()
-            child = int(pidfile.read_text()); process.kill(); process.wait(timeout=10)
+            child = _wait_for_pid(pidfile, process); process.kill(); process.wait(timeout=10)
             deadline = time.monotonic() + 5
-            status = pathlib.Path('/proc', str(child), 'stat')
-            while status.exists() and status.read_text().rsplit(')', 1)[1].split()[0] != 'Z' and time.monotonic() < deadline:
+            while _running(child) and time.monotonic() < deadline:
                 time.sleep(.02)
-            assert not status.exists() or status.read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+            assert not _running(child)
         finally:
             if process.poll() is None:
                 process.kill(); process.wait()
