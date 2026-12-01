@@ -8,7 +8,8 @@ listing raises rather than returning a smaller set, because the gate reads "no s
 as unsafe and withdraws queued approvals.
 
 `resolve` lists a team through `gh`; `resolve_forgejo` lists it on a Forgejo instance, where a
-login is that instance's own and no App signs.
+login is that instance's own and no App signs. TAUCETI_SIGNERS_TOKEN, when set, is the token for
+that one `gh` listing, so a job whose own token has no organization permission can still gate.
 """
 import json
 import os
@@ -61,9 +62,11 @@ def named(logins, spec):
 
 
 def team_members(org, slug):
+    token = os.environ.get("TAUCETI_SIGNERS_TOKEN", "").strip()
     r = api_budget.run(["gh", "api", "--paginate", "--slurp",
                         f"orgs/{org}/teams/{slug}/members?per_page=100"],
-                       text=True, capture_output=True, timeout=30)
+                       text=True, capture_output=True, timeout=30,
+                       env={**os.environ, "GH_TOKEN": token} if token else None)
     if r.returncode:
         raise RuntimeError(f"cannot list @{org}/{slug} (the token needs organization Members: read): "
                            f"{r.stderr.strip()}")

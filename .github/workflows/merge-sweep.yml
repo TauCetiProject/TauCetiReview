@@ -129,8 +129,6 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.merge_token.outputs.token }}
           REPO: ${{ github.repository }}
-          # Empty (the variable is unset) means the project's default signers.
-          TAUCETI_SCOREBOARD_SIGNERS: ${{ vars.TAUCETI_SCOREBOARD_SIGNERS }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           FOCUSED: ${{ inputs.focused && '1' || '' }}
           SWEEP_PROGRESS_FILE: ${{ runner.temp }}/tauceti-merge-sweep-progress.json

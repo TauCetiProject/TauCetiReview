@@ -292,6 +292,20 @@ class SignerTests(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         signers.resolve.cache_clear()
 
+    def test_the_listing_token_is_used_for_the_listing_alone(self):
+        signers = self.signers_module()
+        ok = subprocess.CompletedProcess([], 0, json.dumps([[{"login": "alice"}]]), "")
+        for token, expected in (("members-only", "members-only"), ("", None)):
+            with self.subTest(token=token), unittest.mock.patch.dict(
+                    os.environ, {"GH_TOKEN": "job", "TAUCETI_SIGNERS_TOKEN": token}), \
+                    unittest.mock.patch.object(signers.api_budget, "run", return_value=ok) as run:
+                signers.resolve.cache_clear()
+                signers.resolve("@Org/team-x")
+                env = run.call_args.kwargs["env"]
+                self.assertEqual(env and env["GH_TOKEN"], expected)
+                self.assertEqual(os.environ["GH_TOKEN"], "job")
+        signers.resolve.cache_clear()
+
     def test_a_forgejo_team_is_listed_on_its_own_instance(self):
         signers = self.signers_module()
         asked = []
