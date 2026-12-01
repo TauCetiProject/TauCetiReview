@@ -52,5 +52,5 @@ statement to carry a roadmap report in its description, is phased in this way; u
 are set it applies to no PR. Where it applies, the block also gives the runner's check of the
 form of the description's report markers (`runner/roadmap_reports.py`), read afresh on every run,
 since neither the worker that writes a marker nor the job board that harvests it refuses a
-malformed one. Whether the anchor occurs in the roadmap at the commit the marker names is left to
-the board: the reviewer's roadmap checkout has no history.
+malformed one. Whether the anchor occurs in the roadmap is left to the board, which checks it
+against the roadmap's current main when it harvests the merged PR.

@@ -19,9 +19,8 @@ stricter rule is applied: `roadmap` and `roadmap_sha` exactly as written (no sur
 lowercase SHA), the anchor's length counted before whitespace is normalised, and declaration names
 as dot-separated parts with no space, backtick, `<`, `>` or `@`.
 
-What is not checked: that the anchor occurs in the named file at `roadmap_sha`. The reviewer's
-roadmap checkout is a shallow copy of main without its history, so that commit is not there; the
-board checks the anchor when it harvests.
+What is not checked: that the anchor occurs in the named file. The board checks that, against
+the roadmap's current main, when it harvests the merged PR.
 
 Every message is fixed text and marker numbers: nothing from the description reaches the trusted
 block the reviewer reads, so a description cannot forge or extend it.
