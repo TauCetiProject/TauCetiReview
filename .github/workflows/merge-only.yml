@@ -155,7 +155,10 @@ jobs:
           permission-members: read
 
       - name: Compute queue decision from the review comments (no dispatch, no spend)
-        env: { GH_TOKEN: "${{ steps.signers_token.outputs.token }}" }
+        env:
+          GH_TOKEN: "${{ steps.signers_token.outputs.token }}"
+          # Empty (the variable is unset) means the project's default signers.
+          TAUCETI_SCOREBOARD_SIGNERS: ${{ vars.TAUCETI_SCOREBOARD_SIGNERS }}
         run: |
           set -euo pipefail
           # Review-safe iff the newest completed current-head scoreboard has every required rubric

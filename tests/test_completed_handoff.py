@@ -1,6 +1,8 @@
 """A completed PR review survives handoff to an empty worker store."""
 import contextlib
 import copy
+import io
+import os
 import json
 import pathlib
 import re
@@ -170,6 +172,26 @@ def test_handoff():
                                            'replies_through': 10, 'rubrics_version': 'V'}) + '-->'}
     board = cli.latest_scoreboard([c])
     assert board['replies_through'] == 10 and board['rubrics_version'] == 'V'
+    # A board the merge gate ignores is no prior review: it neither completes this head nor lends
+    # its states to a contest round.
+    outsider = dict(c, id=9, user={'login': 'pr-author'}, updated_at='2027-01-01T00:00:00Z')
+    assert cli.latest_scoreboard([c, outsider], {'reviewer'})['comment_id'] == 7
+    assert cli.latest_scoreboard([outsider], {'Reviewer'.lower()}) is None
+    assert cli.latest_scoreboard([outsider], {cli.ANYONE})['by'] == 'pr-author'
+    with patch.dict(os.environ):
+        os.environ.pop('TAUCETI_SCOREBOARD_SIGNERS', None)
+        with patch.object(cli.scoreboard_signers, 'resolve', return_value=frozenset({'reviewer'})) as listed:
+            assert cli.prior_board_signers('TauCetiProject/TauCeti') == {'reviewer'}
+        listed.assert_called_once_with('@TauCetiProject/reviewers')
+        with patch.object(cli.scoreboard_signers, 'resolve', side_effect=RuntimeError('no team')), \
+                contextlib.redirect_stderr(io.StringIO()) as said:
+            assert cli.prior_board_signers('TauCetiProject/TauCeti') is None
+        assert 'taking no prior scoreboard' in said.getvalue()
+        native = SimpleNamespace(repository=SimpleNamespace(name='TauCetiProject/TauCeti'), api=object())
+        with patch.object(cli, 'review_source', return_value=native), \
+                patch.object(cli.scoreboard_signers, 'resolve_forgejo', return_value=frozenset({'r'})) as forgejo:
+            assert cli.prior_board_signers('TauCetiProject/TauCeti') == {'r'}
+        forgejo.assert_called_once_with(native.api, '@TauCetiProject/reviewers')
     print('PASS: completed handoffs spend/write nothing; contests retain unaffected decisions and original findings; repairs and blind work continue')
 
 

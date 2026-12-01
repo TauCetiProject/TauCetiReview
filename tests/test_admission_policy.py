@@ -248,6 +248,70 @@ class SignerTests(unittest.TestCase):
         # Without the suffix it is an ordinary login that anyone may register.
         self.assertFalse(self.decide([self.board("tauceti-review-poster", "green")], resolved)["merge"])
 
+    def signers_module(self):
+        sys.path.insert(0, str(ROOT / "runner"))
+        import signers
+        signers.resolve.cache_clear()
+        return signers
+
+    def test_the_wildcard_counts_every_board(self):
+        self.assertTrue(self.decide([self.board("author", "green")], {policy.ANYONE})["merge"])
+        self.assertTrue(self.decide([self.board("", "green")], {policy.ANYONE, "reviewer"})["merge"])
+
+    def test_a_refusal_counts_the_boards_it_ignored(self):
+        refused = self.decide([self.board("author", "green"), self.board("other", "green")], {"reviewer"})
+        self.assertIn("2 from other accounts ignored", refused["reason"])
+        self.assertIn("no scoreboard comment", self.decide([], {"reviewer"})["reason"])
+
+    def test_an_unset_or_empty_setting_is_the_project_default(self):
+        signers = self.signers_module()
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("TAUCETI_REPO", None)
+            for value in (None, "", "  "):
+                with self.subTest(value=value):
+                    os.environ.pop("TAUCETI_SCOREBOARD_SIGNERS", None)
+                    if value is not None:
+                        os.environ["TAUCETI_SCOREBOARD_SIGNERS"] = value
+                    self.assertEqual(signers.configured(), signers.DEFAULT)
+                    self.assertEqual(signers.configured("forge.example/TauCetiProject/TauCeti"), signers.DEFAULT)
+                    self.assertEqual(signers.configured("Other/Project"), policy.ANYONE)
+            os.environ["TAUCETI_REPO"] = "Other/Project"
+            self.assertEqual(signers.resolve(), {policy.ANYONE})
+            os.environ["TAUCETI_SCOREBOARD_SIGNERS"] = "a_b, c.d"
+            self.assertEqual(signers.resolve(), {"a_b", "c.d"} | policy.APP_SIGNERS)
+            os.environ["TAUCETI_SCOREBOARD_SIGNERS"] = "*"
+            self.assertEqual(signers.resolve(), {policy.ANYONE})
+
+    def test_a_failed_listing_is_asked_once_per_process(self):
+        signers = self.signers_module()
+        failed = subprocess.CompletedProcess([], 1, "", "HTTP 403")
+        with unittest.mock.patch.object(signers.api_budget, "run", return_value=failed) as run:
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "Members: read"):
+                    signers.resolve("@Org/team-x")
+        self.assertEqual(run.call_count, 1)
+        signers.resolve.cache_clear()
+
+    def test_a_forgejo_team_is_listed_on_its_own_instance(self):
+        signers = self.signers_module()
+        asked = []
+
+        class Api:
+            def request(self, method, path):
+                asked.append((method, path))
+                return {"ok": True, "data": [{"id": 5, "name": "reviewers-old"}, {"id": 4, "name": "reviewers"}]}
+
+            def collection(self, path):
+                asked.append(path)
+                return [{"login": "Alice"}, {"login": "b_c"}]
+
+        self.assertEqual(signers.resolve_forgejo(Api(), "@Org/reviewers"), {"alice", "b_c"})
+        self.assertEqual(asked, [("GET", "orgs/Org/teams/search?q=reviewers"), "teams/4/members"])
+        self.assertEqual(signers.resolve_forgejo(Api(), "Alice, bob"), {"alice", "bob"})
+        self.assertEqual(signers.resolve_forgejo(Api(), "*"), {policy.ANYONE})
+        with self.assertRaises(RuntimeError):
+            signers.resolve_forgejo(Api(), "@Org/absent")
+
 
 if __name__ == "__main__":
     unittest.main()

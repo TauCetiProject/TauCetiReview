@@ -18,11 +18,20 @@ The merge gate counts only scoreboards posted by members of the team named in
 `TAUCETI_SCOREBOARD_SIGNERS` (`runner/signers.py`), so the merge-only and merge-sweep
 tokens request **Organization permissions → Members: Read** to list it. Any other
 token that runs the gate needs the same permission, such as those of TauCeti's
-`pr-status` and `pr-labels` workflows. If the listing fails, merge-only fails before
-deciding and the sweep stops before reading any PR; neither admits nor withdraws on
-a guess. Set the variable to a comma-separated login list instead to pin the signers
-without a team; a deployment on another forge must, since a team is listed through
-the GitHub API. The two review Apps sign under either setting.
+`pr-status` and `pr-labels` workflows and the readiness audit in its `pages`
+workflow. If the listing fails, merge-only fails before deciding and the sweep stops
+before reading any PR; neither admits nor withdraws on a guess.
+
+Both workflows pass the repository or organization variable
+`TAUCETI_SCOREBOARD_SIGNERS` through. Unset or empty, Tau Ceti uses
+`@TauCetiProject/reviewers` and every other project counts every account's board.
+Set it to `@org/team`, to a comma-separated login list (no team to list, so no
+Members permission), or to `*` to count every board explicitly. The two review Apps
+sign under every setting.
+
+Grant and accept the permission (One-time settings, below) before a caller picks up
+a revision that requests it: a token request naming a permission the installation
+lacks is refused, so neither workflow gets as far as the gate.
 
 ## Fork branches
 
@@ -42,10 +51,10 @@ GitHub login successfully requested the #7077 update. These are separate from
 ## One-time settings
 
 1. Open https://github.com/organizations/TauCetiProject/settings/apps/tauceti-review-bot/permissions
-2. Set **Repository permissions → Workflows → Read and write**, then **Save changes**.
+2. Set **Repository permissions → Workflows → Read and write** and **Organization
+   permissions → Members → Read-only**, then **Save changes**.
 3. Open https://github.com/organizations/TauCetiProject/settings/installations/143500674
-4. Set **Organization permissions → Members → Read-only**, if not already granted.
-5. Click **Review request → Accept new permissions**, if pending.
+4. Click **Review request → Accept new permissions**, if pending.
 
 ## Verification
 

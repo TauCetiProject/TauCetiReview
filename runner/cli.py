@@ -44,11 +44,13 @@ from tauceti_tools.review_source import source_for
 try:
     from . import pr_diff as repository_diff
     from . import source_cache, source_tree, publication
-    from .admission_policy import comment_id
+    from . import signers as scoreboard_signers
+    from .admission_policy import ANYONE, comment_author, comment_id
 except ImportError:
     import pr_diff as repository_diff
     import source_cache, source_tree, publication
-    from admission_policy import comment_id
+    import signers as scoreboard_signers
+    from admission_policy import ANYONE, comment_author, comment_id
 
 # review.py's abort status when the provider itself is unusable. Duplicated rather than imported:
 # this CLI drives the engine as a subprocess and never imports it (the engine's modules use flat
@@ -562,8 +564,24 @@ def write_review_result(head, changed, **outcome):
         os.replace(tmp, path)
 
 
-def latest_scoreboard(comments):
-    """The newest completed scoreboard on the PR, at any head and by any poster, as
+def prior_board_signers(repo):
+    """Whose boards this run may take as a prior review: the merge gate's signers, listed on the
+    forge the PR lives on. None when they cannot be listed, and the run then takes no prior board:
+    a board the gate ignores must not stand in for a review, or lend its states to this one."""
+    try:
+        source = review_source(repo)
+        spec = scoreboard_signers.configured(source.repository.name)
+        if getattr(source, "api", None) is not None:
+            return scoreboard_signers.resolve_forgejo(source.api, spec)
+        return scoreboard_signers.resolve(spec)
+    except Exception as error:  # noqa: BLE001 - any failure costs only the reuse of a prior review
+        print(f"tauceti-review: scoreboard signers unavailable ({error}); taking no prior scoreboard",
+              file=sys.stderr)
+        return None
+
+
+def latest_scoreboard(comments, signers=frozenset({ANYONE})):
+    """The newest completed scoreboard on the PR posted by one of `signers`, at any head, as
     {comment_id, by, head_sha, states}; None if there is none. In-progress (init) boards carry no
     verdicts and are skipped. Duplicates merge_from_scoreboard's parsing: this CLI never imports the
     engine's modules (see PROVIDER_DOWN_EXIT above), only admission_policy's dependency-free
@@ -574,6 +592,8 @@ def latest_scoreboard(comments):
     for index, c in enumerate(comments):
         body = c.get("body") or ""
         if SCOREBOARD_MARKER not in body:
+            continue
+        if ANYONE not in signers and comment_author(c) not in signers:
             continue
         metas = META_RE.findall(body)
         try:
@@ -1093,11 +1113,18 @@ def _main(cleanup, leases, phase):
               file=sys.stderr)
     # Another reviewer's newest scoreboard, whose approvals the engine seeds as stale (♻️) where this
     # store has no verdict. Not for --fresh (start clean), --shadow (scratch) or manual (re-runs all).
+    # Comments read from the PR are filtered to the gate's signers; an operator-supplied publication
+    # backend returns only its own boards.
     prior_board = None
     if a.mode == "commit" and not (a.fresh or a.shadow):
         board_transport = publication.post.transport_for(a.repo, int(a.pr), head, {}, publication.post)
         trusted = getattr(board_transport, 'prior_board_comments', lambda: None)()
-        prior_board = latest_scoreboard((issue_comments(a.repo, a.pr) or []) if trusted is None else trusted)
+        if trusted is not None:
+            prior_board = latest_scoreboard(trusted)
+        else:
+            signers = prior_board_signers(a.repo)
+            if signers is not None:
+                prior_board = latest_scoreboard(issue_comments(a.repo, a.pr) or [], signers)
     prior_board_path = work / "prior_scoreboard.json"
     prior_board_path.write_text(json.dumps(prior_board or {}))
     if replies:

@@ -69,8 +69,8 @@ only when **all** of:
 
 - the newest marked scoreboard comment posted by a signer names the current commit and says every
   rubric approves. Signers are the members of the team named by `TAUCETI_SCOREBOARD_SIGNERS`
-  (default `@TauCetiProject/reviewers`) plus the two review Apps, `tauceti-review-bot` and
-  `tauceti-review-poster`; anyone else's board is ignored;
+  (for Tau Ceti, `@TauCetiProject/reviewers` unless set) plus the two review Apps,
+  `tauceti-review-bot` and `tauceti-review-poster`; anyone else's board is ignored;
 - TauCeti CI's trusted `scope` status is green on the current commit, and every changed path is
   under `TauCeti/` or an explicitly allowed root pin; lakefiles are never allowed;
 - any PR touching a Lake pin has a green trusted `bump-guard`;
@@ -100,10 +100,15 @@ must be re-enabled to resume normal operation.
   the editor, so write access must stay with people trusted as signers. Every host holding the
   `tauceti-review-poster` key signs as that App. Signers are matched by login: a team is listed
   afresh on each run, but a pinned login list must drop an account that is renamed, because the old
-  name becomes free to register. The worker's board reader
-  (TauCetiTools `survey_facts`) and the CLI's prior-board seeding still read every board; neither
-  admits a PR. None of this bypasses the trusted `build` (which carries the axiom audit), `scope`,
-  path-policy, or `bump-guard` checks.
+  name becomes free to register. Membership is read when the gate runs, not when a board was
+  posted: removing a signer withdraws every approval their boards carry on open PRs at the next
+  read, and adding one counts the boards they already posted. The review CLI takes a prior board
+  (to skip a head already reviewed, or to carry its states into a contest round) only from a
+  signer, and takes none when it cannot list them. The worker's board reader (TauCetiTools
+  `survey_facts`) still reads every board; it chooses work and admits nothing. A project other
+  than Tau Ceti that leaves `TAUCETI_SCOREBOARD_SIGNERS` unset, or any that sets `*`, keeps the
+  earlier rule that every account's board counts. None of this bypasses the trusted `build`
+  (which carries the axiom audit), `scope`, path-policy, or `bump-guard` checks.
 - **R6 — a reviewer can read its *own* provider key** via `/proc/self/environ` (the CLI needs
   it to function). Blast radius is one key, only on model compliance with injection. Tracked in
   issue #22; the real fix is uid-separation or a local auth proxy.

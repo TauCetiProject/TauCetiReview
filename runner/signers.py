@@ -1,27 +1,63 @@
 """The accounts whose scoreboards count toward merging.
 
-TAUCETI_SCOREBOARD_SIGNERS is either `@org/team-slug`, naming an organization team whose members
-are the signers, or a comma-separated list of logins. The review Apps (APP_SIGNERS) always sign: an
-App cannot be a team member. A failed or empty listing raises rather than returning a smaller set,
-because the gate reads "no signed scoreboard" as unsafe and withdraws queued approvals.
+TAUCETI_SCOREBOARD_SIGNERS is `@org/team-slug`, naming an organization team whose members are the
+signers; a comma-separated list of logins; or `*`, which counts every account's board. Unset or
+empty, Tau Ceti uses `@TauCetiProject/reviewers` and any other project `*`. On GitHub the review
+Apps (APP_SIGNERS) sign under every setting: an App cannot be a team member. A failed or empty
+listing raises rather than returning a smaller set, because the gate reads "no signed scoreboard"
+as unsafe and withdraws queued approvals.
 
-A team is listed through the GitHub API; on another forge, configure the login list.
+`resolve` lists a team through `gh`; `resolve_forgejo` lists it on a Forgejo instance, where a
+login is that instance's own and no App signs.
 """
-import functools
 import json
 import os
 import re
+import urllib.parse
 
-import api_budget
-from admission_policy import APP_SIGNERS
+try:
+    from . import api_budget
+    from .admission_policy import ANYONE, APP_SIGNERS
+except ImportError:  # the engine's flat sibling imports, with runner/ on sys.path
+    import api_budget
+    from admission_policy import ANYONE, APP_SIGNERS
 
 DEFAULT = "@TauCetiProject/reviewers"
 TEAM_RE = re.compile(r"@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)")
-LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?")
+LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[bot\])?")
 
 
-def configured():
-    return os.environ.get("TAUCETI_SCOREBOARD_SIGNERS", DEFAULT).strip()
+def configured(repository=None):
+    """The setting, or the project's default: `repository` is `owner/name`, by default TAUCETI_REPO."""
+    spec = os.environ.get("TAUCETI_SCOREBOARD_SIGNERS", "").strip()
+    if spec:
+        return spec
+    repository = repository or os.environ.get("TAUCETI_REPO") or "TauCetiProject/TauCeti"
+    return DEFAULT if "/".join(repository.lower().split("/")[-2:]) == "taucetiproject/tauceti" else ANYONE
+
+
+def parse(spec):
+    """`("team", org, slug)`, `("logins", [...])` or `("anyone",)`; RuntimeError for anything else."""
+    spec = spec.strip()
+    if spec == ANYONE:
+        return ("anyone",)
+    team = TEAM_RE.fullmatch(spec)
+    if team:
+        return ("team", *team.groups())
+    if spec.startswith("@"):
+        raise RuntimeError(f"TAUCETI_SCOREBOARD_SIGNERS team is not `@org/slug`: {spec!r}")
+    logins = [s.strip() for s in spec.split(",") if s.strip()]
+    if not logins or not all(LOGIN_RE.fullmatch(s) for s in logins):
+        raise RuntimeError(f"TAUCETI_SCOREBOARD_SIGNERS is not a login list: {spec!r}")
+    return ("logins", logins)
+
+
+def named(logins, spec):
+    if not all(isinstance(s, str) and s for s in logins):
+        raise RuntimeError(f"invalid member entry for {spec}")
+    if not logins:
+        raise RuntimeError(f"no scoreboard signers in {spec!r}")
+    return frozenset(s.lower() for s in logins)
 
 
 def team_members(org, slug):
@@ -38,24 +74,53 @@ def team_members(org, slug):
     if not isinstance(pages, list) or not all(isinstance(p, list) for p in pages):
         raise RuntimeError(f"invalid member listing for @{org}/{slug}")
     rows = [row for page in pages for row in page]
-    if not all(isinstance(row, dict) and isinstance(row.get("login"), str) for row in rows):
+    if not all(isinstance(row, dict) for row in rows):
         raise RuntimeError(f"invalid member entry for @{org}/{slug}")
-    return [row["login"] for row in rows]
+    return [row.get("login") for row in rows]
 
 
-@functools.lru_cache(maxsize=None)
+_resolved = {}
+
+
 def resolve(spec=None):
-    """The lowercased signer logins for `spec` (default: the configured setting)."""
+    """The lowercased signer logins for `spec` (default: the configured setting).
+
+    The answer is kept for the process, a failure included: a gate that judges many PRs asks once
+    and fails each of them the same way."""
     spec = configured() if spec is None else spec.strip()
-    team = TEAM_RE.fullmatch(spec)
-    if team:
-        logins = team_members(*team.groups())
-    elif spec.startswith("@"):
-        raise RuntimeError(f"TAUCETI_SCOREBOARD_SIGNERS team is not `@org/slug`: {spec!r}")
-    else:
-        logins = [s.strip() for s in spec.split(",") if s.strip()]
-        if not all(LOGIN_RE.fullmatch(s) for s in logins):
-            raise RuntimeError(f"TAUCETI_SCOREBOARD_SIGNERS is not a login list: {spec!r}")
-    if not logins:
-        raise RuntimeError(f"no scoreboard signers in {spec!r}")
-    return frozenset(s.lower() for s in logins) | APP_SIGNERS
+    if spec not in _resolved:
+        try:
+            kind, *rest = parse(spec)
+            if kind == "anyone":
+                _resolved[spec] = frozenset({ANYONE})
+            else:
+                logins = team_members(*rest) if kind == "team" else rest[0]
+                _resolved[spec] = named(logins, spec) | APP_SIGNERS
+        except RuntimeError as error:
+            _resolved[spec] = str(error)
+    if isinstance(_resolved[spec], str):
+        raise RuntimeError(_resolved[spec])
+    return _resolved[spec]
+
+
+resolve.cache_clear = _resolved.clear
+
+
+def resolve_forgejo(api, spec):
+    """The lowercased signer logins on a Forgejo instance; `api` is its tauceti_tools.forge client."""
+    kind, *rest = parse(spec)
+    if kind == "anyone":
+        return frozenset({ANYONE})
+    if kind == "logins":
+        return named(rest[0], spec)
+    org, slug = rest
+    quote = urllib.parse.quote
+    found = api.request("GET", f"orgs/{quote(org)}/teams/search?" + urllib.parse.urlencode({"q": slug}))
+    rows = found.get("data") if isinstance(found, dict) else None
+    ids = [row.get("id") for row in rows or () if isinstance(row, dict) and row.get("name") == slug]
+    if len(ids) != 1:
+        raise RuntimeError(f"no single Forgejo team {org}/{slug}")
+    members = api.collection(f"teams/{ids[0]}/members")
+    if not all(isinstance(row, dict) for row in members):
+        raise RuntimeError(f"invalid member entry for @{org}/{slug}")
+    return named([row.get("login") for row in members], spec)

@@ -11,6 +11,8 @@ SCOREBOARD_MARKER = "<!--tauceti-scoreboard-->"
 # Apps cannot be members of the signers team. CI-run reviews post as tauceti-review-bot; the fleet
 # posts a share of its reviews as tauceti-review-poster (TauCetiWorker review_app.py).
 APP_SIGNERS = frozenset({"tauceti-review-bot[bot]", "tauceti-review-poster[bot]"})
+# As a member of `signers`, counts every account's board. No login can be `*`.
+ANYONE = "*"
 META_RE = re.compile(r"<!--tauceti-meta:v1 (.*?)-->", re.S)
 REBASE_MARKER_RE = re.compile(r"^<!--tauceti-rebase:v1 ([0-9a-f]{40})-->$", re.M)
 STALLED_MARKER_RE = re.compile(r"^<!--tauceti-merge-stalled:v1 ([0-9a-f]{40})-->$", re.M)
@@ -162,7 +164,9 @@ def current_scoreboards(comments, head_sha, signers):
     out = []
     for comment in comments:
         body = comment.get("body") or ""
-        if SCOREBOARD_MARKER not in body or comment_author(comment) not in signers:
+        if SCOREBOARD_MARKER not in body:
+            continue
+        if ANYONE not in signers and comment_author(comment) not in signers:
             continue
         meta = parse_meta(body)
         if meta and meta.get("head_sha") == head_sha:
@@ -251,8 +255,11 @@ def decide_from_comments(comments, head_sha, required, paths, ci_build, bump_gua
                 "reason": "no scoreboard signers configured; refusing", "head_sha": head_sha}
     latest = latest_current_scoreboard(comments, head_sha, signers)
     if latest is None:
+        unsigned = len(current_scoreboards(comments, head_sha, {ANYONE}))
         return {"review_safe": False, "merge": False,
-                "reason": "no scoreboard comment for the current head; refusing",
+                "reason": (f"no scoreboard from a signer for the current head ({unsigned} from other "
+                           "accounts ignored); refusing" if unsigned
+                           else "no scoreboard comment for the current head; refusing"),
                 "head_sha": head_sha}
     board, meta = latest
     if meta.get("mode") == "init":

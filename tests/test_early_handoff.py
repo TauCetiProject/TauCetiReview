@@ -148,7 +148,7 @@ class CLITests(unittest.TestCase):
                 (store / 'ledger.json').write_text(ledger_text)
             value = board() if value is None else value
             meta = '<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 ' + json.dumps(value) + '-->'
-            facts = [{'id': 7, 'body': meta}]
+            facts = [{'id': 7, 'body': meta, 'user': {'login': 'reviewer'}}]
             events = []
             selected = ROOT
             if old_engine:
