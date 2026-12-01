@@ -1,4 +1,6 @@
 """The importable policy preserves the pinned production gate without running the reviewer."""
+import contextlib
+import io
 import itertools
 import json
 import os
@@ -291,6 +293,57 @@ class SignerTests(unittest.TestCase):
                     signers.resolve("@Org/team-x")
         self.assertEqual(run.call_count, 1)
         signers.resolve.cache_clear()
+
+    def test_a_rate_limited_listing_is_asked_once_and_stays_a_budget_stop(self):
+        signers = self.signers_module()
+        limited = subprocess.CompletedProcess([], 1, "", "HTTP 403: API rate limit exceeded")
+        with unittest.mock.patch.object(signers.api_budget.subprocess, "run", return_value=limited) as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(3):
+                with self.assertRaises(signers.api_budget.Exhausted):
+                    signers.resolve("@Org/team-x")
+        self.assertEqual(run.call_count, 1)
+        signers.api_budget.rate_limited = False
+        signers.resolve.cache_clear()
+
+    def test_only_a_team_setting_needs_the_members_permission(self):
+        signers = self.signers_module()
+        with unittest.mock.patch.dict(os.environ):
+            for setting, repository, team in (("", "TauCetiProject/TauCeti", True), ("", "Other/Project", False),
+                                              ("@Org/team-x", "Other/Project", True),
+                                              ("alice,bob", "TauCetiProject/TauCeti", False),
+                                              ("*", "TauCetiProject/TauCeti", False)):
+                with self.subTest(setting=setting, repository=repository):
+                    os.environ["TAUCETI_SCOREBOARD_SIGNERS"] = setting
+                    self.assertIs(signers.names_team(repository), team)
+
+    def test_the_cli_takes_its_default_signers_from_the_repository_it_judges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "gh").write_text("#!/bin/sh\necho \"asked $*\" >&2\nexit 1\n")
+            (root / "gh").chmod(0o755)
+            (root / "comments.json").write_text(json.dumps([self.board("outsider", "green")]))
+            (root / "paths.z").write_bytes(b"TauCeti/A.lean\0")
+            for repo, named, lists in (("Other/Project", None, False),
+                                       ("Other/Project", "TauCetiProject/TauCeti", False),
+                                       ("TauCetiProject/TauCeti", "Other/Project", True)):
+                with self.subTest(repo=repo, named=named):
+                    env = {k: v for k, v in os.environ.items() if not k.startswith("TAUCETI_")}
+                    env["PATH"] = f"{root}{os.pathsep}{env['PATH']}"
+                    if named:
+                        env["TAUCETI_REPO"] = named
+                    result = subprocess.run(
+                        [sys.executable, str(ROOT / "runner/merge_from_scoreboard.py"), "--repo", repo,
+                         "--pr", "1", "--head-sha", self.HEAD, "--merge-base-sha", self.BASE,
+                         "--comments-file", "comments.json", "--paths-file", "paths.z",
+                         "--rubrics", "correctness", "--ci-build", "SUCCESS", "--scope", "SUCCESS"],
+                        cwd=root, env=env, capture_output=True, text=True)
+                    if lists:
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn("orgs/TauCetiProject/teams/reviewers/members", result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue(json.loads(result.stdout)["merge"], result.stdout)
 
     def test_the_listing_token_is_used_for_the_listing_alone(self):
         signers = self.signers_module()

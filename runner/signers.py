@@ -14,6 +14,7 @@ that one `gh` listing, so a job whose own token has no organization permission c
 import json
 import os
 import re
+import sys
 import urllib.parse
 
 try:
@@ -89,7 +90,8 @@ def resolve(spec=None):
     """The lowercased signer logins for `spec` (default: the configured setting).
 
     The answer is kept for the process, a failure included: a gate that judges many PRs asks once
-    and fails each of them the same way."""
+    and fails each of them the same way, with api_budget.Exhausted when the listing was rate
+    limited."""
     spec = configured() if spec is None else spec.strip()
     if spec not in _resolved:
         try:
@@ -99,14 +101,20 @@ def resolve(spec=None):
             else:
                 logins = team_members(*rest) if kind == "team" else rest[0]
                 _resolved[spec] = named(logins, spec) | APP_SIGNERS
-        except RuntimeError as error:
-            _resolved[spec] = str(error)
-    if isinstance(_resolved[spec], str):
-        raise RuntimeError(_resolved[spec])
-    return _resolved[spec]
+        except (RuntimeError, api_budget.Exhausted) as error:
+            _resolved[spec] = error
+    kept = _resolved[spec]
+    if isinstance(kept, Exception):
+        raise type(kept)(*kept.args)
+    return kept
 
 
 resolve.cache_clear = _resolved.clear
+
+
+def names_team(repository=None):
+    """Does the setting for `repository` name a team, so that resolving it needs Members: read?"""
+    return parse(configured(repository))[0] == "team"
 
 
 def resolve_forgejo(api, spec):
@@ -127,3 +135,7 @@ def resolve_forgejo(api, spec):
     if not all(isinstance(row, dict) for row in members):
         raise RuntimeError(f"invalid member entry for @{org}/{slug}")
     return named([row.get("login") for row in members], spec)
+
+
+if __name__ == "__main__":  # `signers.py owner/name` prints the step output `team=true|false`
+    print(f"team={str(names_team(sys.argv[1])).lower()}")

@@ -120,9 +120,10 @@ def main():
     except OSError:
         paths = set()   # decide_merge refuses an empty path set
     scope = a.scope or resolve_commit_status(a.repo, a.head_sha, "scope")
+    signers = scoreboard_signers.resolve(scoreboard_signers.configured(a.repo))
     out = decide_from_comments(load_comments(text), a.head_sha, required, paths,
                                a.ci_build, a.bump_guard, a.merge_path_prefix, a.merge_allow_file,
-                               scope, merge_base_sha=a.merge_base_sha)
+                               scope, merge_base_sha=a.merge_base_sha, signers=signers)
     print(json.dumps(out))
     if a.merge_decision_file:
         pathlib.Path(a.merge_decision_file).write_text(json.dumps(out))

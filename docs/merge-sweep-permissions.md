@@ -15,11 +15,12 @@ changes do not bypass build or review gates.
 ## Scoreboard signers
 
 The merge gate counts only scoreboards posted by members of the team named in
-`TAUCETI_SCOREBOARD_SIGNERS` (`runner/signers.py`), so the merge-only and merge-sweep
-tokens request **Organization permissions → Members: Read** to list it. Any other
-token that runs the gate needs the same permission, such as those of TauCeti's
-`pr-status` and `pr-labels` workflows and the readiness audit in its `pages`
-workflow. A job that should keep its own token for every other read sets
+`TAUCETI_SCOREBOARD_SIGNERS` (`runner/signers.py`). When the setting names a team,
+the merge-only and merge-sweep workflows request **Organization permissions →
+Members: Read** to list it; under a login list or `*` they do not, and the App need
+not hold it. Any other token that runs the gate against a team needs the same
+permission, such as those of TauCeti's `pr-status` and `pr-labels` workflows and the
+readiness audit in its `pages` workflow. A job that should keep its own token for every other read sets
 `TAUCETI_SIGNERS_TOKEN` to a token with that permission; it is used for the listing
 alone. If the listing fails, merge-only fails before deciding and the sweep stops
 before reading any PR; neither admits nor withdraws on a guess.
@@ -33,7 +34,9 @@ explicitly. The two review Apps sign under every setting.
 
 Grant and accept the permission (One-time settings, below) before a caller picks up
 a revision that requests it: a token request naming a permission the installation
-lacks is refused, so neither workflow gets as far as the gate.
+lacks is refused, so neither workflow gets as far as the gate. The signer set is
+that of the repository being judged (`--repo`, or the sweep's `REPO`), whichever
+project the rest of the environment names.
 
 ## Fork branches
 

@@ -698,7 +698,8 @@ def sweep_bors(prs, admit=True):
             paths = pr_diff(REPO, n, head, mb)
             build, bump, scope = status_states(v.get("statusCheckRollup"))
             decision = decide_from_comments(comments, head, set(rubrics_for(REPO, n)), paths, build, bump,
-                                            MERGE_PREFIX, scope=scope, merge_base_sha=mb)
+                                            MERGE_PREFIX, scope=scope, merge_base_sha=mb,
+                                            signers=swept_signers())
             if current_head(n) != head or merge_base_now(n, head) != mb:
                 continue
             if decision.get("review_safe") is not True:
@@ -753,7 +754,8 @@ def sweep_direct(prs):
             paths = pr_diff(REPO, n, head, mb)
             build, bump, scope = status_states(v.get("statusCheckRollup"))
             decision = decide_from_comments(comments, head, set(rubrics_for(REPO, n)), paths,
-                                            build, bump, MERGE_PREFIX, scope=scope, merge_base_sha=mb)
+                                            build, bump, MERGE_PREFIX, scope=scope, merge_base_sha=mb,
+                                            signers=swept_signers())
             merge(REPO, n, decision, mb, dry_run=DRY_RUN)
         except api_budget.Exhausted:
             raise
@@ -766,6 +768,11 @@ def sweep_direct(prs):
     return 1 if failures else 0
 
 
+def swept_signers():
+    """The signers of the repository being swept, whichever project the environment names."""
+    return signers.resolve(signers.configured(REPO))
+
+
 def main():
     if not REPO:
         print("merge-sweep: REPO env is required", file=sys.stderr)
@@ -773,7 +780,7 @@ def main():
     # Resolve before reading any PR: an unresolved set would read every board as unsigned and
     # withdraw every queued approval.
     try:
-        signers.resolve()
+        swept_signers()
     except api_budget.Exhausted:
         raise
     except Exception as e:
@@ -892,7 +899,8 @@ def main():
             ci_build, bump_guard, scope = status_states(v.get("statusCheckRollup"))
             required = set(rubrics_for(REPO, n))
             decision = decide_from_comments(comments, head, required, paths, ci_build, bump_guard,
-                                            MERGE_PREFIX, scope=scope, merge_base_sha=merge_base)
+                                            MERGE_PREFIX, scope=scope, merge_base_sha=merge_base,
+                                            signers=swept_signers())
             if decision.get("review_safe", True) is not True:
                 failures += not api_budget.check_result(withdraw_both(n, v["id"], head))
                 continue

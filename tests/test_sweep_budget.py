@@ -36,6 +36,12 @@ class SweepBudgetTests(unittest.TestCase):
         prs.assert_not_called()
         withdraw.assert_not_called()
 
+    def test_signers_are_those_of_the_swept_repository(self):
+        named = {"TAUCETI_REPO": "Other/Project", "TAUCETI_SCOREBOARD_SIGNERS": ""}
+        with patch.dict(os.environ, named), patch.object(sweep, 'REPO', 'TauCetiProject/TauCeti'), \
+                patch.object(sweep.signers, 'resolve', side_effect=lambda spec: spec):
+            self.assertEqual(sweep.swept_signers(), sweep.signers.DEFAULT)
+
     def test_quota_headroom_and_allowance_to_finish_a_pr(self):
         quota = {'resources': {'core': {'remaining': 1050}, 'graphql': {'remaining': 5000}}}
         with patch.object(api_budget.subprocess, 'run', return_value=subprocess.CompletedProcess('gh', 0, json.dumps(quota), '')), \

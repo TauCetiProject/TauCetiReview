@@ -144,8 +144,14 @@ jobs:
             --jq '.[] | {body, updated_at, created_at, author: .user.login}' > comments.json
           echo "fetched $(wc -l < comments.json) comment(s) for #$PR"
 
+      - name: Does the signer setting name a team?
+        id: signers
+        run: python3 runner/signers.py "${{ github.repository }}" >> "$GITHUB_OUTPUT"
+
+      # A login list or `*` needs no listing, and an App without the permission could not mint this.
       - name: Mint signer-listing token (organization Members read)
         id: signers_token
+        if: steps.signers.outputs.team == 'true'
         uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2.2.1; v1 ignores permission-* inputs
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -155,7 +161,9 @@ jobs:
           permission-members: read
 
       - name: Compute queue decision from the review comments (no dispatch, no spend)
-        env: { GH_TOKEN: "${{ steps.signers_token.outputs.token }}" }
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAUCETI_SIGNERS_TOKEN: ${{ steps.signers_token.outputs.token }}
         run: |
           set -euo pipefail
           # Review-safe iff the newest completed current-head scoreboard has every required rubric
