@@ -238,7 +238,7 @@ def quality_pass_applies(a):
 
 
 def write_quality_pass_comments(repo, pr, pr_desc_file):
-    """Write the quality-pass reports the PR's author posted in comments beside `pr_desc_file`
+    """Write the quality-pass reports posted in the PR's comments beside `pr_desc_file`
     (runner/quality_pass_comments.py). A failed fetch is a preparation failure, as for the PR
     metadata: without the comments, a PR whose report is in one would be judged to have none."""
     try:
@@ -248,7 +248,7 @@ def write_quality_pass_comments(repo, pr, pr_desc_file):
             f"PR comments unavailable ({type(error).__name__})") from error
     quality_pass_comments.write(quality_pass_comments.beside(pr_desc_file), edited, found)
     if found:
-        print(f"quality-pass: {len(found)} report(s) found in the author's comments", file=sys.stderr)
+        print(f"quality-pass: {len(found)} report(s) found in the PR's comments", file=sys.stderr)
 
 
 def ci_build_status(meta, head):

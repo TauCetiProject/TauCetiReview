@@ -392,7 +392,7 @@ class RunContext:
     spent_today: float
     pr_state: dict = field(default_factory=dict)  # PR-level publication write-ahead marker
     codex_model_explicit: bool = False   # --codex-model was passed → honor the pin, skip auto-fallback
-    quality_pass_context: str = ""       # reports from the author's comments, for quality-pass only
+    quality_pass_context: str = ""       # reports from the PR's comments, for quality-pass only
     ran: list = field(default_factory=list)
     run_results: list = field(default_factory=list)
     # Consecutive provider-down ATTEMPTS per provider, and the kind each was last down for. Keyed by

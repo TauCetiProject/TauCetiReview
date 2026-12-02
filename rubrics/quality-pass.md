@@ -1,6 +1,6 @@
 # Quality pass
 
-Did the author run Tau Ceti's quality pass and report it, in the PR description or in a comment?
+Did the author run Tau Ceti's quality pass, and is it reported in the PR description or a comment?
 Uses `request_changes`, never `block`. The runner applies it only to PRs opened after the checklist
 went live.
 
@@ -20,13 +20,15 @@ because the checks behind it may not have run.
 
 ## Where the report is
 
-The report counts wherever the author posted it: in the PR description, or in a comment or
-review-thread reply of their own on this PR. Many authors' agents work where they cannot edit the
-PR description, so they post the block in a comment instead. When the runner shows you quality-pass
-reports from the author's comments, judge the newest report among them and the description (by the
-times given), and do not ask for it to be copied into the description. Be generous about form: a
-block fenced or not, under any heading or none, in any casing, as a list or a table, with other text
-around it, all count. Judge what the lines say, not how they are dressed.
+The report counts wherever it was posted: in the PR description, or in a comment or review-thread
+reply on this PR, by the author or by anyone else. Many authors' agents work where they cannot edit
+the PR description, so they post the block in a comment instead, and someone else may post one for
+a PR whose author has gone quiet. When the runner shows you quality-pass reports from the PR's
+comments, judge the newest report among them and the description (by the times given), and do not
+ask for it to be copied into the description. A comment that only quotes or discusses a report,
+rather than giving one for this PR, is not a report. Be generous about form: a block fenced or not,
+under any heading or none, in any casing, as a list or a table, with other text around it, all
+count. Judge what the lines say, not how they are dressed.
 
 ## What to check
 
@@ -71,9 +73,8 @@ around it, all count. Judge what the lines say, not how they are dressed.
   contradicted by the current diff.
   Quote the check and, for a contradiction, the line of the diff. When the block is missing, say in
   the fix that the checks and the format are in `.github/pull_request_template.md`, and that
-  `gh pr create --body` does not apply the template. Say that the author may put the report in the
-  PR description or post it in a reply on your thread. Never ask a maintainer, or anyone but the
-  author, to edit the description.
+  `gh pr create --body` does not apply the template. Say that the report may go in the PR description
+  or in a reply on your thread. Never ask a maintainer to edit the description.
 - `request_changes` when the template in your checkout has no `Quality pass:` block: the branch
   was cut before the checklist went live. The fix is to merge `main`, which brings the template,
   then run the checks and add the report.

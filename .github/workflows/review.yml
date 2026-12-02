@@ -157,7 +157,7 @@ jobs:
           gh pr view "$PR" --repo ${{ github.repository }} --json title,body \
             --jq '"# " + .title + "\n\n" + (.body // "")' > pr_desc.txt
           echo "pr_desc bytes: $(wc -c < pr_desc.txt)"
-          # The quality-pass reports the PR's author posted in comments (untrusted, like the body),
+          # The quality-pass reports posted in the PR's comments (untrusted, like the body),
           # beside pr_desc.txt where the engine looks for them; only the quality-pass rubric reads them.
           python3 runner/quality_pass_comments.py --repo ${{ github.repository }} --pr "$PR" \
             --out quality_pass_comments.json
