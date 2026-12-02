@@ -22,7 +22,10 @@ bors, Actions and the like), which are the project's automation, never an author
 comments, review-thread replies and review bodies are all read.
 
 The newest comments are kept, in time order (by last edit), each capped, with who posted each and
-whether that is the PR's author. The PR body's last edit time goes with them, so the reviewer can
+whether that is the PR's author: the newest few full reports (four or more checks) and, apart from
+those, the newest few other matches, so that comments quoting a check or two cannot push the last
+real report out. REST gives a review body no edit time, so a review is dated by its submission. A
+cut comment says so, and the cut starts a little before its last `Q1` line. The PR body's last edit time goes with them, so the reviewer can
 tell which report is newest. The text is untrusted and gets the same framing as the PR body.
 
     quality_pass_comments.py --repo TauCetiProject/TauCeti --pr 123 --out quality_pass_comments.json
@@ -47,7 +50,8 @@ ENGINE_MARKER_RE = re.compile(
 # emphasis or heading marks. `Q3 Hypotheses: ...`, `- **Q3** ...`, `| Q3 | ... |`, `### Q3`.
 CHECK_LINE_RE = re.compile(r"^[\s>|*_#`~+\-]*(?:\d+[.)]\s*)?[\s*_`]*Q\s?([1-5])(?![0-9])", re.I | re.M)
 NAMED_RE = re.compile(r"quality[\s_-]*pass", re.I)
-KEEP = 4                 # newest qualifying comments passed on
+KEEP = 4                 # newest comments passed on of each kind: full reports, and the rest
+FULL = 4                 # checks a comment names to count as a full report rather than a mention
 CAP = 12000              # characters kept of each
 FILENAME = "quality_pass_comments.json"
 
@@ -66,12 +70,13 @@ def looks_like_report(text):
 
 def excerpt(text, cap=CAP):
     """The comment, or when it is longer than `cap`, `cap` characters from a little before the last
-    report in it (the last place the quality pass is named, else the first check line)."""
+    report in it: its last `Q1` line, else its first check line."""
     text = text.replace("\r\n", "\n")
     if len(text) <= cap:
         return text
-    named = [m.start() for m in NAMED_RE.finditer(text)]
-    start = named[-1] if named else min(m.start() for m in CHECK_LINE_RE.finditer(text))
+    lines = list(CHECK_LINE_RE.finditer(text))
+    firsts = [m.start() for m in lines if m.group(1) == "1"]
+    start = firsts[-1] if firsts else lines[0].start()
     start = max(0, min(start - 500, len(text) - cap))
     return ("[... earlier text cut ...]\n" if start else "") + text[start:start + cap] + (
         "\n[... later text cut ...]" if start + cap < len(text) else "")
@@ -95,23 +100,29 @@ def same_principal(author, user):
 
 
 def collect(author, comments, keep=KEEP):
-    """The comments that look like a report, by anyone but the project's automation, oldest first,
-    at most `keep` of the newest. `author` is the PR's author, so each can say whether it is theirs.
+    """The comments that look like a report, by anyone but the project's automation, oldest first:
+    the `keep` newest full reports and the `keep` newest other matches. `author` is the PR's author,
+    so each can say whether it is theirs.
 
     `comments` are REST rows (issue comments, review comments, reviews) tagged with `kind`."""
-    found = []
+    full, rest = [], []
     for c in comments:
         body = c.get("body") or ""
         user = c.get("user")
         if is_app(user) or not looks_like_report(body):
             continue
         posted = c.get("created_at") or c.get("submitted_at") or ""
-        found.append({"kind": c.get("kind") or "comment", "url": c.get("html_url") or "",
-                      "by": (user or {}).get("login") or "unknown",
-                      "by_author": same_principal(author, user),
-                      "posted": posted, "edited": c.get("updated_at") or posted, "body": excerpt(body)})
-    found.sort(key=lambda item: (item["edited"], item["posted"]))
-    return found[-keep:]
+        item = {"kind": c.get("kind") or "comment", "url": c.get("html_url") or "",
+                "by": (user or {}).get("login") or "unknown", "by_author": same_principal(author, user),
+                "posted": posted, "edited": c.get("updated_at") or posted, "body": excerpt(body)}
+        (full if len(checks_named(body)) >= FULL else rest).append(item)
+
+    def newest(items):
+        return sorted(items, key=lambda item: (item["edited"], item["posted"]))[-keep:]
+
+    # The newest full reports and, apart from them, the newest other matches, so that comments which
+    # only quote or discuss a check or two cannot push the last real report out.
+    return sorted(newest(full) + newest(rest), key=lambda item: (item["edited"], item["posted"]))
 
 
 def beside(pr_desc_file):

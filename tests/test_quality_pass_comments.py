@@ -131,10 +131,24 @@ class Collection(unittest.TestCase):
         found = qp.collect(CHRISFLAV, rows)
         self.assertEqual([c["url"] for c in found], ["u3", "u4", "u5", "u0"])
 
+    def test_quotes_of_a_check_or_two_cannot_push_out_the_last_full_report(self):
+        report = dict(row(4726434148), html_url="report", updated_at="2026-11-28T00:00:00Z")
+        quotes = [{"user": {"login": f"someone{i}", "type": "User"}, "html_url": f"q{i}",
+                   "created_at": f"2026-11-29T0{i}:00:00Z", "updated_at": f"2026-11-29T0{i}:00:00Z",
+                   "body": f"About the quality pass:\n- Q{i % 2 + 1} looks off to me"} for i in range(6)]
+        found = qp.collect(CHRISFLAV, [report, *quotes])
+        self.assertEqual([c["url"] for c in found], ["report", "q2", "q3", "q4", "q5"])
+
     def test_a_review_body_counts(self):
         review = {"user": CHRISFLAV, "body": BLOCK, "html_url": "r", "submitted_at": "2026-11-29T00:00:00Z",
                   "kind": "review"}
         self.assertEqual(qp.collect(CHRISFLAV, [review])[0]["edited"], "2026-11-29T00:00:00Z")
+
+    def test_a_long_comment_is_cut_at_its_report_not_at_a_later_mention(self):
+        text = "x" * 500 + "\nQuality pass:\n" + "\n".join(LINES) + "\n" + "y" * 30000 + (
+            "\nSee the quality pass above.")
+        cut = qp.excerpt(text, cap=6000)
+        self.assertEqual(qp.checks_named(cut), {"1", "2", "3", "4", "5"})
 
     def test_a_long_comment_keeps_its_last_report(self):
         text = "x" * 50000 + "\nQuality pass:\n" + "\n".join(LINES) + "\n" + "y" * 100

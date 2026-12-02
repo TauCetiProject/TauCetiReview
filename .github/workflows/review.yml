@@ -159,8 +159,11 @@ jobs:
           echo "pr_desc bytes: $(wc -c < pr_desc.txt)"
           # The quality-pass reports posted in the PR's comments (untrusted, like the body),
           # beside pr_desc.txt where the engine looks for them; only the quality-pass rubric reads them.
+          # Only quality-pass reads them, so a failed fetch must not stop the other rubrics: warn,
+          # and quality-pass then judges the description alone.
           python3 runner/quality_pass_comments.py --repo ${{ github.repository }} --pr "$PR" \
-            --out quality_pass_comments.json
+            --out quality_pass_comments.json \
+            || { echo "::warning::quality-pass comments unavailable"; rm -f quality_pass_comments.json; }
           # Reply flow: fetch the author's reply body (untrusted) so the re-run can address it.
           : > reply.txt
           if [ -n "${{ inputs.reply_comment_id }}" ]; then
