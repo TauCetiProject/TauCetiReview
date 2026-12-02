@@ -26,6 +26,7 @@ import atexit
 import contextlib
 import errno
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
@@ -36,19 +37,20 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 
 from tauceti_tools.forge import ForgeError, RepositoryRef
-from tauceti_tools.review_source import source_for
+from tauceti_tools.review_source import GitHubReviewSource, source_for
 
 try:
     from . import pr_diff as repository_diff
-    from . import source_cache, source_tree, publication
-    from .admission_policy import comment_id
+    from . import quality_pass_comments, source_cache, source_tree, publication
+    from .admission_policy import comment_id, with_phased_rubrics
 except ImportError:
     import pr_diff as repository_diff
-    import source_cache, source_tree, publication
-    from admission_policy import comment_id
+    import quality_pass_comments, source_cache, source_tree, publication
+    from admission_policy import comment_id, with_phased_rubrics
 
 # review.py's abort status when the provider itself is unusable. Duplicated rather than imported:
 # this CLI drives the engine as a subprocess and never imports it (the engine's modules use flat
@@ -226,6 +228,31 @@ def gh_json(repo, pr, fields):
         raise repository_diff.PreparationUnavailable(f"PR metadata unavailable ({type(error).__name__})") from error
 
 
+def quality_pass_applies(a):
+    """Whether this review may run `quality-pass` on a GitHub PR: the rubric is asked for, or the
+    review policy phases it in for this PR. Only then are the author's comments read for it."""
+    asked = [r.strip() for r in (a.rubrics or "").split(",") if r.strip()]
+    wanted = (quality_pass_comments.RUBRIC in asked if asked
+              else quality_pass_comments.RUBRIC in with_phased_rubrics(
+                  json.loads(os.environ.get("TAUCETI_RUBRICS", "[]") or "[]"), a.repo, a.pr))
+    return wanted and isinstance(review_source(a.repo), GitHubReviewSource) and bool(
+        re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(a.repo)))
+
+
+def write_quality_pass_comments(repo, pr, pr_desc_file):
+    """Write the quality-pass reports posted in the PR's comments beside `pr_desc_file`
+    (runner/quality_pass_comments.py). A failed fetch is a preparation failure, as for the PR
+    metadata: without the comments, a PR whose report is in one would be judged to have none."""
+    try:
+        edited, found = quality_pass_comments.fetch_github(repo, int(pr))
+    except (RuntimeError, ValueError, TypeError, OSError, subprocess.TimeoutExpired) as error:
+        raise repository_diff.PreparationUnavailable(
+            f"PR comments unavailable ({type(error).__name__})") from error
+    quality_pass_comments.write(quality_pass_comments.beside(pr_desc_file), edited, found)
+    if found:
+        print(f"quality-pass: {len(found)} report(s) found in the PR's comments", file=sys.stderr)
+
+
 def ci_build_status(meta, head):
     """Assert a green build only for the reviewed head, across both GitHub status formats.
 
@@ -322,16 +349,130 @@ def prepare_review_source(repo, head, merge_base, work, number=None):
         return _prepare_review_source(source, remote, head, merge_base, work)
 
 
+_BUBBLE_PRIVATE_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _parse_bubble_proxy_url(raw_url, *, expected_path):
+    """Return validated ``(host_str, port, netloc_key)`` for a local/private HTTP proxy URL, else None."""
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return None
+    if parsed.scheme != "http" or parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment or parsed.path != expected_path:
+        return None
+    host = parsed.hostname
+    if not host:
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+        port = parsed.port
+    except ValueError:
+        return None
+    if not (ip.is_loopback or any(ip in net for net in _BUBBLE_PRIVATE_NETS)) or port is None or not (1 <= port <= 65535):
+        return None
+    host_str = f"[{ip}]" if ip.version == 6 else str(ip)
+    return host_str, port, f"{host_str}:{port}"
+
+
+def _bubble_git_transport(remote, environment, *, gitconfig_path=None, env_map=None):
+    """When inside a Bubble sandbox, route GitHub fetches through Bubble's HTTP proxy."""
+    env_map = os.environ if env_map is None else env_map
+    if env_map.get("GH_CONFIG_DIR") != "/etc/bubble/gh":
+        return remote, environment
+    if not isinstance(remote, str) or not remote.startswith("https://github.com/"):
+        return remote, environment
+    cfg_path = pathlib.Path(gitconfig_path) if gitconfig_path is not None else pathlib.Path.home() / ".gitconfig"
+    if not cfg_path.is_file():
+        return remote, environment
+    cfg_env = repository_diff._git_env()
+    cfg_env["GIT_CONFIG_COUNT"] = "0"
+    if "HOME" in env_map:
+        cfg_env["HOME"] = env_map["HOME"]
+    try:
+        res = subprocess.run(
+            ["git", "config", "--file", str(cfg_path), "--includes", "--null",
+             "--get-regexp", r"^(url|http)\."],
+            capture_output=True,
+            env=cfg_env,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return remote, environment
+    if res.returncode != 0:
+        return remote, environment
+
+    url_endpoints = []
+    tokens = {}
+    for entry in res.stdout.split(b"\0"):
+        if b"\n" not in entry:
+            continue
+        raw_key, _, raw_val = entry.partition(b"\n")
+        key = raw_key.decode("utf-8", errors="replace")
+        val = raw_val.decode("utf-8", errors="replace").strip()
+        if key.startswith("url.") and key.endswith(".insteadof"):
+            sub = key[len("url."):-len(".insteadof")]
+            parsed = _parse_bubble_proxy_url(sub, expected_path="/git/")
+            if parsed is not None and val == "https://github.com/" and parsed[2] not in url_endpoints:
+                url_endpoints.append(parsed[2])
+        elif key.startswith("http.") and key.endswith(".extraheader"):
+            sub = key[len("http."):-len(".extraheader")]
+            parsed = _parse_bubble_proxy_url(sub, expected_path="/")
+            if parsed is None:
+                continue
+            hdr_name, sep, hdr_val = val.partition(":")
+            if sep == ":" and hdr_name.strip().lower() == "x-bubble-token":
+                tok = hdr_val.strip()
+                if 0 < len(tok) <= 4096 and all(33 <= ord(c) <= 126 for c in tok):
+                    tokens[parsed[2]] = tok
+
+    selected = next((ep for ep in url_endpoints if ep in tokens), None)
+    if selected is None:
+        return remote, environment
+
+    proxy_origin = f"http://{selected}/"
+    proxied_remote = f"http://{selected}/git/" + remote[len("https://github.com/"):]
+    git_env = repository_diff._git_env()
+    git_env.update(
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_ATTR_NOSYSTEM="1",
+        GIT_NO_LAZY_FETCH="1",
+    )
+    settings = [
+        ("credential.helper", ""),
+        ("core.hooksPath", "/dev/null"),
+        ("core.attributesFile", "/dev/null"),
+        ("core.fsmonitor", "false"),
+        ("http.followRedirects", "false"),
+        ("fetch.fsckObjects", "true"),
+        ("protocol.allow", "never"),
+        ("protocol.http.allow", "always"),
+        (f"http.{proxy_origin}.extraheader", f"X-Bubble-Token: {tokens[selected]}"),
+    ]
+    git_env["GIT_CONFIG_COUNT"] = str(len(settings))
+    for index, (k, v) in enumerate(settings):
+        git_env[f"GIT_CONFIG_KEY_{index}"] = k
+        git_env[f"GIT_CONFIG_VALUE_{index}"] = v
+    return proxied_remote, git_env
+
+
 def _prepare_review_source(source, remote, head, merge_base, work):
     partial = work / "diff.txt.partial"
     cache = CACHE_DIR / 'git' / source.cache_key
+    fetch_remote, fetch_env = _bubble_git_transport(remote, source.git_environment())
     try:
         with partial.open('wb') as out:
-            paths = repository_diff.git_diff(remote, merge_base, head,
+            paths = repository_diff.git_diff(fetch_remote, merge_base, head,
                                             diff_out=out, limit=None, fetch_limit=None,
                                             source_dir=work / 'code',
                                             cache_dir=cache,
-                                            environment=source.git_environment())
+                                            environment=fetch_env)
         os.replace(partial, work / 'diff.txt')
         repository_diff.write_paths(work / 'paths.z', paths)
         print(f"Prepared source and diff: {merge_base[:12]}..{head[:12]}", file=sys.stderr)
@@ -589,7 +730,8 @@ def latest_scoreboard(comments):
         if best is None or key > best[0]:
             best = (key, {"comment_id": c.get("id"), "by": (c.get("user") or {}).get("login"),
                           "head_sha": meta["head_sha"], "states": meta["states"],
-                          **{k: meta[k] for k in ("replies_through", "rubrics_version") if k in meta}})
+                          **{k: meta[k] for k in ("replies_through", "rubrics_version", "merge_base_sha")
+                             if k in meta}})
     return best[1] if best else None
 
 
@@ -609,6 +751,22 @@ _CLEANUP_INSTALLED = False
 def _release_active_claims():
     while _ACTIVE_GIT_CLAIMS:
         _ACTIVE_GIT_CLAIMS.pop().release()
+
+
+def _keep_active_claims():
+    """Stop renewing this run's head leases but leave them in place, so they lapse at their TTL.
+
+    Used when a finished review's publication is retained for retry: until the retry lands, the
+    PR still shows an older scoreboard, and a released lease would let a peer review this head
+    again. The lease is cooperative and expires on its own (claim.sh `expires_at`), exactly as
+    when a holder dies, and `--recover-only` publishes the retained review without a lease."""
+    while _ACTIVE_GIT_CLAIMS:
+        claim = _ACTIVE_GIT_CLAIMS.pop()
+        claim.stop.set()
+        if claim.thread:
+            claim.thread.join(timeout=35)
+            claim.thread = None
+        claim.held = False
 
 
 def _install_claim_cleanup():
@@ -726,25 +884,30 @@ def preparation_step(name):
 def main():
     _install_claim_cleanup()
     phase = {'inference': False, 'preparing': False}
+    result = None
     with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as leases:
         try:
-            return _main(cleanup, leases, phase)
+            result = _main(cleanup, leases, phase)
+            return result
         except repository_diff.PreparationUnavailable as error:
             print(f"tauceti-review: preparation unavailable before inference: {error}", file=sys.stderr)
             return PREPARATION_WAIT_EXIT
         except publication.PublicationPending as error:
             print(f"tauceti-review: {error}", file=sys.stderr)
-            return publication.PUBLICATION_WAIT_EXIT
+            result = publication.PUBLICATION_WAIT_EXIT
+            return result
         except publication.PublicationBlocked as error:
             print(f"tauceti-review: {error}", file=sys.stderr)
             return publication.PUBLICATION_BLOCKED_EXIT
         except ForgeError as error:
             print(f'tauceti-review: source unavailable ({type(error).__name__})', file=sys.stderr)
-            return publication.PUBLICATION_WAIT_EXIT if phase['inference'] else PREPARATION_WAIT_EXIT
+            result = publication.PUBLICATION_WAIT_EXIT if phase['inference'] else PREPARATION_WAIT_EXIT
+            return result
         except ValueError as error:
             if phase['inference']:
                 print(f'tauceti-review: rendered output retained ({type(error).__name__})', file=sys.stderr)
-                return publication.PUBLICATION_WAIT_EXIT
+                result = publication.PUBLICATION_WAIT_EXIT
+                return result
             if phase['preparing']:
                 print(f'tauceti-review: invalid preparation: {error}', file=sys.stderr)
                 return PREPARATION_WAIT_EXIT
@@ -763,10 +926,16 @@ def main():
                 return PREPARATION_WAIT_EXIT
             if phase['inference']:
                 print(f'tauceti-review: rendered output retained ({type(error).__name__})', file=sys.stderr)
-                return publication.PUBLICATION_WAIT_EXIT
+                result = publication.PUBLICATION_WAIT_EXIT
+                return result
             raise
         finally:
-            _release_active_claims()
+            # A review rendered at this head but not yet published keeps its lease until the TTL,
+            # so peers do not repeat it while the PR still shows an older scoreboard.
+            if result == publication.PUBLICATION_WAIT_EXIT and phase['inference']:
+                _keep_active_claims()
+            else:
+                _release_active_claims()
 
 
 def _main(cleanup, leases, phase):
@@ -800,17 +969,19 @@ def _main(cleanup, leases, phase):
                     help="post the scoreboard + per-rubric threads to the PR as you "
                          "(default: dry run — print the review, post nothing)")
     ap.add_argument("--reviewer", default="",
-                    help="restrict to these reviewers (comma-separated: claude, codex, kiro, sonnet, "
-                         "deepseek, minimax, grok). sonnet is the claude CLI pinned to Sonnet; "
-                         "deepseek/minimax/grok run an OpenRouter model through the `pi` agent and "
-                         "need `pi` on PATH + OPENROUTER_API_KEY. sonnet/deepseek/minimax/grok are "
-                         "kiro uses an exact --kiro-model and is explicit-only (never auto-drawn). "
-                         "Default: every auto-drawn reviewer you "
-                         "have available (claude, codex)")
+                    help="restrict to these reviewers (comma-separated: claude, codex, agy, kiro, sonnet, "
+                         "deepseek, minimax, grok). agy runs Antigravity CLI with an exact --agy-model "
+                         "on your subscription and is explicit-only (never auto-drawn); kiro uses an exact "
+                         "--kiro-model and is explicit-only; sonnet is the claude CLI pinned to Sonnet; "
+                         "deepseek/minimax/grok run OpenRouter models through `pi` + OPENROUTER_API_KEY. "
+                         "Default: every auto-drawn reviewer you have available (claude, codex)")
     ap.add_argument("--claude-model", default=os.environ.get("TAUCETI_CLAUDE_MODEL") or None,
                     help="exact direct-Claude model; overrides TAUCETI_CLAUDE_MODEL. "
                          "Unset: keep the selected engine's default. Model must be priced in "
                          "runner/prices.json (e.g. claude-fable-5-1)")
+    ap.add_argument("--agy-model", default=os.environ.get("TAUCETI_REVIEW_AGY_MODEL") or "gemini-pro-orchestrator-neon",
+                    help="exact Antigravity model (default: gemini-pro-orchestrator-neon; "
+                         "overrides TAUCETI_REVIEW_AGY_MODEL)")
     ap.add_argument("--kiro-model", default="gpt-5.6-sol",
                     help="exact Kiro model (default: gpt-5.6-sol; e.g. claude-opus-5)")
     ap.add_argument("--no-mathlib", action="store_true",
@@ -893,6 +1064,12 @@ def _main(cleanup, leases, phase):
     if not a.kiro_model or a.kiro_model.lower().startswith("auto"):
         die(f"--kiro-model needs an exact model id, not Kiro Auto: {a.kiro_model!r}")
 
+    a.agy_model = (a.agy_model or "").strip()
+    if not a.agy_model or a.agy_model.lower().startswith("auto"):
+        die(f"--agy-model needs an exact model id, not Auto: {a.agy_model!r}")
+    if a.agy_model.lower() in {"claude-opus-4.8", "claude-opus-4-8"}:
+        die("--agy-model cannot select retired Claude Opus 4.8")
+
     # A whitespace-only TAUCETI_CLAUDE_MODEL is easy to produce from a CI variable and is
     # truthy, so normalise here rather than letting it reach the engine and fail as an
     # unpriced model only after workspace setup and the Mathlib fetch.
@@ -960,6 +1137,10 @@ def _main(cleanup, leases, phase):
     )
     if "kiro" in want and kiro_ok and "kiro" not in avail:
         avail.append("kiro")
+    # Antigravity (agy) is subscription-backed and explicit-only (never auto-drawn).
+    agy_ok = bool(shutil.which("agy")) and a.auth == "subscription"
+    if "agy" in want and agy_ok and "agy" not in avail:
+        avail.append("agy")
     # OpenRouter reviewers (DeepSeek/MiniMax/Grok, driven by the `pi` agent) are pay-per-token, so
     # they are NEVER drawn by default — they join the pool ONLY when you name them in --reviewer
     # (the budget gate: no auto-dispatch), and then only if `pi` and OPENROUTER_API_KEY are present.
@@ -968,7 +1149,7 @@ def _main(cleanup, leases, phase):
     if not avail:
         if a.auth == "subscription":
             die("need at least one of `claude` / `codex` on PATH (and logged in), an explicit "
-                "`--reviewer kiro` with `kiro-cli`, or `pi` + "
+                "`--reviewer agy` with `agy`, `--reviewer kiro` with `kiro-cli`, or `pi` + "
                 "OPENROUTER_API_KEY and `--reviewer deepseek|minimax` for an OpenRouter review. "
                 "Install the Claude Code and/or Codex CLI, or pass --auth api.")
         die("--auth api needs ANTHROPIC_API_KEY / OPENAI_API_KEY, or `pi` + OPENROUTER_API_KEY "
@@ -976,7 +1157,8 @@ def _main(cleanup, leases, phase):
     if want:
         avail = [p for p in avail if p in want]
         if not avail:
-            die(f"--reviewer {a.reviewer} matches none of the available reviewers (Kiro needs "
+            die(f"--reviewer {a.reviewer} matches none of the available reviewers (Antigravity needs "
+                "`agy` on PATH with --auth subscription; Kiro needs "
                 "`kiro-cli` and, for --auth api, KIRO_API_KEY; a DeepSeek/MiniMax reviewer needs "
                 "`pi` on PATH + OPENROUTER_API_KEY).")
     providers = ",".join(avail)
@@ -1134,6 +1316,9 @@ def _main(cleanup, leases, phase):
     meta = gh_json(a.repo, a.pr, "title,body")
     (work / "pr_desc.txt").write_text(
         f"# {meta.get('title','')}\n\n{meta.get('body','') or ''}\n")
+    if quality_pass_applies(a):
+        with preparation_step("quality-pass reports in comments"):
+            write_quality_pass_comments(a.repo, a.pr, work / "pr_desc.txt")
 
     # Reviewer workspace: PR source at head, roadmap, optional Mathlib source. No .git, no creds.
     if a.roadmap_dir:   # pre-staged (e.g. mounted into a network-restricted bubble); copy, don't clone
@@ -1205,6 +1390,7 @@ def _main(cleanup, leases, phase):
            "--ci-build", ci_build or "", "--auth", a.auth,
            *(["--require-claude-config-file"] if a.require_claude_config_file else []),
            "--providers", providers, "--daily-budget", "1000000", "--no-post",
+           "--agy-model", a.agy_model,
            "--kiro-model", a.kiro_model,
            "--scoreboard-file", str(work / "scoreboard.md"),
            "--threads-dir", str(work / "threads"), "--post-plan-file", str(plan),

@@ -143,7 +143,7 @@ def record_required_root(cf, chosen, action, roots=(), me=None):
     stale = [i for i in old.get("superseded") or [] if i != chosen["id"]]
     previous = old.get("comment_id")
     owner = next((c.get("login") for c in roots if c.get("id") == previous), me)
-    if previous and previous != chosen["id"] and owner == me and previous not in stale:
+    if previous and previous != chosen["id"] and me != BUBBLE_CREATE_ONLY_IDENTITY and owner == me and previous not in stale:
         stale.append(previous)
     cf["thread"] = {
         **old,
@@ -323,23 +323,160 @@ SCOREBOARD_MARKER = "<!--tauceti-scoreboard-->"
 # scoreboards, but the native transport refuses to edit or delete them, so a new board is posted.
 RECEIPT_SCOREBOARD_MARKER = "<!--tauceti-source:v2 "
 REVIEW_BOT = "tauceti-review-bot[bot]"
+BUBBLE_CREATE_ONLY_IDENTITY = "<bubble:create-only>"
+
+
+class BubbleIdentityUnavailable(Incomplete):
+    """Bubble's repo-scoped GitHub auth proxy refuses GET /user."""
 
 
 def current_login():
     """Who this token acts as: the operator for a user token, or the review bot for an installation
     token (which cannot read /user). We only ever edit/delete comments authored by this login, so a
     write-scoped token never overwrites or removes a comment belonging to someone else."""
-    r = subprocess.run(["gh", "api", "user", "--jq", ".login"], text=True, capture_output=True)
-    login = (r.stdout or "").strip()
-    if r.returncode == 0 and login:
-        return login
+    # Omit `--jq` here: Bubble's repo-scoped proxy returns HTTP 403 with `Content-Type: text/plain`
+    # ("Path not recognized"), which causes `gh --jq` to fail JSON parsing before reporting HTTP 403.
+    r = subprocess.run(["gh", "api", "user"], text=True, capture_output=True)
+    if r.returncode == 0:
+        try:
+            data = json.loads(r.stdout or "")
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            login = data.get("login")
+            if isinstance(login, str) and login.strip():
+                return login.strip()
     # Installation tokens cannot read /user. Preserve that known transport
     # behavior, but never turn an outage/rate limit on a user token into a bot
     # identity that will strand its paid publication receipt.
     token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or ''
-    if (token.startswith('ghs_') and '403' in (r.stderr or '')
-            and 'resource not accessible by integration' in (r.stderr or '').lower()):
+    stdout = (r.stdout or '').lower()
+    stderr = (r.stderr or '').lower()
+    combined = f"{stdout}\n{stderr}"
+    if (token.startswith('ghs_') and '403' in stderr
+            and 'resource not accessible by integration' in stderr):
         return REVIEW_BOT
+    # Bubble's repo-scoped GitHub auth proxy intentionally refuses GET /user with HTTP 403
+    # "Path not recognized". Signal callers so GitHubPublication can fall back to
+    # GitHub-attested GraphQL `viewerDidAuthor` or create-only mode (never trusting CLI args).
+    if (os.environ.get('GH_CONFIG_DIR') == '/etc/bubble/gh'
+            and '403' in stderr and 'path not recognized' in combined):
+        raise BubbleIdentityUnavailable('Bubble proxy refuses GET /user')
+    raise Incomplete('publication identity is unavailable')
+
+
+# TODO(dev-bubble): Remove `bubble_pr_viewer_login()` and `BUBBLE_CREATE_ONLY_IDENTITY` once
+# dev-bubble exposes a proxy-attested token identity (for example, allowing scalar
+# `viewer { login }` in Bubble's `graphql_validator.py` or a whoami/`GET /user` route in
+# `auth_proxy.py`), letting `current_login()` resolve the login directly on first post too.
+BUBBLE_PR_COMMENTS_AUTHOR_QUERY = (
+    "query($owner:String!,$name:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$name){"
+    "pullRequest(number:$pr){viewerDidAuthor author{__typename login} "
+    "comments(first:100,after:$after){nodes{viewerDidAuthor author{__typename login}} "
+    "pageInfo{hasNextPage endCursor}}}}}"
+)
+BUBBLE_PR_THREADS_AUTHOR_QUERY = (
+    "query($owner:String!,$name:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$name){"
+    "pullRequest(number:$pr){reviewThreads(first:100,after:$after){nodes{comments(first:100){"
+    "nodes{viewerDidAuthor author{__typename login}} pageInfo{hasNextPage}}} "
+    "pageInfo{hasNextPage endCursor}}}}}"
+)
+
+
+def _graphql_actor_login(author):
+    if not isinstance(author, dict):
+        return None
+    login = author.get("login")
+    if not isinstance(login, str):
+        return None
+    login = login.strip()
+    if not login:
+        return None
+    if author.get("__typename") == "Bot" and not login.endswith("[bot]"):
+        return f"{login}[bot]"
+    return login
+
+
+def _bubble_graphql_pr(owner, name, pr, query, after):
+    cmd = ["gh", "api", "graphql", "-f", f"query={query}", "-F", f"owner={owner}",
+           "-F", f"name={name}", "-F", f"pr={int(pr)}"] + (["-f", f"after={after}"] if after else [])
+    r = subprocess.run(cmd, text=True, capture_output=True)
+    if r.returncode != 0:
+        raise Incomplete('publication identity is unavailable')
+    try:
+        pr_node = json.loads(r.stdout)["data"]["repository"]["pullRequest"]
+    except (ValueError, KeyError, TypeError):
+        raise Incomplete('publication identity is unavailable')
+    if not isinstance(pr_node, dict):
+        raise Incomplete('publication identity is unavailable')
+    return pr_node
+
+
+def _checked_authored_login(node):
+    if not isinstance(node, dict) or not node.get("viewerDidAuthor"):
+        return None
+    login = _graphql_actor_login(node.get("author"))
+    if not login:
+        raise Incomplete('publication identity is unavailable')
+    return login
+
+
+def bubble_pr_viewer_login(repo, pr):
+    """Resolve the active token's GitHub-attested login from existing authored PR items, or None.
+
+    Uses only Bubble-allowlisted repository GraphQL queries and GitHub's `viewerDidAuthor` field
+    so ownership proof never trusts unauthenticated CLI flags. Fails closed on API/parse errors or
+    truncated pagination; returns None only when the full PR history proves zero authored items.
+    """
+    parts = (repo or "").split("/")
+    if len(parts) != 2 or not all(parts):
+        raise Incomplete('publication identity is unavailable')
+    owner, name = parts
+
+    after = None
+    for _ in range(20):
+        pr_node = _bubble_graphql_pr(owner, name, pr, BUBBLE_PR_COMMENTS_AUTHOR_QUERY, after)
+        login = _checked_authored_login(pr_node)
+        if login:
+            return login
+        comments = pr_node.get("comments")
+        if not isinstance(comments, dict):
+            raise Incomplete('publication identity is unavailable')
+        for node in comments.get("nodes") or ():
+            login = _checked_authored_login(node)
+            if login:
+                return login
+        page_info = comments.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            break
+        after = page_info.get("endCursor")
+        if not after:
+            raise Incomplete('publication identity is unavailable')
+    else:
+        raise Incomplete('publication identity is unavailable')
+
+    after = None
+    for _ in range(20):
+        pr_node = _bubble_graphql_pr(owner, name, pr, BUBBLE_PR_THREADS_AUTHOR_QUERY, after)
+        threads = pr_node.get("reviewThreads")
+        if not isinstance(threads, dict):
+            raise Incomplete('publication identity is unavailable')
+        for thread in threads.get("nodes") or ():
+            t_comments = thread.get("comments") if isinstance(thread, dict) else None
+            if not isinstance(t_comments, dict):
+                raise Incomplete('publication identity is unavailable')
+            for node in t_comments.get("nodes") or ():
+                login = _checked_authored_login(node)
+                if login:
+                    return login
+            if (t_comments.get("pageInfo") or {}).get("hasNextPage"):
+                raise Incomplete('publication identity is unavailable')
+        page_info = threads.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            return None
+        after = page_info.get("endCursor")
+        if not after:
+            raise Incomplete('publication identity is unavailable')
     raise Incomplete('publication identity is unavailable')
 
 
@@ -579,7 +716,9 @@ def _execute_post(repo, pr, plan, ledger_path, archive_dir="", transport=None, e
                 if t.get("required", t.get("action") == "upsert")]
     optional = [t for t in actions if t not in required]
     me = transport.identity()
-    if expected_publisher is not None and me != expected_publisher:
+    if (expected_publisher is not None
+            and expected_publisher != BUBBLE_CREATE_ONLY_IDENTITY
+            and me != expected_publisher):
         print('post.py: retained review requires its original publisher', file=sys.stderr)
         return 86
     if getattr(transport, 'publication_superseded', lambda body: False)(plan["scoreboard_body"]):

@@ -21,9 +21,12 @@ manual `/review` is exempt — it always re-reviews every rubric.)
 ## Rubrics
 
 Each agent's prompt is [`rubrics/_common.md`](rubrics/_common.md), then the pull request, then its
-angle file. Every rubric of a round starts with the same text, so Claude reviewers after the first
-read it from the prompt cache;
-see [`rubrics/README.md`](rubrics/README.md) for the list and which angles can block.
+angle file. Every rubric of a round starts with the same context and runs independently.
+A Claude reviewer gets the shared context as a first turn of its own, so the later rubrics of a
+round can read it from the prompt cache: while the cache entry is still live (five minutes since a
+rubric last started), with the pinned Claude Code release, and when more than one Claude rubric
+runs. See [`rubrics/README.md`](rubrics/README.md) for the list and
+which angles can block.
 
 ## Reviewing it yourself
 
@@ -51,13 +54,12 @@ We A/B-test the reviews themselves, to measure and improve review quality. `judg
 same `(pr, head_sha, rubric)` — production vs a `--shadow` arm with a different model or
 rubric version — and has AI judges pick the better one, grounded in the actual checked-out
 code (a fluent hallucinated finding should lose to a terse real one), in both presentation
-orders, with a cross-family panel to dilute self-preference bias. Hard and audit-sampled
-cases escalate to human meta-reviewers via `label.py`. The judgments and decisions feed
-win-rates per model and rubric version, and judge–human agreement.
+orders, with a cross-family panel to dilute self-preference bias. The judges decide; there is
+no human meta-review step. The judgments feed win-rates per model and rubric version.
 
 So far: several thousand archived review runs, a few hundred A/B pairs, and over a thousand AI
-judgments across five judge models and three judge-prompt versions, plus a first round of human
-decisions and preliminary calibration. All of it lives in
+judgments across five judge models and three judge-prompt versions, plus an earlier round of
+human labels used for preliminary judge calibration. All of it lives in
 [TauCetiData](https://github.com/TauCetiProject/TauCetiData); see its `docs/` for the design.
 
 ## Costs
