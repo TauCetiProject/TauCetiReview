@@ -969,17 +969,19 @@ def _main(cleanup, leases, phase):
                     help="post the scoreboard + per-rubric threads to the PR as you "
                          "(default: dry run — print the review, post nothing)")
     ap.add_argument("--reviewer", default="",
-                    help="restrict to these reviewers (comma-separated: claude, codex, kiro, sonnet, "
-                         "deepseek, minimax, grok). sonnet is the claude CLI pinned to Sonnet; "
-                         "deepseek/minimax/grok run an OpenRouter model through the `pi` agent and "
-                         "need `pi` on PATH + OPENROUTER_API_KEY. sonnet/deepseek/minimax/grok are "
-                         "kiro uses an exact --kiro-model and is explicit-only (never auto-drawn). "
-                         "Default: every auto-drawn reviewer you "
-                         "have available (claude, codex)")
+                    help="restrict to these reviewers (comma-separated: claude, codex, agy, kiro, sonnet, "
+                         "deepseek, minimax, grok). agy runs Antigravity CLI with an exact --agy-model "
+                         "on your subscription and is explicit-only (never auto-drawn); kiro uses an exact "
+                         "--kiro-model and is explicit-only; sonnet is the claude CLI pinned to Sonnet; "
+                         "deepseek/minimax/grok run OpenRouter models through `pi` + OPENROUTER_API_KEY. "
+                         "Default: every auto-drawn reviewer you have available (claude, codex)")
     ap.add_argument("--claude-model", default=os.environ.get("TAUCETI_CLAUDE_MODEL") or None,
                     help="exact direct-Claude model; overrides TAUCETI_CLAUDE_MODEL. "
                          "Unset: keep the selected engine's default. Model must be priced in "
                          "runner/prices.json (e.g. claude-fable-5-1)")
+    ap.add_argument("--agy-model", default=os.environ.get("TAUCETI_REVIEW_AGY_MODEL") or "gemini-pro-orchestrator-neon",
+                    help="exact Antigravity model (default: gemini-pro-orchestrator-neon; "
+                         "overrides TAUCETI_REVIEW_AGY_MODEL)")
     ap.add_argument("--kiro-model", default="gpt-5.6-sol",
                     help="exact Kiro model (default: gpt-5.6-sol; e.g. claude-opus-5)")
     ap.add_argument("--no-mathlib", action="store_true",
@@ -1062,6 +1064,12 @@ def _main(cleanup, leases, phase):
     if not a.kiro_model or a.kiro_model.lower().startswith("auto"):
         die(f"--kiro-model needs an exact model id, not Kiro Auto: {a.kiro_model!r}")
 
+    a.agy_model = (a.agy_model or "").strip()
+    if not a.agy_model or a.agy_model.lower().startswith("auto"):
+        die(f"--agy-model needs an exact model id, not Auto: {a.agy_model!r}")
+    if a.agy_model.lower() in {"claude-opus-4.8", "claude-opus-4-8"}:
+        die("--agy-model cannot select retired Claude Opus 4.8")
+
     # A whitespace-only TAUCETI_CLAUDE_MODEL is easy to produce from a CI variable and is
     # truthy, so normalise here rather than letting it reach the engine and fail as an
     # unpriced model only after workspace setup and the Mathlib fetch.
@@ -1129,6 +1137,10 @@ def _main(cleanup, leases, phase):
     )
     if "kiro" in want and kiro_ok and "kiro" not in avail:
         avail.append("kiro")
+    # Antigravity (agy) is subscription-backed and explicit-only (never auto-drawn).
+    agy_ok = bool(shutil.which("agy")) and a.auth == "subscription"
+    if "agy" in want and agy_ok and "agy" not in avail:
+        avail.append("agy")
     # OpenRouter reviewers (DeepSeek/MiniMax/Grok, driven by the `pi` agent) are pay-per-token, so
     # they are NEVER drawn by default — they join the pool ONLY when you name them in --reviewer
     # (the budget gate: no auto-dispatch), and then only if `pi` and OPENROUTER_API_KEY are present.
@@ -1137,7 +1149,7 @@ def _main(cleanup, leases, phase):
     if not avail:
         if a.auth == "subscription":
             die("need at least one of `claude` / `codex` on PATH (and logged in), an explicit "
-                "`--reviewer kiro` with `kiro-cli`, or `pi` + "
+                "`--reviewer agy` with `agy`, `--reviewer kiro` with `kiro-cli`, or `pi` + "
                 "OPENROUTER_API_KEY and `--reviewer deepseek|minimax` for an OpenRouter review. "
                 "Install the Claude Code and/or Codex CLI, or pass --auth api.")
         die("--auth api needs ANTHROPIC_API_KEY / OPENAI_API_KEY, or `pi` + OPENROUTER_API_KEY "
@@ -1145,7 +1157,8 @@ def _main(cleanup, leases, phase):
     if want:
         avail = [p for p in avail if p in want]
         if not avail:
-            die(f"--reviewer {a.reviewer} matches none of the available reviewers (Kiro needs "
+            die(f"--reviewer {a.reviewer} matches none of the available reviewers (Antigravity needs "
+                "`agy` on PATH with --auth subscription; Kiro needs "
                 "`kiro-cli` and, for --auth api, KIRO_API_KEY; a DeepSeek/MiniMax reviewer needs "
                 "`pi` on PATH + OPENROUTER_API_KEY).")
     providers = ",".join(avail)
@@ -1377,6 +1390,7 @@ def _main(cleanup, leases, phase):
            "--ci-build", ci_build or "", "--auth", a.auth,
            *(["--require-claude-config-file"] if a.require_claude_config_file else []),
            "--providers", providers, "--daily-budget", "1000000", "--no-post",
+           "--agy-model", a.agy_model,
            "--kiro-model", a.kiro_model,
            "--scoreboard-file", str(work / "scoreboard.md"),
            "--threads-dir", str(work / "threads"), "--post-plan-file", str(plan),

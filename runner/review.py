@@ -22,13 +22,13 @@ from dataclasses import dataclass, field
 from ledger import Ledger
 from handoff import (DEFAULT_RUBRICS, can_reuse_completed_review, has_unhandled_contest,
                      rubrics_for, thread_action_rubrics)
-from pricing import CLAUDE_MODEL, CODEX_FALLBACK_MODEL, CODEX_MODEL, KIRO_MODEL, OPENROUTER_MODELS, PRICES_SHA, SONNET_MODEL, sum_usage, warn_unpriced
+from pricing import AGY_MODEL, CLAUDE_MODEL, CODEX_FALLBACK_MODEL, CODEX_MODEL, KIRO_MODEL, OPENROUTER_MODELS, PRICES_SHA, SONNET_MODEL, sum_usage, warn_unpriced
 # Re-exported for merge_from_scoreboard (changed_paths/decide_merge/DEFAULT_RUBRICS) and the price
 # tests, which read these as review.X — kept importable here though review.py no longer uses them.
 from pricing import PRICES, _PRICE_WINDOWS, dispatch_models  # noqa: F401
 from verdict import extract_verdict, has_new_contest, is_blocking, is_unresolved, newest_reply_id, overall_label, posts_review_thread, state_of, today
 from merge import changed_paths, decide_merge, read_paths
-from reviewers import configured_claude_access, build_prompt, ci_status_block, cleanup_rev_home, codex_model_unavailable, exact_kiro_model, reject_retired_opus, reviewer_env, run_claude, run_codex, run_kiro, run_pi, sweep_rev_homes
+from reviewers import configured_claude_access, build_prompt, ci_status_block, cleanup_rev_home, codex_model_unavailable, exact_agy_model, exact_kiro_model, reject_retired_opus, reviewer_env, run_agy, run_claude, run_codex, run_kiro, run_pi, sweep_rev_homes
 from casefile import (build_reactivation_block, carry_forward, normalize_finding_path, patch_digest,
                       pick_anchor, seed_stale_approvals, update_case_file)
 from render import meta_block, render_contest_reply, render_scoreboard, render_thread, rubrics_fingerprint, thread_meta
@@ -63,12 +63,15 @@ def public_record(value):
 _ERROR_KINDS = (
     ("local_admission", re.compile(r"^tauceti-local-admission:", re.M)),
     ("not_authenticated", re.compile(r"not logged in|/login|invalid authentication|unauthorized|401"
-                                     r"|token has been revoked|failed to authenticate", re.I)),
+                                     r"|token has been revoked|failed to authenticate"
+                                     r"|authentication required|not authenticated|\bsign in\b", re.I)),
     # The subscription CLIs report an exhausted plan as prose, with no status code anywhere:
     # "You've hit your session limit · resets 9:30pm (UTC)", "You've hit your weekly limit",
     # "You've hit your monthly spend limit". Every one of those is a wait, never a review.
     ("quota_exhausted", re.compile(r"hit your (?:session|weekly|monthly|usage)\b"
-                                   r"|usage limit reached|spend limit", re.I)),
+                                   r"|usage limit reached|spend limit|(?<!disk )quota exceeded|out of quota"
+                                   # Google APIs report an exhausted quota as gRPC status RESOURCE_EXHAUSTED (HTTP 429).
+                                   r"|\bRESOURCE_EXHAUSTED\b", re.I)),
     ("rate_limited", re.compile(r"rate limit|too many requests|429", re.I)),
     ("overloaded", re.compile(r"overloaded|service unavailable|\b(?:502|503|529)\b", re.I)),
     ("timed_out", re.compile(r"timed? ?out|deadline exceeded|\b504\b", re.I)),
@@ -774,9 +777,11 @@ def main():
                          "used as chosen.")
     ap.add_argument("--kiro-model", default=KIRO_MODEL,
                     help=f"exact Kiro reviewer model (default: {KIRO_MODEL}); Kiro is explicit-only")
+    ap.add_argument("--agy-model", default=AGY_MODEL,
+                    help=f"exact Antigravity reviewer model (default: {AGY_MODEL}); agy is explicit-only")
     ap.add_argument("--providers", default="claude,codex",
                     help="comma-separated reviewers to draw from: claude, codex, and any "
-                         "Kiro (explicit-only), and any OpenRouter model in OPENROUTER_MODELS "
+                         "Antigravity agy (explicit-only), Kiro (explicit-only), and any OpenRouter model in OPENROUTER_MODELS "
                          "(deepseek, minimax — via the `pi` "
                          "agent, needs OPENROUTER_API_KEY). A rubric's prior provider is kept only "
                          "if still listed; otherwise it is re-drawn from this set")
@@ -825,6 +830,7 @@ def main():
     a = ap.parse_args()
     try:
         a.kiro_model = exact_kiro_model(a.kiro_model)
+        a.agy_model = exact_agy_model(a.agy_model)
         reject_retired_opus(a.claude_model)
     except ValueError as e:
         sys.exit(str(e))
@@ -833,6 +839,8 @@ def main():
         ap.error("--require-claude-config-file requires --auth subscription")
     # An explicit unusable file must not fail halfway through a mixed-provider paid round.
     selected_providers = {p.strip() for p in a.providers.split(",")}
+    if a.auth != "subscription" and a.mode not in ("init", "merge") and "agy" in selected_providers:
+        sys.exit("agy reviewer requires --auth subscription")
     if a.auth == "subscription" and a.mode not in ("init", "merge") and selected_providers & {"claude", "sonnet"}:
         if a.require_claude_config_file and not os.environ.get("CLAUDE_CONFIG_DIR", "").strip():
             os.environ["CLAUDE_CONFIG_DIR"] = str(pathlib.Path.home() / ".claude")
@@ -1151,6 +1159,7 @@ def main():
     outdir = store / "reviews" / str(a.pr) / str(round_num)
     outdir.mkdir(parents=True, exist_ok=True)
     runners = {"claude": (run_claude, a.claude_model), "codex": (run_codex, a.codex_model or CODEX_MODEL),
+               "agy": (run_agy, a.agy_model),
                "kiro": (run_kiro, a.kiro_model),
                # sonnet is the same claude CLI runner pinned to Sonnet — a cheaper claude-family
                # A/B arm, selected explicitly (never auto-drawn) via --reviewer sonnet.
@@ -1165,10 +1174,9 @@ def main():
     # Fail before spending if any provider we'll actually dispatch has an unpriced model. Include the
     # codex fallback (the seamless Sol->Terra downgrade in run_one can route to it) so an unpriced
     # fallback is caught here, not mid-round.
-    # Kiro's subscription CLI exposes neither token counts nor a per-call USD
-    # price. It is deliberately recorded at $0 rather than assigned a fictional
-    # API price, so arbitrary exact Kiro model pins do not belong in this guard.
-    dispatchable = {runners[p][1] for p in providers if p != "kiro"}
+    # Kiro and Antigravity are subscription CLIs, deliberately unpriced rather than assigned fictional
+    # API rates, so arbitrary exact model pins do not belong in this guard.
+    dispatchable = {runners[p][1] for p in providers if p not in ("kiro", "agy")}
     if "codex" in providers:
         dispatchable.add(CODEX_FALLBACK_MODEL)
     warn_unpriced(dispatchable)
