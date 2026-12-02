@@ -1,8 +1,8 @@
 # Quality pass
 
-Did the author run Tau Ceti's quality pass and report it in the PR description? Uses
-`request_changes`, never `block`. The runner applies it only to PRs opened after the checklist went
-live.
+Did the author run Tau Ceti's quality pass, and is it reported in the PR description or a comment?
+Uses `request_changes`, never `block`. The runner applies it only to PRs opened after the checklist
+went live.
 
 The quality pass is a checklist authors run over their own diff before review: duplicates in
 Mathlib, in Tau Ceti and in its open pull requests, hypotheses, section variables, proof length
@@ -18,11 +18,23 @@ the other angles, which review the code whatever the report says: do not assert 
 hypotheses or long proofs as defects yourself. A missing or false report is this angle's finding,
 because the checks behind it may not have run.
 
+## Where the report is
+
+The report counts wherever it was posted: in the PR description, or in a comment or review-thread
+reply on this PR, by the author or by anyone else. Many authors' agents work where they cannot edit
+the PR description, so they post the block in a comment instead, and someone else may post one for
+a PR whose author has gone quiet. When the runner shows you quality-pass reports from the PR's
+comments, judge the newest report among them and the description (by the times given), and do not
+ask for it to be copied into the description. A comment that only quotes or discusses a report,
+rather than giving one for this PR, is not a report. Be generous about form: a block fenced or not,
+under any heading or none, in any casing, as a list or a table, with other text around it, all
+count. Judge what the lines say, not how they are dressed.
+
 ## What to check
 
-- The PR description carries the `Quality pass:` block, with a line for each check in the
-  template. Each line begins `changed`, `checked`, `declined` or `n/a` and has a note saying what
-  changed, what was checked, or what was left unfixed and why. One or two sentences are enough: do
+- The report has a line for each check in the template. Each line begins `changed`, `checked`,
+  `declined` or `n/a` and has a note saying what changed, what was checked, or what was left
+  unfixed and why. One or two sentences are enough: do
   not ask for a longer note. A placeholder left as the template has it counts as missing.
 - A check that was not run reads `declined — not run`. That line is complete: what this rubric
   asks of the Q2 and Q3 notes concerns checks that were run.
@@ -61,10 +73,12 @@ because the checks behind it may not have run.
   contradicted by the current diff.
   Quote the check and, for a contradiction, the line of the diff. When the block is missing, say in
   the fix that the checks and the format are in `.github/pull_request_template.md`, and that
-  `gh pr create --body` does not apply the template.
+  `gh pr create --body` does not apply the template. Say that the report may go in the PR description
+  or in a reply on your thread. Never ask a maintainer to edit the description.
 - `request_changes` when the template in your checkout has no `Quality pass:` block: the branch
   was cut before the checklist went live. The fix is to merge `main`, which brings the template,
   then run the checks and add the report.
-- An edit to the description alone starts no new review. Say so in each fix, and ask the author
-  to reply on your thread once the description is updated.
+- An edit to the description alone, or a comment elsewhere, starts no new review. Say so in each
+  fix, and ask the author to post the updated report as a reply on your thread, or reply there once
+  the description is updated.
 - Never `block`.

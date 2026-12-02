@@ -41,16 +41,16 @@ import urllib.parse
 import uuid
 
 from tauceti_tools.forge import ForgeError, RepositoryRef
-from tauceti_tools.review_source import source_for
+from tauceti_tools.review_source import GitHubReviewSource, source_for
 
 try:
     from . import pr_diff as repository_diff
-    from . import source_cache, source_tree, publication
-    from .admission_policy import comment_id
+    from . import quality_pass_comments, source_cache, source_tree, publication
+    from .admission_policy import comment_id, with_phased_rubrics
 except ImportError:
     import pr_diff as repository_diff
-    import source_cache, source_tree, publication
-    from admission_policy import comment_id
+    import quality_pass_comments, source_cache, source_tree, publication
+    from admission_policy import comment_id, with_phased_rubrics
 
 # review.py's abort status when the provider itself is unusable. Duplicated rather than imported:
 # this CLI drives the engine as a subprocess and never imports it (the engine's modules use flat
@@ -226,6 +226,31 @@ def gh_json(repo, pr, fields):
         return review_source(repo).projection(int(pr), fields.split(","))
     except (ForgeError, OSError, subprocess.TimeoutExpired) as error:
         raise repository_diff.PreparationUnavailable(f"PR metadata unavailable ({type(error).__name__})") from error
+
+
+def quality_pass_applies(a):
+    """Whether this review may run `quality-pass` on a GitHub PR: the rubric is asked for, or the
+    review policy phases it in for this PR. Only then are the author's comments read for it."""
+    asked = [r.strip() for r in (a.rubrics or "").split(",") if r.strip()]
+    wanted = (quality_pass_comments.RUBRIC in asked if asked
+              else quality_pass_comments.RUBRIC in with_phased_rubrics(
+                  json.loads(os.environ.get("TAUCETI_RUBRICS", "[]") or "[]"), a.repo, a.pr))
+    return wanted and isinstance(review_source(a.repo), GitHubReviewSource) and bool(
+        re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(a.repo)))
+
+
+def write_quality_pass_comments(repo, pr, pr_desc_file):
+    """Write the quality-pass reports posted in the PR's comments beside `pr_desc_file`
+    (runner/quality_pass_comments.py). A failed fetch is a preparation failure, as for the PR
+    metadata: without the comments, a PR whose report is in one would be judged to have none."""
+    try:
+        edited, found = quality_pass_comments.fetch_github(repo, int(pr))
+    except (RuntimeError, ValueError, TypeError, OSError, subprocess.TimeoutExpired) as error:
+        raise repository_diff.PreparationUnavailable(
+            f"PR comments unavailable ({type(error).__name__})") from error
+    quality_pass_comments.write(quality_pass_comments.beside(pr_desc_file), edited, found)
+    if found:
+        print(f"quality-pass: {len(found)} report(s) found in the PR's comments", file=sys.stderr)
 
 
 def ci_build_status(meta, head):
@@ -1278,6 +1303,9 @@ def _main(cleanup, leases, phase):
     meta = gh_json(a.repo, a.pr, "title,body")
     (work / "pr_desc.txt").write_text(
         f"# {meta.get('title','')}\n\n{meta.get('body','') or ''}\n")
+    if quality_pass_applies(a):
+        with preparation_step("quality-pass reports in comments"):
+            write_quality_pass_comments(a.repo, a.pr, work / "pr_desc.txt")
 
     # Reviewer workspace: PR source at head, roadmap, optional Mathlib source. No .git, no creds.
     if a.roadmap_dir:   # pre-staged (e.g. mounted into a network-restricted bubble); copy, don't clone

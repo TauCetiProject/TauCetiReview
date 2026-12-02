@@ -16,6 +16,7 @@ if os.environ.get("TAUCETI_CONF") or any(arg == "--conf" or arg.startswith("--co
     bootstrap()
 
 import archive
+import quality_pass_comments
 from dataclasses import dataclass, field
 
 from ledger import Ledger
@@ -391,6 +392,7 @@ class RunContext:
     spent_today: float
     pr_state: dict = field(default_factory=dict)  # PR-level publication write-ahead marker
     codex_model_explicit: bool = False   # --codex-model was passed → honor the pin, skip auto-fallback
+    quality_pass_context: str = ""       # reports from the PR's comments, for quality-pass only
     ran: list = field(default_factory=list)
     run_results: list = field(default_factory=list)
     # Consecutive provider-down ATTEMPTS per provider, and the kind each was last down for. Keyed by
@@ -455,6 +457,8 @@ def run_rubric(ctx, rubric):
     marker = "TAUCETI-VERDICT-" + secrets.token_hex(12)  # one-time, unforgeable channel
     is_reply = (a.mode == "reply" and rubric == a.reply_rubric)
     reblock = build_reactivation_block(cf_prev, reply_text if is_reply else None)
+    if rubric == quality_pass_comments.RUBRIC:
+        reblock = ctx.quality_pass_context + reblock
     # base_context is the same for every rubric of the round, so its prompt prefix can be cached;
     # the reactivation block is per-rubric and goes after the rubric text.
     prompt = build_prompt(pathlib.Path(a.rubrics_dir), rubric, base_context, marker, reblock)
@@ -1174,7 +1178,10 @@ def main():
                      head=head, providers=providers, runners=runners, keys=keys,
                      subscription=subscription, rubrics_version=rubrics_version, round_num=round_num,
                      prov=prov, diff_full=diff_full, outdir=outdir, day=day, ledger=led,
-                     spent_today=spent_today, codex_model_explicit=a.codex_model is not None)
+                     spent_today=spent_today, codex_model_explicit=a.codex_model is not None,
+                     quality_pass_context=quality_pass_comments.prompt_block(
+                         quality_pass_comments.read(quality_pass_comments.beside(a.pr_desc_file))
+                         if a.pr_desc_file else None))
 
     # The case files as they stood before any rubric ran, for withhold_crashed_round to roll back.
     before_round = copy.deepcopy(state_map)
