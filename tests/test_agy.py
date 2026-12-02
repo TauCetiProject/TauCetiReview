@@ -65,7 +65,7 @@ def test_reviewer_env_agy_copies_minimal_login_state():
                 assert copied_dir.exists()
                 assert (copied_dir / "installation_id").read_text() == "inst-123"
                 assert (copied_dir / "jetski_state.pbtxt").read_text() == "oauth_state"
-                assert (copied_dir / "jetbox_summaries_proto.pb").read_bytes() == b"proto-bytes"
+                assert not (copied_dir / "jetbox_summaries_proto.pb").exists()
                 assert (copied_dir / "jetski_state.pbtxt").stat().st_mode & 0o777 == 0o600
                 assert rev_env.get("TAUCETI_AGY_DISABLE_INNER_SANDBOX") == "1"
                 assert not (copied_dir / "conversations").exists()

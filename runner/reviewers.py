@@ -122,8 +122,9 @@ _AGY_AUTH_FILES = (
     "antigravity-oauth-token",
     "installation_id",
     "jetski_state.pbtxt",
-    "jetbox_summaries_proto.pb",
 )
+# Never copied: jetbox_summaries_proto.pb (the operator's conversation-summary store)
+# and conversations/ hold personal session history, not login state.
 
 
 def _copy_agy_auth(src_dir, dst_dir):
