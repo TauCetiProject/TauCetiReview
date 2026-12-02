@@ -32,7 +32,10 @@ block-capable integrity angles run first (cheapest, most-likely-to-block earlies
 
 Blocking angles are integrity checks. The rest use `request_changes` for fixable issues.
 
-`quality-pass` judges the PR description rather than the code. The checklist itself lives in Tau
+`quality-pass` judges the author's report rather than the code. The report may be in the PR
+description or in a comment by the PR's author: many authors' agents cannot edit a PR description.
+The runner gives this angle alone the author's comments that look like a report
+(`runner/quality_pass_comments.py`), and it judges the newest. The checklist itself lives in Tau
 Ceti's PR template (`.github/pull_request_template.md`), its source of truth: authors run it over
 their own diff before review and report each check in the description. The angle checks that the
 report is complete, kept current as the PR changes, and not contradicted by the diff, so a PR that
