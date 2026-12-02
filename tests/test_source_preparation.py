@@ -318,6 +318,47 @@ def test_local_timeout_is_not_a_transport_wait_and_disk_errors_are_host_failures
             raise AssertionError('host disk failure was not recognized')
 
 
+def _wait_for_pid(pidfile, process):
+    """The pid the fixture's git alias writes to `pidfile`. The shell creates the file before it
+    writes the pid, so the file can exist and still be empty; wait for the whole line."""
+    deadline = time.monotonic() + 10
+    while process.poll() is None and time.monotonic() < deadline:
+        if pidfile.exists() and (text := pidfile.read_text()).endswith('\n'):
+            return int(text)
+        time.sleep(.02)
+    raise AssertionError(f'the fixture wrote no pid (exit status {process.poll()})')
+
+
+def _open_process(pid):
+    """A descriptor for `/proc/<pid>`. It keeps naming this process after it is reaped, so a later
+    process that reuses the pid cannot be mistaken for it."""
+    return os.open(f'/proc/{pid}', os.O_RDONLY | os.O_DIRECTORY)
+
+
+def _running(proc):
+    """Whether the process behind the `/proc/<pid>` descriptor `proc` is alive and not a zombie. It
+    can be reaped between any two steps, including between opening `stat` and reading it (ESRCH),
+    so failing to read the file means it is gone."""
+    try:
+        fd = os.open('stat', os.O_RDONLY, dir_fd=proc)
+        try:
+            stat = os.read(fd, 4096).decode()
+        finally:
+            os.close(fd)
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return stat.rsplit(')', 1)[1].split()[0] != 'Z'
+
+
+def _stops(proc, seconds=5):
+    """Whether the process stops within `seconds`. A signalled process exits asynchronously, after
+    the signaller has returned and after its own parent may already have been reaped."""
+    deadline = time.monotonic() + seconds
+    while _running(proc) and time.monotonic() < deadline:
+        time.sleep(.02)
+    return not _running(proc)
+
+
 def test_signal_cleans_git_group_and_temporary_repository():
     with tempfile.TemporaryDirectory() as d:
         root = pathlib.Path(d); pidfile = root / 'child.pid'
@@ -329,21 +370,19 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2],prefix='objects-') as repo:
  pr_diff._git(repo,['-c','alias.wait=!echo $$ > '+sys.argv[3]+'; sleep 90','wait'],pr_diff._git_env(),120)
 '''
         process = subprocess.Popen([sys.executable, '-c', program, str(pathlib.Path(cli.__file__).parent), d, str(pidfile)])
+        child = None
         try:
-            deadline = time.monotonic() + 10
-            while not pidfile.exists() and process.poll() is None and time.monotonic() < deadline:
-                time.sleep(.02)
-            assert pidfile.exists()
-            child = int(pidfile.read_text())
+            child = _open_process(_wait_for_pid(pidfile, process))
             process.send_signal(signal.SIGTERM)
             assert process.wait(timeout=10) == 143
             assert not list(root.glob('objects-*'))
             # A killed shell may remain briefly as an orphan zombie, but must not run.
-            status = pathlib.Path('/proc', str(child), 'stat')
-            assert not status.exists() or status.read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+            assert _stops(child)
         finally:
             if process.poll() is None:
                 process.kill(); process.wait()
+            if child is not None:
+                os.close(child)
 
 
 def test_owner_sigkill_does_not_leave_git_running():
@@ -355,20 +394,15 @@ import pr_diff
 pr_diff._git(sys.argv[2],['-c','alias.wait=!echo $$ > '+sys.argv[3]+'; sleep 90','wait'],pr_diff._git_env(),120)
 '''
         process = subprocess.Popen([sys.executable, '-c', program, str(pathlib.Path(cli.__file__).parent), d, str(pidfile)])
+        child = None
         try:
-            deadline = time.monotonic() + 10
-            while not pidfile.exists() and process.poll() is None and time.monotonic() < deadline:
-                time.sleep(.02)
-            assert pidfile.exists()
-            child = int(pidfile.read_text()); process.kill(); process.wait(timeout=10)
-            deadline = time.monotonic() + 5
-            status = pathlib.Path('/proc', str(child), 'stat')
-            while status.exists() and status.read_text().rsplit(')', 1)[1].split()[0] != 'Z' and time.monotonic() < deadline:
-                time.sleep(.02)
-            assert not status.exists() or status.read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+            child = _open_process(_wait_for_pid(pidfile, process)); process.kill(); process.wait(timeout=10)
+            assert _stops(child)
         finally:
             if process.poll() is None:
                 process.kill(); process.wait()
+            if child is not None:
+                os.close(child)
 
 
 def test_bubble_git_transport_rewrites_only_validated_bubble_proxy():
