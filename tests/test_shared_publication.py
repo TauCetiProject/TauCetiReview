@@ -493,6 +493,181 @@ class SharedPublication(unittest.TestCase):
                     with self.assertRaises(Incomplete):
                         post.current_login()
 
+    def test_current_login_signals_bubble_identity_unavailable_only_on_bubble_refusal(self):
+        from tauceti_tools.forge import Incomplete
+
+        with patch.object(post.subprocess, 'run',
+                          return_value=types.SimpleNamespace(returncode=0, stdout='{"login": "ericastor"}\n', stderr='')):
+            assert post.current_login() == 'ericastor'
+
+        for gh_config_dir, env_login, stdout, stderr, expect_bubble_err in (
+            ('/etc/bubble/gh', 'spoofed', 'Path not recognized\n', 'gh: HTTP 403\n', True),
+            ('/etc/bubble/gh', '', '', 'HTTP 403: Path not recognized', True),
+            ('/etc/bubble/gh', 'spoofed', 'Bad Gateway\n', 'gh: HTTP 502\n', False),
+            ('/etc/bubble/gh', 'spoofed', '{"message":"API rate limit exceeded"}\n',
+             'gh: API rate limit exceeded (HTTP 403)\n', False),
+            ('/home/u/.config/gh', 'spoofed', 'Path not recognized\n', 'gh: HTTP 403\n', False),
+            ('', 'spoofed', 'Path not recognized\n', 'gh: HTTP 403\n', False),
+        ):
+            env = {'GH_CONFIG_DIR': gh_config_dir, 'TAUCETI_BUBBLE_PUBLISHER_LOGIN': env_login}
+            with self.subTest(gh_config_dir=gh_config_dir, stdout=stdout, stderr=stderr), \
+                    patch.dict('os.environ', env), \
+                    patch.object(post.subprocess, 'run',
+                                 return_value=types.SimpleNamespace(returncode=1, stdout=stdout, stderr=stderr)):
+                if expect_bubble_err:
+                    with self.assertRaises(post.BubbleIdentityUnavailable):
+                        post.current_login()
+                else:
+                    with self.assertRaises(Incomplete) as ctx:
+                        post.current_login()
+                    assert not isinstance(ctx.exception, post.BubbleIdentityUnavailable)
+
+    def test_bubble_pr_viewer_login_uses_graphql_viewer_did_author_and_fails_closed(self):
+        from tauceti_tools.forge import Incomplete
+
+        def run_graphql(comments_pages, threads_pages):
+            calls = []
+            def fake(cmd, **_kwargs):
+                q = next(arg for arg in cmd if arg.startswith('query='))
+                calls.append(cmd)
+                if 'reviewThreads(' in q:
+                    after = next((arg.split('=', 1)[1] for arg in cmd if arg.startswith('after=')), None)
+                    payload = threads_pages[after]
+                else:
+                    after = next((arg.split('=', 1)[1] for arg in cmd if arg.startswith('after=')), None)
+                    payload = comments_pages[after]
+                return types.SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr='')
+            return fake, calls
+
+        # Bot actor authored a comment on page 2 -> resolved with [bot] suffix without scanning threads.
+        fake, calls = run_graphql(
+            {
+                None: {'data': {'repository': {'pullRequest': {
+                    'viewerDidAuthor': False, 'author': {'__typename': 'User', 'login': 'pr-op'},
+                    'comments': {'nodes': [{'viewerDidAuthor': False, 'author': {'__typename': 'User', 'login': 'other'}}],
+                                 'pageInfo': {'hasNextPage': True, 'endCursor': 'c2'}},
+                }}}},
+                'c2': {'data': {'repository': {'pullRequest': {
+                    'viewerDidAuthor': False, 'author': {'__typename': 'User', 'login': 'pr-op'},
+                    'comments': {'nodes': [{'viewerDidAuthor': True, 'author': {'__typename': 'Bot', 'login': 'my-app'}}],
+                                 'pageInfo': {'hasNextPage': False, 'endCursor': None}},
+                }}}},
+            },
+            {},
+        )
+        with patch.object(post.subprocess, 'run', side_effect=fake):
+            assert post.bubble_pr_viewer_login('team/project', 7) == 'my-app[bot]'
+        assert len(calls) == 2
+
+        # Found in reviewThreads after checking comments.
+        fake, _ = run_graphql(
+            {None: {'data': {'repository': {'pullRequest': {
+                'viewerDidAuthor': False, 'author': {'__typename': 'User', 'login': 'pr-op'},
+                'comments': {'nodes': [], 'pageInfo': {'hasNextPage': False, 'endCursor': None}},
+            }}}}},
+            {None: {'data': {'repository': {'pullRequest': {
+                'reviewThreads': {'nodes': [{'comments': {
+                    'nodes': [{'viewerDidAuthor': True, 'author': {'__typename': 'User', 'login': 'reviewer'}}],
+                    'pageInfo': {'hasNextPage': False},
+                }}], 'pageInfo': {'hasNextPage': False, 'endCursor': None}},
+            }}}}},
+        )
+        with patch.object(post.subprocess, 'run', side_effect=fake):
+            assert post.bubble_pr_viewer_login('team/project', 7) == 'reviewer'
+
+        # Complete history with no viewerDidAuthor item -> returns None cleanly.
+        fake, _ = run_graphql(
+            {None: {'data': {'repository': {'pullRequest': {
+                'viewerDidAuthor': False, 'author': {'__typename': 'User', 'login': 'pr-op'},
+                'comments': {'nodes': [{'viewerDidAuthor': False, 'author': {'__typename': 'User', 'login': 'other'}}],
+                             'pageInfo': {'hasNextPage': False, 'endCursor': None}},
+            }}}}},
+            {None: {'data': {'repository': {'pullRequest': {
+                'reviewThreads': {'nodes': [{'comments': {
+                    'nodes': [{'viewerDidAuthor': False, 'author': {'__typename': 'User', 'login': 'other'}}],
+                    'pageInfo': {'hasNextPage': False},
+                }}], 'pageInfo': {'hasNextPage': False, 'endCursor': None}},
+            }}}}},
+        )
+        with patch.object(post.subprocess, 'run', side_effect=fake):
+            assert post.bubble_pr_viewer_login('team/project', 7) is None
+
+        # Truncated reviewThread (>100 replies) or GraphQL failure -> fails closed with Incomplete.
+        fake, _ = run_graphql(
+            {None: {'data': {'repository': {'pullRequest': {
+                'viewerDidAuthor': False, 'author': {'__typename': 'User', 'login': 'pr-op'},
+                'comments': {'nodes': [], 'pageInfo': {'hasNextPage': False, 'endCursor': None}},
+            }}}}},
+            {None: {'data': {'repository': {'pullRequest': {
+                'reviewThreads': {'nodes': [{'comments': {
+                    'nodes': [{'viewerDidAuthor': False, 'author': {'__typename': 'User', 'login': 'other'}}],
+                    'pageInfo': {'hasNextPage': True},
+                }}], 'pageInfo': {'hasNextPage': False, 'endCursor': None}},
+            }}}}},
+        )
+        with patch.object(post.subprocess, 'run', side_effect=fake), self.assertRaises(Incomplete):
+            post.bubble_pr_viewer_login('team/project', 7)
+
+        with patch.object(post.subprocess, 'run',
+                          return_value=types.SimpleNamespace(returncode=1, stdout='', stderr='boom')), \
+                self.assertRaises(Incomplete):
+            post.bubble_pr_viewer_login('team/project', 7)
+
+    def test_bubble_create_only_never_edits_foreign_comments_and_upgrades_on_recovery(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            w = workflow('github', pathlib.Path(directory), stack)
+            # Pre-existing scoreboard and thread authored by someone else ('someone-else').
+            foreign_actor = {'id': 99, 'login': 'someone-else'}
+            w.api.conversation.append({
+                'id': 501, 'body': '<!--tauceti-scoreboard-->\nForeign scoreboard',
+                'user': dict(foreign_actor), 'created_at': '2026-11-11T00:00:00Z',
+                'updated_at': '2026-11-11T00:00:01Z',
+            })
+            foreign_root = {
+                'id': 601, 'node_id': 'node-601', 'body': '<!--tauceti-rubric:correctness--> Foreign finding',
+                'user': dict(foreign_actor), 'path': 'Proof.lean', 'commit_id': HEAD,
+                'created_at': '2026-11-11T00:00:00Z', 'updated_at': '2026-11-11T00:00:01Z',
+            }
+            w.api.findings.append(foreign_root)
+            ledger = json.loads(w.ledger.read_text())
+            ledger['prs']['7'] = {'scoreboard_comment_id': 501,
+                                  'state': {'correctness': {'thread': {'comment_id': 601, 'node_id': 'node-601'}}}}
+            w.ledger.write_text(json.dumps(ledger))
+
+            # Bubble refuses GET /user and PR has zero comments authored by `author`.
+            stack.enter_context(patch.object(post, 'current_login', side_effect=post.BubbleIdentityUnavailable('refused')))
+            viewer_logins = [None]
+            stack.enter_context(patch.object(post, 'bubble_pr_viewer_login', lambda _repo, _pr: viewer_logins[0]))
+            transport = post.transport_for(w.source.key, 7, HEAD, {}, post)
+            assert transport.identity() == post.BUBBLE_CREATE_ONLY_IDENTITY
+            # Retain the receipt while Bubble create-only mode is active (as cli.py does).
+            w.receipt = publication.retain(w.source.key, 7, w.receipt.parent / 'post_plan.json', w.ledger)
+            assert json.loads(w.receipt.read_text())['actor'] == post.BUBBLE_CREATE_ONLY_IDENTITY
+            assert publish(w) == 0
+            # Only POST writes happened — foreign scoreboard (501) and foreign thread (601) were never PATCH/DELETEd.
+            assert all(method == 'POST' for method, _ in w.api.writes)
+            assert any(c['id'] == 501 and 'Foreign scoreboard' in c['body'] for c in w.api.conversation)
+            assert any(c['id'] == 601 and 'Foreign finding' in c['body'] for c in w.api.findings)
+            assert any(c['user']['login'] == 'author' and '<!--tauceti-scoreboard-->' in c['body'] for c in w.api.conversation)
+            assert any(c['user']['login'] == 'author' and '<!--tauceti-rubric:correctness-->' in c['body'] for c in w.api.findings)
+
+            # Crash-recovery upgrade: receipt saved BUBBLE_CREATE_ONLY_IDENTITY before crash,
+            # retry now discovers 'author' via viewerDidAuthor and succeeds.
+            row = json.loads(w.receipt.read_text())
+            row['actor'] = post.BUBBLE_CREATE_ONLY_IDENTITY
+            row['state'] = 'prepared'
+            w.receipt.write_text(json.dumps(row))
+            viewer_logins[0] = 'author'
+            assert publication.recover(w.source.key, w.receipt.parent.parent, w.ledger)
+
+            # Recovery safety still blocks when the receipt names a real publisher that disagrees.
+            row['actor'] = 'someone-else'
+            row['state'] = 'prepared'
+            w.receipt.write_text(json.dumps(row))
+            viewer_logins[0] = None
+            with self.assertRaises(publication.PublicationBlocked):
+                publication.recover(w.source.key, w.receipt.parent.parent, w.ledger)
+
     def test_obsolete_board_cleanup_cannot_undo_successful_publication(self):
         from tauceti_tools.forge import Incomplete
 
