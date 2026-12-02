@@ -230,7 +230,10 @@ jobs:
         uses: actions/setup-node@v4
         with: { node-version: "22" }
       - name: Install Claude and Codex CLIs
-        run: npm install -g @anthropic-ai/claude-code @openai/codex
+        # Claude Code is pinned: the two-turn rubric transport (runner/reviewers.py claude_input)
+        # depends on how the CLI queues stdin turns. Move the pin only after
+        # tests/claude_release_check.sh passes on the new version (REVIEWING.md).
+        run: npm install -g @anthropic-ai/claude-code@2.1.332 @openai/codex
 
       - name: Assemble clean reviewer workspace
         # Reviewers run here: only PR source (no .git), roadmap, Mathlib source, and the diff.

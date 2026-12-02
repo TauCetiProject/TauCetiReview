@@ -21,9 +21,12 @@ manual `/review` is exempt — it always re-reviews every rubric.)
 ## Rubrics
 
 Each agent's prompt is [`rubrics/_common.md`](rubrics/_common.md), then the pull request, then its
-angle file. Every rubric of a round starts with the same text, so Claude reviewers after the first
-read it from the prompt cache;
-see [`rubrics/README.md`](rubrics/README.md) for the list and which angles can block.
+angle file. Every rubric of a round starts with the same context and runs independently.
+A Claude reviewer gets the shared context as a first turn of its own, so the later rubrics of a
+round can read it from the prompt cache: while the cache entry is still live (five minutes since a
+rubric last started), with the pinned Claude Code release, and when more than one Claude rubric
+runs. See [`rubrics/README.md`](rubrics/README.md) for the list and
+which angles can block.
 
 ## Reviewing it yourself
 

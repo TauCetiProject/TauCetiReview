@@ -998,6 +998,20 @@ def test_thread_plan_marks_clearing_answers_and_finding_lines():
     assert ("reuse", "close") in by
 
 
+def test_create_only_identity_never_marks_an_unseen_previous_root_superseded():
+    # In Bubble create-only mode the previous root's author is unknown. A root missing from the
+    # (possibly lagging) history must not default to "ours" and later be resolved as superseded.
+    cf = {"thread": {"comment_id": 601}}
+    chosen = {"id": 702, "node_id": "n702"}
+    post.record_required_root(cf, chosen, {"run_id": "r", "path": "A.lean"}, roots=[],
+                              me=post.BUBBLE_CREATE_ONLY_IDENTITY)
+    assert cf["thread"]["comment_id"] == 702 and "superseded" not in cf["thread"]
+    # A known login still records its own unseen previous root, as before.
+    cf = {"thread": {"comment_id": 601}}
+    post.record_required_root(cf, chosen, {"run_id": "r", "path": "A.lean"}, roots=[], me="bot")
+    assert cf["thread"]["superseded"] == [601]
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in fns:

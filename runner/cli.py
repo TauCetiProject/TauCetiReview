@@ -26,6 +26,7 @@ import atexit
 import contextlib
 import errno
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
@@ -36,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 
 from tauceti_tools.forge import ForgeError, RepositoryRef
@@ -322,16 +324,130 @@ def prepare_review_source(repo, head, merge_base, work, number=None):
         return _prepare_review_source(source, remote, head, merge_base, work)
 
 
+_BUBBLE_PRIVATE_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _parse_bubble_proxy_url(raw_url, *, expected_path):
+    """Return validated ``(host_str, port, netloc_key)`` for a local/private HTTP proxy URL, else None."""
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return None
+    if parsed.scheme != "http" or parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment or parsed.path != expected_path:
+        return None
+    host = parsed.hostname
+    if not host:
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+        port = parsed.port
+    except ValueError:
+        return None
+    if not (ip.is_loopback or any(ip in net for net in _BUBBLE_PRIVATE_NETS)) or port is None or not (1 <= port <= 65535):
+        return None
+    host_str = f"[{ip}]" if ip.version == 6 else str(ip)
+    return host_str, port, f"{host_str}:{port}"
+
+
+def _bubble_git_transport(remote, environment, *, gitconfig_path=None, env_map=None):
+    """When inside a Bubble sandbox, route GitHub fetches through Bubble's HTTP proxy."""
+    env_map = os.environ if env_map is None else env_map
+    if env_map.get("GH_CONFIG_DIR") != "/etc/bubble/gh":
+        return remote, environment
+    if not isinstance(remote, str) or not remote.startswith("https://github.com/"):
+        return remote, environment
+    cfg_path = pathlib.Path(gitconfig_path) if gitconfig_path is not None else pathlib.Path.home() / ".gitconfig"
+    if not cfg_path.is_file():
+        return remote, environment
+    cfg_env = repository_diff._git_env()
+    cfg_env["GIT_CONFIG_COUNT"] = "0"
+    if "HOME" in env_map:
+        cfg_env["HOME"] = env_map["HOME"]
+    try:
+        res = subprocess.run(
+            ["git", "config", "--file", str(cfg_path), "--includes", "--null",
+             "--get-regexp", r"^(url|http)\."],
+            capture_output=True,
+            env=cfg_env,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return remote, environment
+    if res.returncode != 0:
+        return remote, environment
+
+    url_endpoints = []
+    tokens = {}
+    for entry in res.stdout.split(b"\0"):
+        if b"\n" not in entry:
+            continue
+        raw_key, _, raw_val = entry.partition(b"\n")
+        key = raw_key.decode("utf-8", errors="replace")
+        val = raw_val.decode("utf-8", errors="replace").strip()
+        if key.startswith("url.") and key.endswith(".insteadof"):
+            sub = key[len("url."):-len(".insteadof")]
+            parsed = _parse_bubble_proxy_url(sub, expected_path="/git/")
+            if parsed is not None and val == "https://github.com/" and parsed[2] not in url_endpoints:
+                url_endpoints.append(parsed[2])
+        elif key.startswith("http.") and key.endswith(".extraheader"):
+            sub = key[len("http."):-len(".extraheader")]
+            parsed = _parse_bubble_proxy_url(sub, expected_path="/")
+            if parsed is None:
+                continue
+            hdr_name, sep, hdr_val = val.partition(":")
+            if sep == ":" and hdr_name.strip().lower() == "x-bubble-token":
+                tok = hdr_val.strip()
+                if 0 < len(tok) <= 4096 and all(33 <= ord(c) <= 126 for c in tok):
+                    tokens[parsed[2]] = tok
+
+    selected = next((ep for ep in url_endpoints if ep in tokens), None)
+    if selected is None:
+        return remote, environment
+
+    proxy_origin = f"http://{selected}/"
+    proxied_remote = f"http://{selected}/git/" + remote[len("https://github.com/"):]
+    git_env = repository_diff._git_env()
+    git_env.update(
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_ATTR_NOSYSTEM="1",
+        GIT_NO_LAZY_FETCH="1",
+    )
+    settings = [
+        ("credential.helper", ""),
+        ("core.hooksPath", "/dev/null"),
+        ("core.attributesFile", "/dev/null"),
+        ("core.fsmonitor", "false"),
+        ("http.followRedirects", "false"),
+        ("fetch.fsckObjects", "true"),
+        ("protocol.allow", "never"),
+        ("protocol.http.allow", "always"),
+        (f"http.{proxy_origin}.extraheader", f"X-Bubble-Token: {tokens[selected]}"),
+    ]
+    git_env["GIT_CONFIG_COUNT"] = str(len(settings))
+    for index, (k, v) in enumerate(settings):
+        git_env[f"GIT_CONFIG_KEY_{index}"] = k
+        git_env[f"GIT_CONFIG_VALUE_{index}"] = v
+    return proxied_remote, git_env
+
+
 def _prepare_review_source(source, remote, head, merge_base, work):
     partial = work / "diff.txt.partial"
     cache = CACHE_DIR / 'git' / source.cache_key
+    fetch_remote, fetch_env = _bubble_git_transport(remote, source.git_environment())
     try:
         with partial.open('wb') as out:
-            paths = repository_diff.git_diff(remote, merge_base, head,
+            paths = repository_diff.git_diff(fetch_remote, merge_base, head,
                                             diff_out=out, limit=None, fetch_limit=None,
                                             source_dir=work / 'code',
                                             cache_dir=cache,
-                                            environment=source.git_environment())
+                                            environment=fetch_env)
         os.replace(partial, work / 'diff.txt')
         repository_diff.write_paths(work / 'paths.z', paths)
         print(f"Prepared source and diff: {merge_base[:12]}..{head[:12]}", file=sys.stderr)
