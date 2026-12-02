@@ -645,6 +645,24 @@ def _sum_usage(total, usage):
     return out
 
 
+# Where Claude Code reads an organization's managed MCP configuration, per platform.
+_MANAGED_MCP_DIRS = {"darwin": "/Library/Application Support/ClaudeCode", "win32": r"C:\Program Files\ClaudeCode"}
+
+
+def _managed_mcp_config():
+    path = os.path.join(_MANAGED_MCP_DIRS.get(sys.platform, "/etc/claude-code"), "managed-mcp.json")
+    return path if os.path.exists(path) else None
+
+
+def _strict_mcp_args():
+    managed = _managed_mcp_config()
+    if managed:
+        print(f"claude: {managed} is present, so reviewer MCP servers are left to that managed policy "
+              "(Claude Code refuses --strict-mcp-config beside it)", file=sys.stderr)
+        return []
+    return ["--strict-mcp-config"]
+
+
 def run_claude(prompt, cwd, model, env):
     """One Claude rubric review. With the two-turn transport, a session whose only reply is the
     acknowledgement never received or never answered the rubric: the CLI dropped the second turn,
@@ -726,6 +744,16 @@ def _run_claude_once(prompt, cwd, model, env, transport):
             # leaves Write and Edit in the set.
             "--tools", *_REVIEW_TOOLS,
             "--allowedTools", *_REVIEW_TOOLS,
+            # No MCP servers at all. --tools governs only the built-in set: on a subscription host
+            # Claude Code otherwise connects the account's claude.ai connectors (Gmail, Drive,
+            # Calendar, ...) into the reviewer session and lists their tools and instructions to
+            # the model. Their calls are denied by permission today, but the review's "nothing that
+            # reaches the network" property must not rest on a permission default, and the listing
+            # costs about 3,800 input tokens per rubric. With no --mcp-config, strict mode loads none.
+            # Claude Code refuses the flag when an organization's managed-mcp.json is present; that
+            # file then has exclusive control of MCP (connectors are not loaded beside it), so leave
+            # the flag out there rather than fail every Claude review on that host.
+            *_strict_mcp_args(),
             "--input-format", "stream-json"],
            cwd=cwd, env=_claude_cache_env(env), stdin_text=claude_input(prompt, transport))
     out = {"returncode": r.returncode, "raw_stderr": r.stderr[-3000:]}
