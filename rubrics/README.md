@@ -61,3 +61,6 @@ form of the description's report markers (`runner/roadmap_reports.py`), read afr
 since neither the worker that writes a marker nor the job board that harvests it refuses a
 malformed one. Whether the anchor occurs in the roadmap is left to the board, which checks it
 against the roadmap's current main when it harvests the merged PR.
+An author whose workspace cannot edit the description may instead post the report on the
+library's `roadmap-reports` collecting issue, which the board also reads, and link it in a reply;
+the block still reports on the description only.

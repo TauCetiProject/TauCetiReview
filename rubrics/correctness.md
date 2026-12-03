@@ -37,12 +37,15 @@ When a PR departs from its roadmap target because the roadmap's statement (READM
 and the PR's statement the right correction, not a convenient weakening. Where the runner's
 phased-in block names `roadmap-report`, such a PR must carry a roadmap report (a
 `### Roadmap report` section saying what is wrong, why, and the correction, and a
-`tauceti-roadmap-report:v1` marker) so the correction reaches the roadmap's authors. The runner
-checks the markers' fields and gives the result in that block. `request_changes` for a departure
-with no marker, for each problem the block lists (asking for its fix), and for a report whose
-claim is false or unsupported (the statement holds as written, or the quoted roadmap text does
-not say that), which you judge. A description edit starts no new review: ask the author to reply
-on your thread after it.
+`tauceti-roadmap-report:v1` marker), which is how the correction reaches the roadmap's authors.
+The runner checks the description's markers and gives the result in that block.
+`request_changes` for a departure with no marker, for each problem the block lists (asking for
+its fix), and for a report whose claim is false or unsupported (the statement holds as written,
+or the quoted roadmap text does not say that), which you judge. A description edit starts no new
+review: ask the author to reply on your thread after it. A reply that both says its workspace
+cannot edit the description and links the comment where it posted the report on the library's
+`roadmap-reports` collecting issue excuses the description's marker, not the claim; a report
+only pasted into a reply never reaches the roadmap's authors and excuses nothing.
 
 ## Missing prerequisites
 
