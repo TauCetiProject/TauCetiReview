@@ -40,6 +40,7 @@ jobs:
       - run: python tests/test_source_preparation.py
       - run: python tests/test_source_cache.py
       - run: python tests/test_diff_context.py
+      - run: python tests/test_quality_pass_comments.py
       - run: python tests/test_admission_policy.py
       - run: python tests/test_phased_rubrics.py
       - run: python tests/test_sweep.py
@@ -49,6 +50,7 @@ jobs:
       - run: python tests/test_eligibility.py
       - run: python tests/test_codex_fallback.py
       - run: python tests/test_reviewer_env.py
+      - run: python tests/test_agy.py
       - run: python tests/test_kiro.py
       - run: python tests/test_attempt_diagnostics.py
       - run: python tests/test_provider_down.py

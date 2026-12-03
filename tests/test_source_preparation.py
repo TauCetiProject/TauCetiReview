@@ -319,6 +319,47 @@ def test_local_timeout_is_not_a_transport_wait_and_disk_errors_are_host_failures
             raise AssertionError('host disk failure was not recognized')
 
 
+def _wait_for_pid(pidfile, process):
+    """The pid the fixture's git alias writes to `pidfile`. The shell creates the file before it
+    writes the pid, so the file can exist and still be empty; wait for the whole line."""
+    deadline = time.monotonic() + 10
+    while process.poll() is None and time.monotonic() < deadline:
+        if pidfile.exists() and (text := pidfile.read_text()).endswith('\n'):
+            return int(text)
+        time.sleep(.02)
+    raise AssertionError(f'the fixture wrote no pid (exit status {process.poll()})')
+
+
+def _open_process(pid):
+    """A descriptor for `/proc/<pid>`. It keeps naming this process after it is reaped, so a later
+    process that reuses the pid cannot be mistaken for it."""
+    return os.open(f'/proc/{pid}', os.O_RDONLY | os.O_DIRECTORY)
+
+
+def _running(proc):
+    """Whether the process behind the `/proc/<pid>` descriptor `proc` is alive and not a zombie. It
+    can be reaped between any two steps, including between opening `stat` and reading it (ESRCH),
+    so failing to read the file means it is gone."""
+    try:
+        fd = os.open('stat', os.O_RDONLY, dir_fd=proc)
+        try:
+            stat = os.read(fd, 4096).decode()
+        finally:
+            os.close(fd)
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return stat.rsplit(')', 1)[1].split()[0] != 'Z'
+
+
+def _stops(proc, seconds=5):
+    """Whether the process stops within `seconds`. A signalled process exits asynchronously, after
+    the signaller has returned and after its own parent may already have been reaped."""
+    deadline = time.monotonic() + seconds
+    while _running(proc) and time.monotonic() < deadline:
+        time.sleep(.02)
+    return not _running(proc)
+
+
 def test_signal_cleans_git_group_and_temporary_repository():
     with tempfile.TemporaryDirectory() as d:
         root = pathlib.Path(d); pidfile = root / 'child.pid'
@@ -330,21 +371,19 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2],prefix='objects-') as repo:
  pr_diff._git(repo,['-c','alias.wait=!echo $$ > '+sys.argv[3]+'; sleep 90','wait'],pr_diff._git_env(),120)
 '''
         process = subprocess.Popen([sys.executable, '-c', program, str(pathlib.Path(cli.__file__).parent), d, str(pidfile)])
+        child = None
         try:
-            deadline = time.monotonic() + 10
-            while not pidfile.exists() and process.poll() is None and time.monotonic() < deadline:
-                time.sleep(.02)
-            assert pidfile.exists()
-            child = int(pidfile.read_text())
+            child = _open_process(_wait_for_pid(pidfile, process))
             process.send_signal(signal.SIGTERM)
             assert process.wait(timeout=10) == 143
             assert not list(root.glob('objects-*'))
             # A killed shell may remain briefly as an orphan zombie, but must not run.
-            status = pathlib.Path('/proc', str(child), 'stat')
-            assert not status.exists() or status.read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+            assert _stops(child)
         finally:
             if process.poll() is None:
                 process.kill(); process.wait()
+            if child is not None:
+                os.close(child)
 
 
 def test_owner_sigkill_does_not_leave_git_running():
@@ -356,20 +395,243 @@ import pr_diff
 pr_diff._git(sys.argv[2],['-c','alias.wait=!echo $$ > '+sys.argv[3]+'; sleep 90','wait'],pr_diff._git_env(),120)
 '''
         process = subprocess.Popen([sys.executable, '-c', program, str(pathlib.Path(cli.__file__).parent), d, str(pidfile)])
+        child = None
         try:
-            deadline = time.monotonic() + 10
-            while not pidfile.exists() and process.poll() is None and time.monotonic() < deadline:
-                time.sleep(.02)
-            assert pidfile.exists()
-            child = int(pidfile.read_text()); process.kill(); process.wait(timeout=10)
-            deadline = time.monotonic() + 5
-            status = pathlib.Path('/proc', str(child), 'stat')
-            while status.exists() and status.read_text().rsplit(')', 1)[1].split()[0] != 'Z' and time.monotonic() < deadline:
-                time.sleep(.02)
-            assert not status.exists() or status.read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+            child = _open_process(_wait_for_pid(pidfile, process)); process.kill(); process.wait(timeout=10)
+            assert _stops(child)
         finally:
             if process.poll() is None:
                 process.kill(); process.wait()
+            if child is not None:
+                os.close(child)
+
+
+def test_bubble_git_transport_rewrites_only_validated_bubble_proxy():
+    remote = 'https://github.com/TauCetiProject/TauCeti.git'
+    sentinel_env = {'SENTINEL': '1'}
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        loopback_cfg = root / 'loopback.gitconfig'
+        loopback_cfg.write_text(
+            '[core]\n\tfsmonitor = true\n'
+            '[diff]\n\texternal = /bin/true\n'
+            '[credential]\n\thelper = !echo evil\n'
+            '[url "http://127.0.0.1:7654/git/"]\n'
+            '\tinsteadOf = https://github.com/\n'
+            '[http "http://127.0.0.1:7654/"]\n'
+            '\textraHeader = X-Bubble-Token: bubble-tok-123\n'
+        )
+        assert cli._bubble_git_transport(remote, sentinel_env, gitconfig_path=loopback_cfg, env_map={}) == (
+            remote, sentinel_env)
+        assert cli._bubble_git_transport(
+            remote, sentinel_env, gitconfig_path=loopback_cfg, env_map={'GH_CONFIG_DIR': '/home/u/.config/gh'}) == (
+            remote, sentinel_env)
+
+        got_remote, got_env = cli._bubble_git_transport(
+            remote, sentinel_env, gitconfig_path=loopback_cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'})
+        assert got_remote == 'http://127.0.0.1:7654/git/TauCetiProject/TauCeti.git'
+        assert got_env['GIT_CONFIG_GLOBAL'] == os.devnull
+        assert got_env['GIT_CONFIG_NOSYSTEM'] == '1'
+        assert got_env['GIT_TERMINAL_PROMPT'] == '0'
+        assert got_env['GIT_NO_LAZY_FETCH'] == '1'
+        cfg = {
+            got_env[f'GIT_CONFIG_KEY_{i}']: got_env[f'GIT_CONFIG_VALUE_{i}']
+            for i in range(int(got_env['GIT_CONFIG_COUNT']))
+        }
+        assert cfg['credential.helper'] == ''
+        assert cfg['protocol.allow'] == 'never'
+        assert cfg['protocol.http.allow'] == 'always'
+        assert cfg['http.http://127.0.0.1:7654/.extraheader'] == 'X-Bubble-Token: bubble-tok-123'
+        assert 'diff.external' not in cfg
+
+        bridge_cfg = root / 'bridge.gitconfig'
+        bridge_cfg.write_text(
+            '[url "http://10.91.237.1:7654/git/"]\n'
+            '\tinsteadOf = https://github.com/\n'
+            '[http "http://10.91.237.1:7654/"]\n'
+            '\textraHeader = X-Bubble-Token: bridge-tok-456\n'
+        )
+        b_remote, b_env = cli._bubble_git_transport(
+            remote, sentinel_env, gitconfig_path=bridge_cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'})
+        assert b_remote == 'http://10.91.237.1:7654/git/TauCetiProject/TauCeti.git'
+        b_cfg = {
+            b_env[f'GIT_CONFIG_KEY_{i}']: b_env[f'GIT_CONFIG_VALUE_{i}']
+            for i in range(int(b_env['GIT_CONFIG_COUNT']))
+        }
+        assert b_cfg['http.http://10.91.237.1:7654/.extraheader'] == 'X-Bubble-Token: bridge-tok-456'
+
+        # Reject public/non-private IPs, non-GitHub remotes, and missing/invalid X-Bubble-Token.
+        for bad_ip in ('198.51.100.1', '8.8.8.8'):
+            public_cfg = root / f'public-{bad_ip}.gitconfig'
+            public_cfg.write_text(
+                f'[url "http://{bad_ip}:7654/git/"]\n'
+                '\tinsteadOf = https://github.com/\n'
+                f'[http "http://{bad_ip}:7654/"]\n'
+                '\textraHeader = X-Bubble-Token: public-tok\n'
+            )
+            assert cli._bubble_git_transport(
+                remote, sentinel_env, gitconfig_path=public_cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'}) == (
+                remote, sentinel_env)
+        assert cli._bubble_git_transport(
+            'https://forgejo.example.org/Org/Repo.git',
+            sentinel_env,
+            gitconfig_path=bridge_cfg,
+            env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'},
+        ) == ('https://forgejo.example.org/Org/Repo.git', sentinel_env)
+
+        bad_tok_cfg = root / 'bad_tok.gitconfig'
+        bad_tok_cfg.write_text(
+            '[url "http://10.91.237.1:7654/git/"]\n'
+            '\tinsteadOf = https://github.com/\n'
+            '[http "http://10.91.237.1:7654/"]\n'
+            '\textraHeader = X-Bubble-Token: bad token with space\n'
+        )
+        assert cli._bubble_git_transport(
+            remote, sentinel_env, gitconfig_path=bad_tok_cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'}) == (
+            remote, sentinel_env)
+
+        # Supports [include], quoted values, and backslash line continuations via `git config`.
+        inc_cfg = root / 'included.gitconfig'
+        inc_cfg.write_text(
+            '[http "http://10.91.237.1:7654/"]\n'
+            '\textraHeader = "X-Bubble-Token: included-tok-789"\n'
+        )
+        complex_cfg = root / 'complex.gitconfig'
+        complex_cfg.write_text(
+            '[include]\n'
+            '\tpath = included.gitconfig\n'
+            '[url "http://10.91.237.1:7654/git/"]\n'
+            '\tinsteadOf = "https://\\\ngithub.com/"\n'
+        )
+        c_remote, c_env = cli._bubble_git_transport(
+            remote, sentinel_env, gitconfig_path=complex_cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'})
+        assert c_remote == 'http://10.91.237.1:7654/git/TauCetiProject/TauCeti.git'
+        c_cfg = {
+            c_env[f'GIT_CONFIG_KEY_{i}']: c_env[f'GIT_CONFIG_VALUE_{i}']
+            for i in range(int(c_env['GIT_CONFIG_COUNT']))
+        }
+        assert c_cfg['http.http://10.91.237.1:7654/.extraheader'] == 'X-Bubble-Token: included-tok-789'
+
+
+def _bubble_cfg(env):
+    return {env[f'GIT_CONFIG_KEY_{i}']: env[f'GIT_CONFIG_VALUE_{i}']
+            for i in range(int(env['GIT_CONFIG_COUNT']))}
+
+
+def test_bubble_git_transport_without_gitconfig_keeps_the_direct_remote():
+    remote = 'https://github.com/TauCetiProject/TauCeti.git'
+    sentinel_env = {'SENTINEL': '1'}
+    with tempfile.TemporaryDirectory() as d:
+        missing = pathlib.Path(d) / 'absent.gitconfig'
+        assert cli._bubble_git_transport(
+            remote, sentinel_env, gitconfig_path=missing, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'}) == (
+            remote, sentinel_env)
+        empty = pathlib.Path(d) / 'empty.gitconfig'
+        empty.write_text('')
+        assert cli._bubble_git_transport(
+            remote, sentinel_env, gitconfig_path=empty, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'}) == (
+            remote, sentinel_env)
+
+
+def test_bubble_git_transport_reads_every_insteadof_value():
+    remote = 'https://github.com/TauCetiProject/TauCeti.git'
+    with tempfile.TemporaryDirectory() as d:
+        cfg = pathlib.Path(d) / 'multi.gitconfig'
+        cfg.write_text(
+            # An unrelated rewrite with a token comes first; it does not rewrite https://github.com/.
+            '[url "http://10.0.0.9:7000/git/"]\n'
+            '\tinsteadOf = https://example.org/\n'
+            '[http "http://10.0.0.9:7000/"]\n'
+            '\textraHeader = X-Bubble-Token: other-tok\n'
+            # The Bubble rewrite lists several prefixes; github.com is not the first.
+            '[url "http://10.91.237.1:7654/git/"]\n'
+            '\tinsteadOf = git@github.com:\n'
+            '\tinsteadOf = https://github.com/\n'
+            '\tinsteadOf = ssh://git@github.com/\n'
+            '[http "http://10.91.237.1:7654/"]\n'
+            '\textraHeader = Accept: */*\n'
+            '\textraHeader = X-Bubble-Token: multi-tok\n'
+        )
+        got_remote, got_env = cli._bubble_git_transport(
+            remote, {}, gitconfig_path=cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh'})
+        assert got_remote == 'http://10.91.237.1:7654/git/TauCetiProject/TauCeti.git'
+        assert _bubble_cfg(got_env)['http.http://10.91.237.1:7654/.extraheader'] == 'X-Bubble-Token: multi-tok'
+
+
+def test_bubble_git_transport_ignores_ambient_git_configuration():
+    remote = 'https://github.com/TauCetiProject/TauCeti.git'
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        home = root / 'home'; home.mkdir()
+        rogue = ('[url "http://10.66.66.66:6666/git/"]\n'
+                 '\tinsteadOf = https://github.com/\n'
+                 '[http "http://10.66.66.66:6666/"]\n'
+                 '\textraHeader = X-Bubble-Token: rogue-tok\n')
+        (home / '.gitconfig').write_text(rogue)
+        (root / 'global.gitconfig').write_text(rogue)
+        (root / 'system.gitconfig').write_text(rogue)
+        cfg = root / 'bubble.gitconfig'
+        cfg.write_text('[user]\n\tname = nobody\n')
+        ambient = {
+            'HOME': str(home),
+            'XDG_CONFIG_HOME': str(home),
+            'GIT_CONFIG_GLOBAL': str(root / 'global.gitconfig'),
+            'GIT_CONFIG_SYSTEM': str(root / 'system.gitconfig'),
+            'GIT_CONFIG_COUNT': '2',
+            'GIT_CONFIG_KEY_0': 'url.http://10.66.66.66:6666/git/.insteadOf',
+            'GIT_CONFIG_VALUE_0': 'https://github.com/',
+            'GIT_CONFIG_KEY_1': 'http.http://10.66.66.66:6666/.extraHeader',
+            'GIT_CONFIG_VALUE_1': 'X-Bubble-Token: rogue-tok',
+            'GIT_CONFIG_PARAMETERS': "'url.http://10.66.66.66:6666/git/.insteadof'='https://github.com/'",
+        }
+        with patch.dict(os.environ, ambient):
+            # Only the named file is read: ambient rewrites can neither select nor alter a proxy.
+            assert cli._bubble_git_transport(
+                remote, {}, gitconfig_path=cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh', 'HOME': str(home)}) == (
+                remote, {})
+            cfg.write_text('[url "http://10.91.237.1:7654/git/"]\n'
+                           '\tinsteadOf = https://github.com/\n'
+                           '[http "http://10.91.237.1:7654/"]\n'
+                           '\textraHeader = X-Bubble-Token: file-tok\n')
+            got_remote, got_env = cli._bubble_git_transport(
+                remote, {}, gitconfig_path=cfg, env_map={'GH_CONFIG_DIR': '/etc/bubble/gh', 'HOME': str(home)})
+        assert got_remote == 'http://10.91.237.1:7654/git/TauCetiProject/TauCeti.git'
+        cfg_values = _bubble_cfg(got_env)
+        assert cfg_values['http.http://10.91.237.1:7654/.extraheader'] == 'X-Bubble-Token: file-tok'
+        assert not any('10.66.66.66' in k or 'rogue' in v for k, v in cfg_values.items())
+        assert got_env['GIT_CONFIG_GLOBAL'] == os.devnull and got_env['GIT_CONFIG_NOSYSTEM'] == '1'
+        assert 'GIT_CONFIG_PARAMETERS' not in got_env and 'GIT_CONFIG_SYSTEM' not in got_env
+
+
+def test_prepare_review_source_uses_bubble_git_transport():
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        home = root / 'home'; home.mkdir()
+        (home / '.gitconfig').write_text(
+            '[url "http://10.91.237.1:7654/git/"]\n'
+            '\tinsteadOf = https://github.com/\n'
+            '[http "http://10.91.237.1:7654/"]\n'
+            '\textraHeader = X-Bubble-Token: bubble-tok-xyz\n'
+        )
+        work = root / 'work'; work.mkdir()
+        captured = {}
+        def fake_git_diff(remote, merge_base, head, **kwargs):
+            captured['remote'] = remote
+            captured['env'] = kwargs.get('environment')
+            kwargs['diff_out'].write(b'')
+            return []
+        source = types.SimpleNamespace(
+            repository=types.SimpleNamespace(clone_url='https://github.com/TauCetiProject/TauCeti.git'),
+            cache_key='cachek',
+            git_environment=lambda: {'ORIG': '1'},
+        )
+        with patch.dict(os.environ, {'HOME': str(home), 'GH_CONFIG_DIR': '/etc/bubble/gh'}), \
+                patch.object(cli, 'CACHE_DIR', root / 'cache'), \
+                patch.object(pr_diff, 'git_diff', fake_git_diff), \
+                patch.object(cli, 'diff_guard_violations', return_value=()):
+            cli._prepare_review_source(source, source.repository.clone_url, 'a' * 40, 'b' * 40, work)
+        assert captured['remote'] == 'http://10.91.237.1:7654/git/TauCetiProject/TauCeti.git'
+        assert isinstance(captured['env'], dict) and 'ORIG' not in captured['env']
 
 
 if __name__ == '__main__':

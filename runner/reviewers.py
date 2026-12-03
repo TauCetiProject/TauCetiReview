@@ -2,8 +2,8 @@
 
 Run as a script (runner/ on sys.path), so imports are flat siblings, not package-relative."""
 
-import functools, json, math, os, pathlib, re, secrets, shutil, sqlite3, subprocess, sys, tempfile, time
-from contextlib import closing
+import functools, json, math, os, pathlib, re, secrets, shlex, shutil, sqlite3, subprocess, sys, tempfile, time
+from contextlib import closing, contextmanager
 from urllib.parse import quote
 
 if __package__:
@@ -108,11 +108,51 @@ def _copy_kiro_auth_db(src, dst):
         raise
 
 
+def _agy_source_home():
+    """Return the operator's real Antigravity HOME, before worker home isolation."""
+    configured = (os.environ.get("TAUCETI_AGY_HOME") or "").strip()
+    return pathlib.Path(configured) if configured else pathlib.Path(os.path.expanduser("~"))
+
+
+def _agy_auth_dir(home=None):
+    return (pathlib.Path(home) if home is not None else _agy_source_home()) / ".gemini" / "antigravity-cli"
+
+
+_AGY_AUTH_FILES = (
+    "antigravity-oauth-token",
+    "installation_id",
+    "jetski_state.pbtxt",
+)
+# Never copied: jetbox_summaries_proto.pb (the operator's conversation-summary store)
+# and conversations/ hold personal session history, not login state.
+
+
+def _copy_agy_auth(src_dir, dst_dir):
+    """Snapshot minimal Antigravity CLI login state into the isolated reviewer HOME."""
+    src_dir, dst_dir = pathlib.Path(src_dir), pathlib.Path(dst_dir)
+    dst_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    for name in _AGY_AUTH_FILES:
+        src = src_dir / name
+        if src.is_file():
+            dst = dst_dir / name
+            shutil.copyfile(src, dst)
+            dst.chmod(0o600)
+
+
 def exact_kiro_model(model):
     """Return a non-Auto Kiro model id or reject the dispatch."""
     model = (model or "").strip()
     if not model or model.lower().startswith("auto"):
         raise ValueError(f"Kiro needs an exact model id, not the Auto router: {model!r}")
+    reject_retired_opus(model)
+    return model
+
+
+def exact_agy_model(model):
+    """Return a non-Auto Antigravity model id or reject the dispatch."""
+    model = (model or "").strip()
+    if not model or model.lower().startswith("auto"):
+        raise ValueError(f"Antigravity needs an exact model id, not Auto: {model!r}")
     reject_retired_opus(model)
     return model
 
@@ -242,6 +282,29 @@ def reviewer_env(provider, keys, subscription=False):
             src = _kiro_auth_db()
             if src.exists():
                 _copy_kiro_auth_db(src, _kiro_data_dir(home) / "data.sqlite3")
+    elif provider == "agy":
+        # Antigravity is subscription-backed (explicit-only). Copy only its minimal login
+        # state into the throwaway HOME so no personal GEMINI.md / AGENTS.md / skills / plugins
+        # or conversations leak into the review, failing closed if no file-based login exists.
+        if subscription:
+            src_dir = _agy_auth_dir()
+            if (src_dir / "antigravity-oauth-token").is_file() or (src_dir / "jetski_state.pbtxt").is_file():
+                _copy_agy_auth(src_dir, _agy_auth_dir(home))
+            else:
+                cleanup_rev_home(home)
+                raise ValueError(
+                    f"no file-based Antigravity login found under {src_dir} "
+                    "(sign in with `agy` or set $TAUCETI_AGY_HOME)"
+                )
+        if _agy_disable_inner_sandbox():
+            env["TAUCETI_AGY_DISABLE_INNER_SANDBOX"] = "1"
+            proxy_url = _agy_oauth_proxy_url()
+            if proxy_url:
+                env["HTTPS_PROXY"] = proxy_url
+                env["NO_PROXY"] = _AGY_OAUTH_NO_PROXY
+                ca_file = _agy_oauth_ca_file()
+                if ca_file:
+                    env["SSL_CERT_FILE"] = ca_file
     elif provider in OPENROUTER_MODELS:
         # OpenRouter via pi: there is no subscription/OAuth concept — it is always an API
         # key, in both auth modes. The clean HOME carries ONLY this key, so a prompt-injected
@@ -645,6 +708,24 @@ def _sum_usage(total, usage):
     return out
 
 
+# Where Claude Code reads an organization's managed MCP configuration, per platform.
+_MANAGED_MCP_DIRS = {"darwin": "/Library/Application Support/ClaudeCode", "win32": r"C:\Program Files\ClaudeCode"}
+
+
+def _managed_mcp_config():
+    path = os.path.join(_MANAGED_MCP_DIRS.get(sys.platform, "/etc/claude-code"), "managed-mcp.json")
+    return path if os.path.exists(path) else None
+
+
+def _strict_mcp_args():
+    managed = _managed_mcp_config()
+    if managed:
+        print(f"claude: {managed} is present, so reviewer MCP servers are left to that managed policy "
+              "(Claude Code refuses --strict-mcp-config beside it)", file=sys.stderr)
+        return []
+    return ["--strict-mcp-config"]
+
+
 def run_claude(prompt, cwd, model, env):
     """One Claude rubric review. With the two-turn transport, a session whose only reply is the
     acknowledgement never received or never answered the rubric: the CLI dropped the second turn,
@@ -726,6 +807,16 @@ def _run_claude_once(prompt, cwd, model, env, transport):
             # leaves Write and Edit in the set.
             "--tools", *_REVIEW_TOOLS,
             "--allowedTools", *_REVIEW_TOOLS,
+            # No MCP servers at all. --tools governs only the built-in set: on a subscription host
+            # Claude Code otherwise connects the account's claude.ai connectors (Gmail, Drive,
+            # Calendar, ...) into the reviewer session and lists their tools and instructions to
+            # the model. Their calls are denied by permission today, but the review's "nothing that
+            # reaches the network" property must not rest on a permission default, and the listing
+            # costs about 3,800 input tokens per rubric. With no --mcp-config, strict mode loads none.
+            # Claude Code refuses the flag when an organization's managed-mcp.json is present; that
+            # file then has exclusive control of MCP (connectors are not loaded beside it), so leave
+            # the flag out there rather than fail every Claude review on that host.
+            *_strict_mcp_args(),
             "--input-format", "stream-json"],
            cwd=cwd, env=_claude_cache_env(env), stdin_text=claude_input(prompt, transport))
     out = {"returncode": r.returncode, "raw_stderr": r.stderr[-3000:]}
@@ -920,6 +1011,334 @@ def run_codex(prompt, cwd, model, env):
         out["cost_estimated"] = True
         if inherited is not None:
             out["price_inherited"] = inherited
+    return out
+
+
+_AGY_TRACE_TOOLS = frozenset({"read_file", "run_command"})
+
+_AGY_REVIEW_AGENT_MD = """---
+name: tauceti-reviewer
+description: Read-only Tau Ceti code reviewer.
+mainAgent: true
+subagent: false
+tools:
+  - read_file
+  - run_command
+---
+
+You are conducting a strictly read-only code review in the current workspace.
+Inspect files with `read_file` and read-only commands via `run_command` (for example
+`rg`, `ls`, `find`, `head`, `tail`, `wc`, `cat`). Never attempt writes, network
+requests, or paths outside the workspace.
+"""
+
+_AGY_REVIEW_SETTINGS = {
+    "agentMode": "auto",
+    "toolPermission": "proceed-in-sandbox",
+    "enableTerminalSandbox": True,
+    "allowNonWorkspaceAccess": False,
+    "disableSlashCommands": True,
+    "permissions": {
+        "allow": [],
+        "deny": [
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+            "unsandboxed(*)",
+            "mcp(*)",
+        ],
+    },
+}
+
+
+_AGY_OAUTH_NO_PROXY = (
+    "daily-cloudcode-pa.googleapis.com,"
+    "cloudcode-pa.googleapis.com,"
+    "jetski-webchannel.googleapis.com,"
+    "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+)
+_AGY_OAUTH_PROXY_RE = re.compile(r"^http://127\.0\.0\.1:(\d{1,5})$")
+
+
+def _agy_oauth_proxy_url(env=None):
+    """Return validated loopback OAuth proxy URL only when running inside a container boundary."""
+    if not _agy_disable_inner_sandbox(env):
+        return None
+    src = env if env is not None else os.environ
+    raw = (src.get("TAUCETI_AGY_OAUTH_PROXY") or "").strip()
+    m = _AGY_OAUTH_PROXY_RE.match(raw)
+    if not m:
+        return None
+    port = int(m.group(1))
+    return raw if 1 <= port <= 65535 else None
+
+
+def _agy_oauth_ca_file(env=None):
+    """Return validated ephemeral OAuth CA bundle path only inside a container boundary."""
+    if not _agy_disable_inner_sandbox(env):
+        return None
+    src = env if env is not None else os.environ
+    raw = (src.get("TAUCETI_AGY_OAUTH_CA_FILE") or "").strip()
+    if not raw or "\x00" in raw or not os.path.isabs(raw):
+        return None
+    try:
+        p = pathlib.Path(raw)
+        if p.is_file():
+            return str(p)
+    except OSError:
+        return None
+    return None
+
+
+def _agy_disable_inner_sandbox(env=None):
+    """True only when explicitly launched inside an outer container boundary (e.g. Bubble Incus)."""
+    src = env if env is not None else os.environ
+    return (src.get("TAUCETI_AGY_DISABLE_INNER_SANDBOX") or "").strip() == "1"
+
+
+def _agy_review_settings(disable_inner_sandbox=False):
+    """Return session settings for Antigravity, relaxing only inner terminal sandbox inside Bubble."""
+    if not disable_inner_sandbox:
+        return _AGY_REVIEW_SETTINGS
+    return {
+        **_AGY_REVIEW_SETTINGS,
+        "toolPermission": "always-proceed",
+        "enableTerminalSandbox": False,
+        "allowNonWorkspaceAccess": False,
+        "permissions": {
+            "allow": list(_AGY_REVIEW_SETTINGS["permissions"]["allow"]),
+            "deny": [d for d in _AGY_REVIEW_SETTINGS["permissions"]["deny"] if d != "unsandboxed(*)"],
+        },
+    }
+
+
+def agy_input(prompt):
+    """Build the NDJSON user message expected by `agy --input-format stream-json`."""
+    return json.dumps({"event": "user", "message": {"role": "user", "content": str(prompt)}}) + "\n"
+
+
+def _agy_tool_trace(stream_lines, root):
+    """Parse Antigravity `stream-json` lines into `(trace, meta, result_obj, session_id)`."""
+    trace, seen_steps, counted_steps = [], {}, set()
+    result_obj, session_id = None, None
+    total = malformed = successful = denied = 0
+    for line in stream_lines:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            malformed += 1
+            continue
+        if not isinstance(ev, dict):
+            malformed += 1
+            continue
+        cid = ev.get("conversation_id")
+        if isinstance(cid, str) and cid:
+            session_id = cid
+        kind = ev.get("event")
+        if kind == "result":
+            res = ev.get("result")
+            if isinstance(res, dict):
+                result_obj = res
+                rcid = res.get("conversation_id")
+                if isinstance(rcid, str) and rcid:
+                    session_id = rcid
+            continue
+        if kind != "step_update":
+            continue
+        su = ev.get("step_update")
+        if not isinstance(su, dict) or su.get("step_type") != "tool":
+            continue
+        tool_info = su.get("tool_info")
+        if not isinstance(tool_info, dict):
+            tool_info = {}
+        name = str(su.get("tool_name") or tool_info.get("name") or "?")[:40]
+        step_idx = su.get("step_index")
+        key = step_idx if isinstance(step_idx, int) else ("anon", total)
+        entry = seen_steps.get(key)
+        if entry is None:
+            total += 1
+            target = ""
+            if name == "read_file":
+                params = tool_info.get("parameters")
+                if isinstance(params, dict):
+                    raw_path = params.get("Path") if "Path" in params else (
+                        params.get("path") if "path" in params else params.get("file_path")
+                    )
+                    target = _trace_target("Read", {"file_path": raw_path}, root)
+            entry = {"tool": name, "target": target} if target else {"tool": name}
+            if len(trace) < _MAX_TOOL_TRACE:
+                trace.append(entry)
+            seen_steps[key] = entry
+        state = str(su.get("state") or "").upper()
+        if state in ("DONE", "ERROR") and key not in counted_steps:
+            counted_steps.add(key)
+            err = tool_info.get("error")
+            ok = state == "DONE" and not err
+            entry["ok"] = ok
+            if ok and name in _AGY_TRACE_TOOLS and entry.get("target") not in (_OUTSIDE, _MISSING):
+                successful += 1
+            if not ok and isinstance(err, dict):
+                err_text = f"{err.get('type', '')} {err.get('message', '')}".lower()
+                if any(tok in err_text for tok in ("denied", "permission", "blocked", "rejected", "forbidden")):
+                    denied += 1
+    meta = {
+        "total_calls": total,
+        "successful_calls": successful,
+        "trace_truncated": total > len(trace),
+    }
+    if malformed:
+        meta["malformed_events"] = malformed
+    if denied:
+        meta["denied_calls"] = denied
+    return trace, meta, result_obj, session_id
+
+
+_AGY_WORKSPACE_CUSTOMIZATION_DIRS = (".agents", ".agent", "_agents", "_agent")
+
+
+@contextmanager
+def _stage_agy_review_guard(cwd, rev_home, *, disable_inner_sandbox=False):
+    """Stage the custom agent & hooks in throwaway HOME and the sandbox launcher in /tmp."""
+    if not rev_home:
+        raise ValueError("agy reviewer requires an isolated HOME for agent and hook staging")
+    root = pathlib.Path(cwd or ".").resolve()
+    for name in _AGY_WORKSPACE_CUSTOMIZATION_DIRS:
+        if os.path.lexists(root / name):
+            raise ValueError(f"refusing agy review in workspace with existing customization path {name!r}")
+    real_root = str(root)
+    home_root = pathlib.Path(rev_home)
+    gemini_dir = home_root / ".gemini"
+    cfg_dir = gemini_dir / "config"
+    agents_sub = cfg_dir / "agents"
+    agent_path = agents_sub / "tauceti-reviewer.md"
+    hooks_path = cfg_dir / "hooks.json"
+
+    created_dirs = []
+    # Stage guard/launcher and settings in a private /tmp dir (never <cwd> or $HOME) so `agy --sandbox`
+    # can still execute the wrapper when $HOME is hidden by the inner sandbox.
+    settings_dir = pathlib.Path(tempfile.mkdtemp(prefix="tauceti-agy-settings-"))
+    os.chmod(settings_dir, 0o700)
+    guard_path = settings_dir / "review_guard.py"
+    settings_path = settings_dir / "settings.json"
+    staged_paths = []
+    try:
+        for d in (gemini_dir, cfg_dir, agents_sub):
+            if not d.exists():
+                d.mkdir(mode=0o700, exist_ok=True)
+                created_dirs.append(d)
+        agent_path.write_text(_AGY_REVIEW_AGENT_MD, encoding="utf-8")
+        staged_paths.append(agent_path)
+        guard_src = pathlib.Path(__file__).resolve().with_name("agy_review_guard.py")
+        guard_path.write_bytes(guard_src.read_bytes())
+        guard_path.chmod(0o500)
+        # Verified empirically against `agy`: PreToolUse hooks fail closed (blocking the tool call)
+        # on timeout, non-zero exit/crash, and malformed JSON even under "always-proceed".
+        hooks_payload = {
+            "tauceti-review-guard": {
+                "PreToolUse": [
+                    {
+                        "matcher": "*",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": shlex.join([sys.executable, str(guard_path), real_root, str(guard_path)]),
+                                "timeout": 10,
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+        hooks_path.write_text(json.dumps(hooks_payload, indent=2) + "\n", encoding="utf-8")
+        staged_paths.append(hooks_path)
+        settings_path.write_text(
+            json.dumps(_agy_review_settings(disable_inner_sandbox)), encoding="utf-8"
+        )
+        yield str(settings_path)
+    finally:
+        for p in staged_paths:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for d in reversed(created_dirs):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+        shutil.rmtree(settings_dir, ignore_errors=True)
+
+
+def run_agy(prompt, cwd, model, env):
+    """Run one exact Antigravity model with read-only tools and PreToolUse kernel sandbox."""
+    model = exact_agy_model(model)
+    disable_inner_sandbox = _agy_disable_inner_sandbox(env)
+    rev_home = (env or {}).get("HOME")
+    with _stage_agy_review_guard(cwd, rev_home, disable_inner_sandbox=disable_inner_sandbox) as settings_path:
+        cmd = [
+            "agy",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--model",
+            model,
+            "--agent",
+            "tauceti-reviewer",
+            *([] if disable_inner_sandbox else ["--sandbox"]),
+            "--disable-slash-commands",
+            "--settings",
+            settings_path,
+        ]
+        r = sh(cmd, cwd=cwd, env=env, stdin_text=agy_input(prompt))
+    out = {"returncode": r.returncode, "raw_stderr": r.stderr[-3000:]}
+    trace, meta, session_id = [], {}, None
+    try:
+        trace, meta, res, session_id = _agy_tool_trace(r.stdout.splitlines(), cwd or ".")
+        if res is None:
+            raise ValueError(f"no result event in a {len(r.stdout)}-byte stream-json stream")
+        status = str(res.get("status") or "").upper()
+        is_error = status != "SUCCESS"
+        text = "" if is_error else str(res.get("response") or "")
+        raw_u = res.get("usage")
+        usage = None
+        if isinstance(raw_u, dict):
+            # agy reports cache reads beside fresh input, not inside it: in the headless docs' resumed
+            # session a turn reports input_tokens 278 with cache_read_tokens 30214. Its output_tokens
+            # already include thinking_tokens (657 output with 616 thinking for a one-sentence answer,
+            # and total_tokens is input + output), so thinking is a subset, like Codex reasoning.
+            usage = {
+                "input_tokens": int(raw_u.get("input_tokens") or 0),
+                "cache_read_input_tokens": int(raw_u.get("cache_read_tokens") or 0),
+                "output_tokens": int(raw_u.get("output_tokens") or 0),
+                "reasoning_output_tokens": int(raw_u.get("thinking_tokens") or 0),
+            }
+        out.update(
+            text=text,
+            usage=usage,
+            session_id=session_id,
+            is_error=is_error,
+            tool_trace=trace,
+            tool_trace_meta=meta,
+        )
+        if is_error:
+            err = res.get("error") or res.get("response") or f"agy status {status or 'unknown'}"
+            out["error_message"] = str(err)
+        if r.returncode != 0 or is_error or not text:
+            out["raw_stdout"] = r.stdout[-3000:]
+    except Exception as e:
+        out.update(
+            text="",
+            session_id=session_id,
+            parse_error=str(e),
+            tool_trace=trace,
+            tool_trace_meta=meta,
+            raw_stdout=r.stdout[-3000:],
+        )
     return out
 
 

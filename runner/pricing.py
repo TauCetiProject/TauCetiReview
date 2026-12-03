@@ -19,6 +19,9 @@ CODEX_FALLBACK_MODEL = "gpt-5.6-terra"
 # entitled Kiro model with --kiro-model.
 KIRO_MODEL = "gpt-5.6-sol"
 
+# Antigravity (agy) is an explicit-only subscription reviewer. Pin its default exact model id.
+AGY_MODEL = "gemini-pro-orchestrator-neon"
+
 # OpenRouter models driven through the `pi` agent (badlogic/pi-mono): a third reviewer
 # family alongside claude/codex, selectable as --providers/--reviewer deepseek|minimax.
 # Pay-per-token, so they run only when explicitly named — never auto-drawn. Add a row here
