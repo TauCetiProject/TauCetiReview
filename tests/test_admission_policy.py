@@ -213,6 +213,42 @@ class SignerTests(unittest.TestCase):
         self.assertEqual(policy.comment_author(
             policy.latest_current_scoreboard(comments, self.HEAD, {"reviewer"})[0]), "reviewer")
 
+    def test_a_board_last_edited_before_the_rule_began_counts_whoever_posted_it(self):
+        sys.path.insert(0, str(ROOT / "runner"))
+        import signers
+        signers.resolve.cache_clear()
+        rule = signers.resolve("reviewer since 2026-12-01T00:00:00Z")
+        self.assertEqual(rule, {"reviewer", "since:1796083200"} | policy.APP_SIGNERS)
+        self.assertEqual(signers.resolve("reviewer since 2026-12-01T01:00:00+01:00"), rule)
+        for updated, counts in (("2026-11-30T23:59:59Z", True), ("2026-12-01T00:59:59+01:00", True),
+                                ("2026-12-01T00:00:00Z", False), ("2026-12-02T00:00:00Z", False),
+                                ("2026-11-30T23:59:59", False), ("", False), (None, False)):
+            with self.subTest(updated=updated):
+                self.assertIs(self.decide([self.board("author", "green", updated)], rule)["merge"], counts)
+        self.assertTrue(self.decide([self.board("reviewer", "green", "2026-12-02T00:00:00Z")], rule)["merge"])
+        # Among the boards that count the newest still decides, whoever posted it.
+        comments = [self.board("reviewer", "blocking_request", "2026-11-20T00:00:00Z"),
+                    self.board("author", "green", "2026-11-21T00:00:00Z")]
+        self.assertTrue(self.decide(comments, rule)["merge"])
+        comments = [self.board("author", "green", "2026-11-21T00:00:00Z"),
+                    self.board("reviewer", "blocking_request", "2026-12-02T00:00:00Z")]
+        self.assertFalse(self.decide(comments, rule)["review_safe"])
+        with unittest.mock.patch.dict(os.environ, {
+                "TAUCETI_SCOREBOARD_SIGNERS": "@Org/team-x since 2026-12-01T00:00:00Z"}):
+            self.assertIs(signers.names_team("Other/Project"), True)
+        # Until the instant every board predates it, so no team is listed and nothing is kept.
+        with unittest.mock.patch.object(signers.time, "time", return_value=1796083199), \
+                unittest.mock.patch.object(signers.api_budget, "run") as run:
+            self.assertEqual(signers.resolve("@Org/team-x since 2026-12-01T00:00:00Z"), {policy.ANYONE})
+            self.assertEqual(signers.resolve_forgejo(None, "@Org/team-x since 2026-12-01T00:00:00Z"),
+                             {policy.ANYONE})
+        run.assert_not_called()
+        self.assertEqual(signers.resolve("reviewer since 2026-12-01T00:00:00Z"), rule)
+        for spec in ("* since 2026-12-01T00:00:00Z", "reviewer since 2026-12-01T00:00:00",
+                     "reviewer since tomorrow", "since 2026-12-01T00:00:00Z"):
+            with self.subTest(spec=spec), self.assertRaises(RuntimeError):
+                signers.resolve(spec)
+
     def test_no_signers_refuses_everything(self):
         for signers in (None, set(), "reviewer", {""}):
             with self.subTest(signers=signers):

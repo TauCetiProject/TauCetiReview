@@ -32,6 +32,13 @@ counts every account's board. Set it to `@org/team`, to a comma-separated login 
 (no team to list, so no Members permission), or to `*` to count every board
 explicitly. The two review Apps sign under every setting.
 
+A team or a login list may end in `since <instant>`, as in
+`@org/team since 2026-12-15T00:00:00Z` (ISO-8601 with its offset). The rule begins
+at that instant: a board last edited before it counts whoever posted it, so the
+reviews that stood when the rule began keep the PRs they approved, and every board
+posted or edited from then on needs a signer. Until the instant the setting changes
+no decision and lists no team, so it can reach every caller ahead of time.
+
 Grant and accept the permission (One-time settings, below) before a caller picks up
 a revision that requests it: a token request naming a permission the installation
 lacks is refused, so neither workflow gets as far as the gate. The signer set is

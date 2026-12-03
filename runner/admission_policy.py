@@ -5,6 +5,7 @@ Callers supply the trusted project configuration and fresh, head-bound source ev
 """
 import json
 import re
+from datetime import datetime
 
 
 SCOREBOARD_MARKER = "<!--tauceti-scoreboard-->"
@@ -13,6 +14,9 @@ SCOREBOARD_MARKER = "<!--tauceti-scoreboard-->"
 APP_SIGNERS = frozenset({"tauceti-review-bot[bot]", "tauceti-review-poster[bot]"})
 # As a member of `signers`, counts every account's board. No login can be `*`.
 ANYONE = "*"
+# As a member of `signers`, `since:<epoch seconds>` counts every account's board last edited
+# before that instant: the boards that stood when the signers rule began. No login has a colon.
+SINCE = "since:"
 META_RE = re.compile(r"<!--tauceti-meta:v1 (.*?)-->", re.S)
 REBASE_MARKER_RE = re.compile(r"^<!--tauceti-rebase:v1 ([0-9a-f]{40})-->$", re.M)
 STALLED_MARKER_RE = re.compile(r"^<!--tauceti-merge-stalled:v1 ([0-9a-f]{40})-->$", re.M)
@@ -155,8 +159,33 @@ def signer_set(signers):
     return out or None
 
 
+def instant(text):
+    """Epoch seconds of an ISO-8601 timestamp that names its offset; None for anything else."""
+    try:
+        at = datetime.fromisoformat(text.strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return at.timestamp() if at.tzinfo is not None else None
+
+
+def signed(comment, signers):
+    """Does `signers`, a signer_set, count this comment's board?
+
+    A signer's board counts. Under a `since:` entry so does any board whose `updated_at` is
+    before that instant: the forge moves that clock on every edit, so such a board reads as it
+    did before the rule began, and it still binds only the head and merge base it names. A
+    comment without a readable `updated_at` is not one of them."""
+    if ANYONE in signers or comment_author(comment) in signers:
+        return True
+    starts = [int(s[len(SINCE):]) for s in signers if s.startswith(SINCE) and s[len(SINCE):].isdigit()]
+    if not starts:
+        return False
+    edited = instant(comment.get("updated_at"))
+    return edited is not None and edited < max(starts)
+
+
 def current_scoreboards(comments, head_sha, signers):
-    """Valid scoreboard comments for this exact head posted by one of `signers` (see signers.py).
+    """Valid scoreboard comments for this exact head that `signers` counts (see signers.py).
     A board from anyone else is ignored, so it can neither approve nor supersede a signed one."""
     signers = signer_set(signers)
     if signers is None:
@@ -166,7 +195,7 @@ def current_scoreboards(comments, head_sha, signers):
         body = comment.get("body") or ""
         if SCOREBOARD_MARKER not in body:
             continue
-        if ANYONE not in signers and comment_author(comment) not in signers:
+        if not signed(comment, signers):
             continue
         meta = parse_meta(body)
         if meta and meta.get("head_sha") == head_sha:

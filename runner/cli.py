@@ -47,12 +47,12 @@ try:
     from . import pr_diff as repository_diff
     from . import quality_pass_comments, source_cache, source_tree, publication
     from . import signers as scoreboard_signers
-    from .admission_policy import ANYONE, comment_author, comment_id, with_phased_rubrics
+    from .admission_policy import ANYONE, comment_id, signed, with_phased_rubrics
 except ImportError:
     import pr_diff as repository_diff
     import quality_pass_comments, source_cache, source_tree, publication
     import signers as scoreboard_signers
-    from admission_policy import ANYONE, comment_author, comment_id, with_phased_rubrics
+    from admission_policy import ANYONE, comment_id, signed, with_phased_rubrics
 
 # review.py's abort status when the provider itself is unusable. Duplicated rather than imported:
 # this CLI drives the engine as a subprocess and never imports it (the engine's modules use flat
@@ -722,7 +722,7 @@ def prior_board_signers(repo):
 
 
 def latest_scoreboard(comments, signers=frozenset({ANYONE})):
-    """The newest completed scoreboard on the PR posted by one of `signers`, at any head, as
+    """The newest completed scoreboard on the PR that `signers` counts, at any head, as
     {comment_id, by, head_sha, states}; None if there is none. In-progress (init) boards carry no
     verdicts and are skipped. Duplicates merge_from_scoreboard's parsing: this CLI never imports the
     engine's modules (see PROVIDER_DOWN_EXIT above), only admission_policy's dependency-free
@@ -734,7 +734,7 @@ def latest_scoreboard(comments, signers=frozenset({ANYONE})):
         body = c.get("body") or ""
         if SCOREBOARD_MARKER not in body:
             continue
-        if ANYONE not in signers and comment_author(c) not in signers:
+        if not signed(c, signers):
             continue
         metas = META_RE.findall(body)
         try:

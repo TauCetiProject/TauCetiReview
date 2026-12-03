@@ -178,6 +178,9 @@ def test_handoff():
     assert cli.latest_scoreboard([c, outsider], {'reviewer'})['comment_id'] == 7
     assert cli.latest_scoreboard([outsider], {'Reviewer'.lower()}) is None
     assert cli.latest_scoreboard([outsider], {cli.ANYONE})['by'] == 'pr-author'
+    # 2027-01-01T00:00:00Z is 1798761600: a board edited before the rule began is a prior review.
+    assert cli.latest_scoreboard([outsider], {'reviewer', 'since:1798761601'})['by'] == 'pr-author'
+    assert cli.latest_scoreboard([outsider], {'reviewer', 'since:1798761600'}) is None
     with patch.dict(os.environ):
         os.environ.pop('TAUCETI_SCOREBOARD_SIGNERS', None)
         with patch.object(cli.scoreboard_signers, 'resolve', return_value=frozenset({'reviewer'})) as listed:

@@ -70,7 +70,8 @@ only when **all** of:
 - the newest marked scoreboard comment posted by a signer names the current commit and says every
   rubric approves. Signers are the members of the team named by `TAUCETI_SCOREBOARD_SIGNERS`
   (for Tau Ceti, `@TauCetiProject/reviewers` unless set) plus the two review Apps,
-  `tauceti-review-bot` and `tauceti-review-poster`; anyone else's board is ignored;
+  `tauceti-review-bot` and `tauceti-review-poster`; anyone else's board is ignored, unless the
+  setting ends in `since <instant>` and the board was last edited before that instant;
 - TauCeti CI's trusted `scope` status is green on the current commit, and every changed path is
   under `TauCeti/` or an explicitly allowed root pin; lakefiles are never allowed;
 - any PR touching a Lake pin has a green trusted `bump-guard`;
@@ -105,9 +106,13 @@ must be re-enabled to resume normal operation.
   read, and adding one counts the boards they already posted. The review CLI takes a prior board
   (to skip a head already reviewed, or to carry its states into a contest round) only from a
   signer, and takes none when it cannot list them. The worker's board reader (TauCetiTools
-  `survey_facts`) still reads every board; it chooses work and admits nothing. A project other
-  than Tau Ceti that leaves `TAUCETI_SCOREBOARD_SIGNERS` unset, or any that sets `*`, keeps the
-  earlier rule that every account's board counts. None of this bypasses the trusted `build`
+  `survey_facts`) still reads every board; it chooses work and admits nothing. Under a `since <instant>`
+  clause R7 stays open for the boards that stood at that instant: one an author posted on their
+  own PR before it still approves the head and merge base it names, and nothing later. A comment's
+  `updated_at` is the forge's and moves on every edit; on Forgejo a repository owner or admin may
+  set it through the API, so the clause there trusts the same accounts that could merge anyway.
+  A project other than Tau Ceti that leaves `TAUCETI_SCOREBOARD_SIGNERS` unset, or any that
+  sets `*`, keeps the earlier rule that every account's board counts. None of this bypasses the trusted `build`
   (which carries the axiom audit), `scope`, path-policy, or `bump-guard` checks.
 - **R6 — a reviewer can read its *own* provider key** via `/proc/self/environ` (the CLI needs
   it to function). Blast radius is one key, only on model compliance with injection. Tracked in

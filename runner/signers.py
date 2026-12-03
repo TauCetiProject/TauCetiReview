@@ -7,6 +7,11 @@ Apps (APP_SIGNERS) sign under every setting: an App cannot be a team member. A f
 listing raises rather than returning a smaller set, because the gate reads "no signed scoreboard"
 as unsafe and withdraws queued approvals.
 
+A team or a login list may end in ` since <instant>`, an ISO-8601 timestamp with its offset, as in
+`@org/team since 2026-12-15T00:00:00Z`: the rule begins then, and a board last edited before that
+instant counts whoever posted it. Until the instant every account's board therefore counts, and
+no team is listed.
+
 `resolve` lists a team through `gh`; `resolve_forgejo` lists it on a Forgejo instance, where a
 login is that instance's own and no App signs. TAUCETI_SIGNERS_TOKEN, when set, is the token for
 that one `gh` listing, so a job whose own token has no organization permission can still gate.
@@ -15,18 +20,20 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.parse
 
 try:
     from . import api_budget
-    from .admission_policy import ANYONE, APP_SIGNERS
+    from .admission_policy import ANYONE, APP_SIGNERS, SINCE, instant
 except ImportError:  # the engine's flat sibling imports, with runner/ on sys.path
     import api_budget
-    from admission_policy import ANYONE, APP_SIGNERS
+    from admission_policy import ANYONE, APP_SIGNERS, SINCE, instant
 
 DEFAULT = "@TauCetiProject/reviewers"
 TEAM_RE = re.compile(r"@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)")
 LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[bot\])?")
+SINCE_RE = re.compile(r"(.*\S)\s+since\s+(\S+)")
 
 
 def configured(repository=None):
@@ -38,9 +45,28 @@ def configured(repository=None):
     return DEFAULT if "/".join(repository.lower().split("/")[-2:]) == "taucetiproject/tauceti" else ANYONE
 
 
+def since(spec):
+    """`(signers, entry)`: the setting without its `since` clause, and the clause as the member it
+    adds to the signer set (see admission_policy.SINCE), empty when there is none."""
+    clause = SINCE_RE.fullmatch(spec.strip())
+    if not clause:
+        return spec.strip(), frozenset()
+    start = instant(clause[2])
+    if start is None or clause[1] == ANYONE:
+        raise RuntimeError("TAUCETI_SCOREBOARD_SIGNERS `since` takes a team or logins and an ISO-8601 "
+                           f"instant with its offset: {spec!r}")
+    return clause[1], frozenset({f"{SINCE}{int(start)}"})
+
+
+def pending(spec):
+    """Is the `since` instant of `spec` still ahead? Every board then predates it."""
+    return any(time.time() < int(entry[len(SINCE):]) for entry in since(spec)[1])
+
+
 def parse(spec):
-    """`("team", org, slug)`, `("logins", [...])` or `("anyone",)`; RuntimeError for anything else."""
-    spec = spec.strip()
+    """`("team", org, slug)`, `("logins", [...])` or `("anyone",)`, whatever `since` clause follows;
+    RuntimeError for anything else."""
+    spec = since(spec)[0]
     if spec == ANYONE:
         return ("anyone",)
     team = TEAM_RE.fullmatch(spec)
@@ -96,11 +122,13 @@ def resolve(spec=None):
     if spec not in _resolved:
         try:
             kind, *rest = parse(spec)
+            if pending(spec):  # not kept: the process may outlive the instant
+                return frozenset({ANYONE})
             if kind == "anyone":
                 _resolved[spec] = frozenset({ANYONE})
             else:
                 logins = team_members(*rest) if kind == "team" else rest[0]
-                _resolved[spec] = named(logins, spec) | APP_SIGNERS
+                _resolved[spec] = named(logins, spec) | APP_SIGNERS | since(spec)[1]
         except (RuntimeError, api_budget.Exhausted) as error:
             _resolved[spec] = error
     kept = _resolved[spec]
@@ -120,10 +148,10 @@ def names_team(repository=None):
 def resolve_forgejo(api, spec):
     """The lowercased signer logins on a Forgejo instance; `api` is its tauceti_tools.forge client."""
     kind, *rest = parse(spec)
-    if kind == "anyone":
+    if kind == "anyone" or pending(spec):
         return frozenset({ANYONE})
     if kind == "logins":
-        return named(rest[0], spec)
+        return named(rest[0], spec) | since(spec)[1]
     org, slug = rest
     quote = urllib.parse.quote
     found = api.request("GET", f"orgs/{quote(org)}/teams/search?" + urllib.parse.urlencode({"q": slug}))
@@ -134,7 +162,7 @@ def resolve_forgejo(api, spec):
     members = api.collection(f"teams/{ids[0]}/members")
     if not all(isinstance(row, dict) for row in members):
         raise RuntimeError(f"invalid member entry for @{org}/{slug}")
-    return named([row.get("login") for row in members], spec)
+    return named([row.get("login") for row in members], spec) | since(spec)[1]
 
 
 if __name__ == "__main__":  # `signers.py owner/name` prints the step output `team=true|false`
