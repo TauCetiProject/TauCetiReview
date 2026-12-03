@@ -97,6 +97,9 @@ jobs:
         run: |
           python3 -m tauceti_tools config environment --conf .tauceti-project/tauceti.toml --github-env "$GITHUB_ENV"
           echo "PYTHONPATH=$PYTHONPATH" >> "$GITHUB_ENV"
+      - name: Does the signer setting name a team?
+        id: signers
+        run: python3 runner/signers.py "${{ github.repository }}" >> "$GITHUB_OUTPUT"
       - name: Mint merge-sweep token (TauCeti branch-update permissions)
         id: merge_token
         uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2.2.1; v1 ignores permission-* inputs
@@ -110,6 +113,8 @@ jobs:
           permission-checks: write
           permission-issues: write  # create recovery/reservation labels when absent
           permission-workflows: write
+          # Requested only to list a signers team; the action leaves out an empty permission.
+          permission-members: ${{ steps.signers.outputs.team == 'true' && 'read' || '' }}
         env:
           INPUT_PERMISSION-ACTIONS-VARIABLES: read
 

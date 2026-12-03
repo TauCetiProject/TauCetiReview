@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 import json
 import pathlib
 import subprocess
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'runner'))
+os.environ.setdefault("TAUCETI_SCOREBOARD_SIGNERS", "reviewer")
 import api_budget
 import backend
 import sweep
@@ -24,6 +26,21 @@ class SweepBudgetTests(unittest.TestCase):
     def setUp(self):
         self.publisher = patch.object(backend, 'publish_eligibility').start()
         self.addCleanup(patch.stopall)
+
+    def test_unresolved_signers_stop_the_sweep_before_any_pr_is_read(self):
+        with patch.object(sweep, 'REPO', 'o/r'), \
+                patch.object(sweep.signers, 'resolve', side_effect=RuntimeError('no team')), \
+                patch.object(sweep, 'open_prs') as prs, patch.object(sweep, 'withdraw_both') as withdraw, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(sweep.main(), 1)
+        prs.assert_not_called()
+        withdraw.assert_not_called()
+
+    def test_signers_are_those_of_the_swept_repository(self):
+        named = {"TAUCETI_REPO": "Other/Project", "TAUCETI_SCOREBOARD_SIGNERS": ""}
+        with patch.dict(os.environ, named), patch.object(sweep, 'REPO', 'TauCetiProject/TauCeti'), \
+                patch.object(sweep.signers, 'resolve', side_effect=lambda spec: spec):
+            self.assertEqual(sweep.swept_signers(), sweep.signers.DEFAULT)
 
     def test_quota_headroom_and_allowance_to_finish_a_pr(self):
         quota = {'resources': {'core': {'remaining': 1050}, 'graphql': {'remaining': 5000}}}

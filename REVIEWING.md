@@ -1,16 +1,21 @@
-# Reviewing a PR yourself
+# Reviewing a PR as a member of the reviewers team
 
 Tau Ceti has a CI path that reviews with the metered Anthropic and OpenAI **APIs**, but production
 review generation is currently disabled there to conserve that budget. Reviews instead come from
-the trusted operator-run worker and from ad hoc command-line runs. `tauceti-review` lets a trusted
-person run the same review on their **own Claude / Codex / Kiro subscription**: the inference runs
-through the locally logged-in provider CLI, so there is no per-token bill. It is the same engine,
-same rubrics, same scoreboard and per-rubric threads — only the inference auth and who posts change.
+the operator-run workers and from command-line runs by members of `@TauCetiProject/reviewers`.
+`tauceti-review` lets a member run the same review on their **own Claude / Codex / Kiro
+subscription**: the inference runs through the locally logged-in provider CLI, so there is no
+per-token bill. It is the same engine, same rubrics, same scoreboard and per-rubric threads — only
+the inference auth and who posts change.
 
-This is for people the project already trusts (maintainers, regular contributors). The tool is
-read-only and posts under *your* GitHub identity, but nothing stops a reviewer from rubber-stamping
-— the safeguard is social, not technical. See [SECURITY.md](SECURITY.md) for the threat model the
-CI harness defends and which parts a local run deliberately drops.
+This is for members of `@TauCetiProject/reviewers`. The merge gate counts a scoreboard only when a
+member of that team, or one of the two review Apps, posted it; a board from anyone else is ignored,
+so a contributor outside the team should not post one. Membership is by invitation from the
+maintainers. A dry run (the default) posts nothing, and anyone may use it as private feedback on
+their own PR. The tool is read-only and posts under *your* GitHub identity, and a member's board is
+trusted as posted: nothing technical stops a member from rubber-stamping. See
+[SECURITY.md](SECURITY.md) for the threat model the CI harness defends, which parts a local run
+deliberately drops, and what trusting a signer covers (R7).
 
 ## Prerequisites
 
@@ -179,10 +184,10 @@ with up to five seconds of jitter and any longer `Retry-After` delay. Other vali
 are not retried. If publication still fails, the saved plan and confirmed comment IDs remain
 available for automatic publication repair without running the models again.
 
-The posted scoreboard is the live verdict consumed by auto-merge: both merge paths read the newest
-marked scoreboard and require it to name the current head. The engine also writes detailed records
-for the TauCetiData analytics/provenance archive, but archive publication is not part of the merge
-gate and a contributor needs no TauCetiData write access for a posted review to count.
+The posted scoreboard is the live verdict consumed by the merge gate: it reads the newest marked
+scoreboard posted by a signer and requires it to name the current head. The engine also writes
+detailed records for the TauCetiData analytics/provenance archive, but archive publication is not
+part of the merge gate and a reviewer needs no TauCetiData write access for a posted review to count.
 
 ## Notes
 
