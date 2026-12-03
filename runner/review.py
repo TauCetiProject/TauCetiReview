@@ -61,6 +61,11 @@ def public_record(value):
 # otherwise was raw provider text nobody may print. A named kind carries the diagnosis without the
 # payload. Ordered: the first pattern to match wins, so the specific precede `unknown`.
 _ERROR_KINDS = (
+    # The Anthropic API refuses an account with no credit left with HTTP 400 "Your credit balance is
+    # too low to access the Anthropic API"; Claude Code reports it as "Credit balance is too low".
+    # Nothing changes until the account is refilled, so it is a wait, never a review. Ahead of
+    # local_admission: a TauCetiWorker shim reports the same refusal as a local admission refusal.
+    ("credit_exhausted", re.compile(r"credit balance is too low", re.I)),
     ("local_admission", re.compile(r"^tauceti-local-admission:", re.M)),
     ("not_authenticated", re.compile(r"not logged in|/login|invalid authentication|unauthorized|401"
                                      r"|token has been revoked|failed to authenticate"
@@ -81,7 +86,8 @@ _ERROR_KINDS = (
 
 # Kinds that mean "the provider could not serve ANY rubric right now", as opposed to "this rubric's
 # call went wrong". Every one of them will hit the next rubric identically, so the round is over.
-PROVIDER_DOWN_KINDS = frozenset({"not_authenticated", "quota_exhausted", "rate_limited", "local_admission"})
+PROVIDER_DOWN_KINDS = frozenset(
+    {"not_authenticated", "quota_exhausted", "credit_exhausted", "rate_limited", "local_admission"})
 
 # How many consecutive provider-down rubrics end the round. Two, not one: a single 401 can be a
 # token rotating under a long round, and the retry inside run_rubric already covers the blip. Two in
@@ -103,6 +109,7 @@ _PROVIDER_DOWN_PHRASE = {
     "local_admission": "local Claude admission is unavailable",
     "not_authenticated": "reviewer authentication failed",
     "quota_exhausted": "the provider's subscription window is exhausted",
+    "credit_exhausted": "the provider's API credit balance is exhausted",
     "rate_limited": "the provider is rate limiting this account",
     "provider_unavailable": "the review provider is unavailable",
 }
