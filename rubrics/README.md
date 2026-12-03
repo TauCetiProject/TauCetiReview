@@ -63,4 +63,7 @@ malformed one. Whether the anchor occurs in the roadmap is left to the board, wh
 against the roadmap's current main when it harvests the merged PR.
 An author whose workspace cannot edit the description may instead post the report on the
 library's `roadmap-reports` collecting issue, which the board also reads, and link it in a reply;
-the block still reports on the description only.
+the block still reports on the description only. Nothing checks that link: the reviewer has
+no network and the runner does not fetch it, so the exception rests on the author's word. That is
+accepted. The cost of a false link is a merged PR whose correction, already judged by the
+reviewer, does not reach the board; the board validates a real report when it reads the issue.
