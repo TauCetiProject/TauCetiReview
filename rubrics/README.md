@@ -55,8 +55,8 @@ A new requirement within a rubric that already runs on every PR is phased in the
 `PHASED_CLAUSES` in the same file: the engine names the clauses that apply to a PR in a
 runner-verified block after the rubric text, and the rubric applies such a clause only when that
 block names it. Correctness's `roadmap-report` clause, which asks a PR correcting a wrong roadmap
-statement to carry a roadmap report in its description, is phased in this way; until its cutoffs
-are set it applies to no PR. Where it applies, the block also gives the runner's check of the
+statement to carry a roadmap report in its description, is phased in this way: it applies
+to PRs numbered above its cutoffs. Where it applies, the block also gives the runner's check of the
 form of the description's report markers (`runner/roadmap_reports.py`), read afresh on every run,
 since neither the worker that writes a marker nor the job board that harvests it refuses a
 malformed one. Whether the anchor occurs in the roadmap is left to the board, which checks it
