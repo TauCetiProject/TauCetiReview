@@ -30,8 +30,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zlib
 
 SYNC_LOCK = "tauceti-archive-sync.lock"
+# Prefix of a rescue's temporary file in the outbox, until it is renamed into place.
+INSTALLING = ".tauceti-installing."
 DATA_REPO = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData")
 
 # Conservative scrubbing for blob text that may quote tool/CLI output: known credential shapes
@@ -241,7 +244,7 @@ def _rescue_unpushed(data_dir, outbox, base):
 
 def _install(path, body):
     """Write `path` whole or not at all (rename from a temporary file beside it)."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f"{INSTALLING}{path.name}.")
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(body)
@@ -257,7 +260,7 @@ def _intact_blob(path):
         return True  # not a content-addressed blob: nothing to check against
     try:
         return hashlib.sha256(gzip.decompress(path.read_bytes())).hexdigest() == path.name[:-3]
-    except (OSError, EOFError, gzip.BadGzipFile):
+    except (OSError, EOFError, zlib.error, gzip.BadGzipFile):
         return False
 
 
@@ -314,10 +317,12 @@ def _blobs(data_dir, ids):
     try:
         for oid in ids:
             header = process.stdout.readline().split()
-            if len(header) != 3 or header[1] != b"blob":
+            if len(header) != 3 or header[0].decode() != oid or header[1] != b"blob":
                 raise RuntimeError(f"git cat-file could not read blob {oid}")
             body = process.stdout.read(int(header[2]))
-            process.stdout.read(1)  # the newline after each object
+            # Whole or not at all: a short read (Git died mid-object) must never be published.
+            if process.stdout.read(1) != b"\n" or _blob_id(body) != oid:
+                raise RuntimeError(f"git cat-file returned a damaged copy of blob {oid}")
             yield oid, body
     finally:
         process.stdout.close()
@@ -422,13 +427,13 @@ def sync(outbox, data_dir, remote="", retries=5):
                            text=True, capture_output=True)
         if r.returncode != 0:
             raise RuntimeError(f"clone of {DATA_REPO} failed: {r.stderr[-500:]}")
-    elif remote:
-        _git(["remote", "set-url", "origin", remote], data_dir)
 
     # The worker removes an old clone's working tree under this lock: it must never interleave with
-    # an attempt that may check that tree out.
+    # an attempt that may check that tree out. The remote changes under it too, never mid-push.
     with open(data_dir / ".git" / SYNC_LOCK, "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if remote:
+            _git(["remote", "set-url", "origin", remote], data_dir)
         return _sync_locked(outbox, data_dir, retries)
 
 
@@ -446,7 +451,12 @@ def _sync_locked(outbox, data_dir, retries):
         if not checked_out:
             # Commits go to local main; keep HEAD on it (the worker's attribution reads HEAD).
             _git(["symbolic-ref", "HEAD", "refs/heads/main"], data_dir)
-        entries = [p for p in sorted(outbox.rglob("*")) if p.is_file()]
+        entries = []
+        for p in sorted(outbox.rglob("*")):
+            if p.name.startswith(INSTALLING):
+                p.unlink(missing_ok=True)  # a rescue write a crash interrupted: never a record
+            elif p.is_file():
+                entries.append(p)
         rels = [src.relative_to(outbox).as_posix() for src in entries]
         # Hashed in place, so a long outage's backlog is never held in memory.
         ids = _store(data_dir, [src.absolute() for src in entries])
@@ -483,10 +493,12 @@ def _sync_locked(outbox, data_dir, retries):
                        "user.email=tauceti-archive@users.noreply.github.com",
                        "commit-tree", tree, "-p", base, "-m",
                        f"archive: {len(entries)} file(s) from outbox"], data_dir).stdout.strip()
-        # Local main first: a push that fails leaves the commit where the rescue finds it.
+        # Local main first: a push that fails leaves the commit where the rescue finds it. An
+        # existing tree shows it before the push moves origin/main, so a reader that trusts a tree
+        # whose HEAD matches origin/main never sees the old files.
         _git(["update-ref", "refs/heads/main", commit], data_dir)
+        _settle(data_dir, commit, checked_out)
         push = _git(["push", "-q", "origin", f"{commit}:refs/heads/main"], data_dir, check=False)
-        _settle(data_dir, commit, checked_out)  # an existing tree shows the outbox either way
         if push.returncode == 0:
             _drain(outbox, entries)
             return len(entries)

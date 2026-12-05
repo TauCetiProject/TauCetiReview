@@ -269,6 +269,81 @@ class Sync(unittest.TestCase):
         self.assertEqual(self.sync(), 1)
         self.assertEqual(self.remote_file(rel), whole)
 
+    def test_a_blob_that_does_not_decompress_is_replaced(self):
+        import gzip
+        import hashlib
+        data = b"transcript"
+        sha = hashlib.sha256(data).hexdigest()
+        rel = f"blobs/{sha[:2]}/{sha}.gz"
+        whole = gzip.compress(data, mtime=0)
+        self.put("records/runs/1/first.json", "{}\n")
+        self.sync()
+        git(self.data, "update-ref", "refs/heads/main", self.local_commit({rel: whole}))
+        self.put(rel, whole[:10] + b"\xff" * 40)  # invalid deflate data, not merely short
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(self.remote_file(rel), whole)
+
+    def test_a_short_git_response_is_never_rescued(self):
+        self.put("records/runs/1/first.json", "{}\n")
+        self.sync()
+        body = b'{"run_id": "x"}\n'
+        oid = archive._blob_id(body)
+        script = self.root / "short-git"
+        # A cat-file that dies after three bytes of a 16-byte blob.
+        script.write_text(f"#!/bin/sh\ncat >/dev/null\nprintf '{oid} blob {len(body)}\\n{{\"r'\nexit 128\n")
+        script.chmod(0o755)
+        real = subprocess.Popen
+
+        def popen(args, *a, **k):
+            if args[:3] == ["git", "cat-file", "--batch"]:
+                args = [str(script)]
+            return real(args, *a, **k)
+
+        with patch.object(archive.subprocess, "Popen", popen):
+            with self.assertRaisesRegex(RuntimeError, "damaged copy"):
+                list(archive._blobs(self.data, [oid]))
+
+    def test_a_crashed_rescue_write_is_never_published(self):
+        self.put("records/runs/1/r.json", "{}\n")
+        self.put(f"records/runs/1/{archive.INSTALLING}r2.json.abcd", "{}\n")
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(git(self.remote, "ls-tree", "-r", "--name-only", "main", "records/runs/1"),
+                         "records/runs/1/r.json")
+        self.assertFalse(self.outbox.exists() and any(self.outbox.rglob("*.abcd")))
+
+    def test_the_remote_changes_under_the_lock(self):
+        self.put("records/runs/1/r.json", "{}\n")
+        self.sync()
+        real = archive._git
+
+        def watching(args, cwd, *a, **k):
+            if args[:2] == ["remote", "set-url"]:
+                import fcntl
+                with open(self.data / ".git" / archive.SYNC_LOCK) as other:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return real(args, cwd, *a, **k)
+
+        self.put("records/runs/1/s.json", "{}\n")
+        with patch.object(archive, "_git", watching):
+            self.assertEqual(self.sync(), 1)
+
+    def test_a_checkout_is_current_before_the_push_moves_origin_main(self):
+        subprocess.run(["git", "clone", "-q", str(self.remote), str(self.data)], check=True,
+                       capture_output=True)
+        self.put("records/rounds/3/c.json", "{}\n")
+        real = archive._git
+        seen = []
+
+        def watching(args, cwd, *a, **k):
+            if args[:1] == ["push"]:
+                seen.append((self.data / "records/rounds/3/c.json").is_file())
+            return real(args, cwd, *a, **k)
+
+        with patch.object(archive, "_git", watching):
+            self.assertEqual(self.sync(), 1)
+        self.assertEqual(seen, [True])
+
     def test_sync_holds_the_archive_lock(self):
         self.put("records/runs/1/r.json", "{}\n")
         seen = []
