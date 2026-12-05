@@ -531,9 +531,8 @@ def _sync_locked(outbox, data_dir, retries):
                        "commit-tree", tree, "-p", base, "-m",
                        f"archive: {len(entries)} file(s) from outbox"], data_dir).stdout.strip()
         # Local main (and an existing tree) first: a push that fails leaves the commit where the
-        # rescue finds it. An
-        # existing tree shows it before the push moves origin/main, so a reader that trusts a tree
-        # whose HEAD matches origin/main never sees the old files.
+        # rescue finds it, and a reader that trusts a tree whose HEAD matches origin/main never
+        # sees the old files once the push moves origin/main.
         _settle(data_dir, commit, checked_out)
         push = _git(["push", "-q", "origin", f"{commit}:refs/heads/main"], data_dir, check=False)
         if push.returncode == 0:
