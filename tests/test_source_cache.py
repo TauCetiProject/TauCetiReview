@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -68,8 +69,15 @@ class Sources(unittest.TestCase):
         self.assertEqual((self.base / 'two/Mathlib/A.lean').read_text(), '-- first\n')
         self.assertEqual((self.base / 'three/Mathlib/A.lean').read_text(), '-- second\n')
         self.assertFalse((self.base / 'two/.git').exists())
-        (self.base / 'two/Mathlib/A.lean').write_text('private change')
-        self.assertEqual((self.root / self.first / 'source/Mathlib/A.lean').read_text(), '-- first\n')
+        # The workspace shares the cache's read-only inode: a write fails instead of reaching it.
+        shared = self.root / self.first / 'source/Mathlib/A.lean'
+        self.assertEqual((self.base / 'two/Mathlib/A.lean').stat().st_ino, shared.stat().st_ino)
+        if os.geteuid() != 0:
+            with self.assertRaises(PermissionError):
+                (self.base / 'two/Mathlib/A.lean').write_text('private change')
+        (self.base / 'two/Mathlib/new.lean').write_text('workspace directories stay private')
+        self.assertEqual(shared.read_text(), '-- first\n')
+        self.assertEqual(shared.stat().st_mode & 0o777, 0o444)
 
     def test_cached_copy_failure_retries_privately_and_preserves_existing_workdir(self):
         self.publish(self.first)
@@ -78,20 +86,21 @@ class Sources(unittest.TestCase):
         real_run = cli.run
         def run(command, **kwargs):
             return real_run([self.repo.as_uri() if arg == cache.URL else arg for arg in command], **kwargs)
-        real_file = source_tree.copy_file
+        real_link = os.link
         failed = []
-        def copy(src, dst):
+        def link(src, dst, **kwargs):
             if not failed and Path(src).name == 'Mathlib.lean':
                 failed.append(True)
                 raise OSError(errno.EIO, 'fixture')
-            return real_file(src, dst)
+            return real_link(src, dst, **kwargs)
         def checked_run(command, **kwargs):
             if 'fetch' in command:
                 with cache._lock(self.root, self.first, write=True):
                     pass  # No shared cache lease survives into the fallback fetch.
             return run(command, **kwargs)
-        with patch.object(cli, 'run', checked_run), patch.object(source_tree, 'copy_file', copy), contextlib.redirect_stderr(io.StringIO()):
+        with patch.object(cli, 'run', checked_run), patch.object(source_tree.os, 'link', link), contextlib.redirect_stderr(io.StringIO()):
             self.assertTrue(cli.prepare_mathlib_source(manifest, self.base / 'retry', self.directory))
+        self.assertTrue(failed)
         self.assertFalse((self.base / 'retry/partial').exists())
         self.assertEqual((self.base / 'retry/Mathlib/A.lean').read_text(), '-- first\n')
         # An explicitly retained caller workspace uses its old in-place Git preparation.
@@ -262,11 +271,52 @@ c.publish(sys.argv[1],sys.argv[2],Path(sys.argv[3]))
             with self.assertRaises(cli.repository_diff.PreparationUnavailable):
                 cli.prepare_mathlib_source(manifest, self.base / 'incomplete', self.directory)
 
+    def test_read_only_files_are_linked_and_directories_private(self):
+        self.publish(self.first)
+        source = self.root / self.first / 'source'
+        source_tree.copy_tree(source, self.base / 'linked')
+        linked = self.base / 'linked'
+        for name in ('Mathlib/A.lean', 'Mathlib.lean', 'script'):
+            self.assertEqual((linked / name).stat().st_ino, (source / name).stat().st_ino)
+        self.assertEqual((source / 'script').stat().st_mode & 0o777, 0o555)
+        self.assertTrue((linked / 'link').is_symlink())
+        self.assertTrue((linked / 'Mathlib').stat().st_mode & 0o200)
+        shutil.rmtree(linked)  # Ordinary workspace cleanup removes links only.
+        self.assertEqual((source / 'Mathlib/A.lean').read_text(), '-- first\n')
+        self.assertEqual((source / 'Mathlib/A.lean').stat().st_mode & 0o777, 0o444)
+
+    def test_writable_files_and_other_mounts_are_copied(self):
+        plain = self.base / 'plain'; plain.mkdir()
+        (plain / 'writable').write_text('mine')
+        (plain / 'frozen').write_text('shared'); (plain / 'frozen').chmod(0o444)
+        # A writable tree is someone's checkout, not a publication: even its read-only files are copied.
+        source_tree.copy_tree(plain, self.base / 'checkout')
+        self.assertNotEqual((self.base / 'checkout/frozen').stat().st_ino, (plain / 'frozen').stat().st_ino)
+        plain.chmod(0o555)
+        self.addCleanup(plain.chmod, 0o755)
+        source_tree.copy_tree(plain, self.base / 'staged')
+        self.assertNotEqual((self.base / 'staged/writable').stat().st_ino, (plain / 'writable').stat().st_ino)
+        self.assertEqual((self.base / 'staged/frozen').stat().st_ino, (plain / 'frozen').stat().st_ino)
+        calls = []
+        def cross_mount(src, dst, **kwargs):
+            calls.append(src)
+            raise OSError(errno.EXDEV, 'fixture')
+        with patch.object(source_tree.os, 'link', cross_mount):
+            source_tree.copy_tree(plain, self.base / 'mounted')
+        self.assertEqual(len(calls), 1)  # One refusal switches the rest of the tree to copies.
+        frozen = self.base / 'mounted/frozen'
+        self.assertNotEqual(frozen.stat().st_ino, (plain / 'frozen').stat().st_ino)
+        frozen.write_text('a private copy is writable')
+        self.assertEqual((plain / 'frozen').read_text(), 'shared')
+        with patch.object(source_tree.os, 'link', side_effect=OSError(errno.EIO, 'fixture')):
+            with self.assertRaises(OSError):
+                source_tree.copy_tree(plain, self.base / 'broken')
+
     def test_copy_is_private_writable_and_has_byte_copy_fallback(self):
         self.publish(self.first)
         source = self.root / self.first / 'source'
         with patch.object(fcntl, 'ioctl', side_effect=OSError(errno.EOPNOTSUPP, 'fixture')):
-            source_tree.copy_tree(source, self.base / 'copy')
+            source_tree.copy_tree(source, self.base / 'copy', share=False)
         copy = self.base / 'copy'
         self.assertNotEqual((copy / 'Mathlib/A.lean').stat().st_ino, (source / 'Mathlib/A.lean').stat().st_ino)
         (copy / 'Mathlib/A.lean').write_text('private')

@@ -39,6 +39,7 @@ jobs:
       - run: python tests/test_pr_diff.py
       - run: python tests/test_source_preparation.py
       - run: python tests/test_source_cache.py
+      - run: python tests/test_tree_snapshots.py
       - run: python tests/test_diff_context.py
       - run: python tests/test_quality_pass_comments.py
       - run: python tests/test_admission_policy.py
