@@ -255,6 +255,36 @@ class Sync(unittest.TestCase):
         names = git(self.remote, "ls-tree", "--name-only", "main", "records/runs/5/").split()
         self.assertEqual(sorted(json.loads(self.remote_file(n))["v"] for n in names), [1, 2])
 
+    def test_a_damaged_committed_blob_never_replaces_a_whole_one(self):
+        import gzip
+        import hashlib
+        self.put("records/runs/1/first.json", "{}\n")
+        self.sync()
+        # Whichever tip comes first and whichever object id sorts first, the whole copy wins.
+        for damaged_first in (True, False):
+            data = b"transcript %d" % damaged_first
+            sha = hashlib.sha256(data).hexdigest()
+            rel = f"blobs/{sha[:2]}/{sha}.gz"
+            whole = gzip.compress(data, mtime=0)
+            a = self.local_commit({rel: whole[:5] if damaged_first else whole})
+            b = self.local_commit({rel: whole if damaged_first else whole[:5]})
+            git(self.data, "update-ref", "refs/heads/main", a)
+            git(self.data, "update-ref", "--no-deref", "HEAD", b)
+            self.put(f"records/runs/1/again-{damaged_first}.json", "{}\n")
+            self.sync()
+            self.assertEqual(self.remote_file(rel), whole)
+
+    def test_a_checkout_never_loses_uncommitted_changes(self):
+        subprocess.run(["git", "clone", "-q", str(self.remote), str(self.data)], check=True,
+                       capture_output=True)
+        self.upstream({"README.md": "data, revised\n"})
+        (self.data / "README.md").write_text("someone's edit\n")
+        self.put("records/rounds/3/c.json", "{}\n")
+        with self.assertRaises(RuntimeError):
+            self.sync()
+        self.assertEqual((self.data / "README.md").read_text(), "someone's edit\n")
+        self.assertTrue((self.outbox / "records/rounds/3/c.json").exists())
+
     def test_a_damaged_blob_in_the_outbox_is_replaced_by_the_committed_one(self):
         import gzip
         import hashlib

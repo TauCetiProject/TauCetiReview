@@ -229,6 +229,8 @@ def _rescue_unpushed(data_dir, outbox, base):
             # hold a third: keep every version, extra ones as collision siblings, as sync would
             # upstream. The first tip's version takes the path when the outbox has none.
             dst.parent.mkdir(parents=True, exist_ok=True)
+            if not rel.endswith(".json") and not _intact_bytes(dst.name, body):
+                continue  # a damaged committed copy: never better than what the outbox has
             if held is None and oid == ids[0]:
                 _install(dst, body)
                 rescued += 1
@@ -264,10 +266,18 @@ def _install(path, body):
 
 def _intact_blob(path):
     """Whether a content-addressed blob file holds what its name says (`blobs/<aa>/<sha>.gz`)."""
-    if not path.name.endswith(".gz") or len(path.name) != 64 + 3:
+    try:
+        return _intact_bytes(path.name, path.read_bytes())
+    except OSError:
+        return False
+
+
+def _intact_bytes(name, body):
+    """Whether `body` is what a content-addressed blob of this name must hold."""
+    if not name.endswith(".gz") or len(name) != 64 + 3:
         return True  # not a content-addressed blob: nothing to check against
     try:
-        return hashlib.sha256(gzip.decompress(path.read_bytes())).hexdigest() == path.name[:-3]
+        return hashlib.sha256(gzip.decompress(body)).hexdigest() == name[:-3]
     except (OSError, EOFError, zlib.error, gzip.BadGzipFile):
         return False
 
@@ -420,9 +430,12 @@ def _tree(data_dir, base, additions):
 
 
 def _settle(data_dir, commit, checked_out):
-    """Point local main at `commit`, and keep an existing working tree in step with it."""
+    """Point local main at `commit`, and keep an existing working tree in step with it.
+
+    Without `-f`, as before: a checkout holding someone's uncommitted changes to files it would
+    replace makes the sync fail instead of losing them (the outbox keeps everything)."""
     if checked_out:
-        _git(["checkout", "-q", "-f", "-B", "main", commit], data_dir)
+        _git(["checkout", "-q", "-B", "main", commit], data_dir)
     else:
         _git(["update-ref", "refs/heads/main", commit], data_dir)
         _git(["symbolic-ref", "HEAD", "refs/heads/main"], data_dir)
@@ -517,10 +530,10 @@ def _sync_locked(outbox, data_dir, retries):
                        "user.email=tauceti-archive@users.noreply.github.com",
                        "commit-tree", tree, "-p", base, "-m",
                        f"archive: {len(entries)} file(s) from outbox"], data_dir).stdout.strip()
-        # Local main first: a push that fails leaves the commit where the rescue finds it. An
+        # Local main (and an existing tree) first: a push that fails leaves the commit where the
+        # rescue finds it. An
         # existing tree shows it before the push moves origin/main, so a reader that trusts a tree
         # whose HEAD matches origin/main never sees the old files.
-        _git(["update-ref", "refs/heads/main", commit], data_dir)
         _settle(data_dir, commit, checked_out)
         push = _git(["push", "-q", "origin", f"{commit}:refs/heads/main"], data_dir, check=False)
         if push.returncode == 0:
