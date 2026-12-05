@@ -1034,8 +1034,8 @@ def _main(cleanup, leases, phase):
                          "part of any record's content identity/hash). Default: the gh-authenticated "
                          "login, or $GITHUB_ACTOR in CI.")
     ap.add_argument("--data-dir", default="",
-                    help="TauCetiData checkout the archive sync pushes through "
-                         "(default: a cached clone under the cache dir)")
+                    help="TauCetiData clone the archive sync pushes through; new clones have no "
+                         "working tree (default: a cached clone under the cache dir)")
     ap.add_argument("--shadow", action="store_true",
                     help="run an A/B arm: same PR, same diff, but the results are only archived "
                          "to TauCetiData — nothing is posted and the production review state is "
