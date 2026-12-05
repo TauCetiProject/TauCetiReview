@@ -3,7 +3,7 @@
 
 Reviews are durable the moment they finish: the runner writes one JSON record per execution
 into a local OUTBOX (`<store>/outbox/`), and a separate sync step drains the outbox into a
-checkout of TauCetiProject/TauCetiData (write-if-absent, commit, rebase, push). The split is
+clone of TauCetiProject/TauCetiData (write-if-absent, commit, push; no working tree). The split is
 load-bearing: a data-repo push outage must never fail an otherwise-good review, and in CI the
 outbox rides along in the reviews-branch store commit, so an unsynced record survives the
 runner and syncs on a later run.
@@ -14,9 +14,10 @@ reviewer transcripts) are content-addressed under blobs/<aa>/<sha256>.gz so iden
 is stored once and a later move to LFS/release assets is a file move, not a schema change.
 
 Usage as a library: archive_run / archive_round / archive_post.
-Usage as a command:  python3 archive.py sync --store <store> --data-dir <checkout> [--remote URL]
+Usage as a command:  python3 archive.py sync --store <store> --data-dir <clone> [--remote URL]
 """
 import argparse
+import contextlib
 import gzip
 import hashlib
 import json
@@ -26,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 DATA_REPO = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData")
 
@@ -120,11 +122,22 @@ def archive_post(outbox, record):
     return write_record(outbox, f"records/posts/{record['pr']}/{rid}.json", record)
 
 
-def _git(args, cwd, check=True):
-    r = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
+def _git(args, cwd, check=True, input=None, binary=False):
+    r = subprocess.run(["git", *args], cwd=cwd, text=not binary, capture_output=True, input=input)
     if check and r.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)} failed: {r.stderr[-500:]}")
+        err = r.stderr if not binary else r.stderr.decode(errors="replace")
+        raise RuntimeError(f"git {' '.join(args)} failed: {err[-500:]}")
     return r
+
+
+def _checked_out(data_dir):
+    """Whether this clone still has a working tree that readers use.
+
+    Clones made before syncs stopped checking out (about 500k files each) still have one, and the
+    worker's review attribution reads `records/rounds` from those files. Sync keeps such a tree
+    current after each attempt, as it always did. Removing a tree starts with `.git/index`, so a
+    half-removed tree is never checked out again; a clone without an index is never checked out."""
+    return (data_dir / ".git" / "index").is_file()
 
 
 def _heal(data_dir):
@@ -137,53 +150,62 @@ def _heal(data_dir):
         shutil.rmtree(data_dir / d, ignore_errors=True)
 
 
-def _assert_no_lfs(data_dir):
+def _blob(data_dir, rev, rel):
+    """Bytes of `rev:rel`, or None if it is not a blob there."""
+    r = _git(["cat-file", "blob", f"{rev}:{rel}"], data_dir, check=False, binary=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def _assert_no_lfs(data_dir, rev):
     """The store is plain gzipped blobs today, no Git LFS. If a .gitattributes ever starts routing
     paths through LFS and git-lfs is absent, fail loudly rather than push broken pointer files."""
-    ga = data_dir / ".gitattributes"
-    if ga.is_file() and "filter=lfs" in ga.read_text() and not shutil.which("git-lfs"):
+    ga = _blob(data_dir, rev, ".gitattributes")
+    if ga is not None and b"filter=lfs" in ga and not shutil.which("git-lfs"):
         raise RuntimeError(f"{DATA_REPO} now uses Git LFS but git-lfs is not installed; install "
                            "it before syncing to avoid committing corrupt pointer files")
 
 
-def _rescue_unpushed(data_dir, outbox):
-    """Before reset-to-origin discards local commits, copy back any file they added that is not
-    already in the outbox. Reset is only safe because the outbox is the source of truth; this
-    guard upholds that invariant even if a prior run committed locally but never pushed."""
+def _rescue_unpushed(data_dir, outbox, base):
+    """Before rebuilding on origin/main abandons local commits, copy back any file they added that
+    is not already in the outbox. Rebuilding is only safe because the outbox is the source of
+    truth; this guard upholds that invariant even if a prior run committed locally but never
+    pushed. Contents come from the commit, so no working tree is needed."""
     r = _git(["log", "--name-only", "--diff-filter=A", "--pretty=format:",
-              "origin/main..HEAD"], data_dir, check=False)
+              f"{base}..HEAD"], data_dir, check=False)
     rescued = 0
     for rel in {l.strip() for l in r.stdout.splitlines() if l.strip()}:
-        src, dst = data_dir / rel, outbox / rel
-        if src.is_file() and not dst.exists():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dst)
-            rescued += 1
+        dst = outbox / rel
+        if dst.exists():
+            continue
+        body = _blob(data_dir, "HEAD", rel)
+        if body is None:
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(body)
+        rescued += 1
     if rescued:
         print(f"sync: rescued {rescued} unpushed file(s) into the outbox before reset",
               file=sys.stderr)
 
 
-def _preserve_collision(dst, src):
+def _collision_sibling(rel, body):
     """A record path already exists upstream with different content. Keep upstream's; preserve the
     outbox newcomer under a disc'd sibling with its primary key rewritten to match, so neither is
-    lost and build_db keeps both rows. Unique-at-source ids make this a legacy-only backstop."""
-    body = src.read_text()
-    disc = hashlib.sha256(body.encode()).hexdigest()[:12]
+    lost and build_db keeps both rows. Unique-at-source ids make this a legacy-only backstop.
+    Returns (sibling path, sibling bytes)."""
+    text = body.decode()
+    disc = hashlib.sha256(text.encode()).hexdigest()[:12]
     try:
-        rec = json.loads(body)
+        rec = json.loads(text)
     except Exception:
         rec = None
     if isinstance(rec, dict):
         for k in ("run_id", "round_id"):
             if rec.get(k):
                 rec[k] = f"{rec[k]}-{disc}"
-        body = json.dumps(rec, indent=1, sort_keys=True) + "\n"
-    sib = dst.with_name(f"{dst.stem}-{disc}{dst.suffix}")
-    if not sib.exists():
-        sib.write_text(body)
-        print(f"sync: collision at {dst.name}; preserved outbox copy as {sib.name}",
-              file=sys.stderr)
+        text = json.dumps(rec, indent=1, sort_keys=True) + "\n"
+    rel = pathlib.PurePosixPath(rel)
+    return str(rel.with_name(f"{rel.stem}-{disc}{rel.suffix}")), text.encode()
 
 
 def _drain(outbox, srcs):
@@ -195,19 +217,89 @@ def _drain(outbox, srcs):
             d.rmdir()
 
 
-def sync(outbox, data_dir, remote="", retries=5):
-    """Drain the outbox into a TauCetiData checkout and push.
+def _existing(data_dir, base, rels):
+    """{rel: (object id, type)} for the paths that exist at `base` (one batched lookup)."""
+    if not rels:
+        return {}
+    r = _git(["cat-file", "--batch-check=%(objectname) %(objecttype)"], data_dir,
+             input="".join(f"{base}:{rel}\n" for rel in rels))
+    found = {}
+    for rel, line in zip(rels, r.stdout.splitlines()):
+        parts = line.split()
+        if len(parts) == 2 and parts[1] != "missing":
+            found[rel] = (parts[0], parts[1])
+    return found
 
-    Each attempt rebuilds the working branch on origin/main (fetch -> reset) instead of rebasing
-    local commits onto it. The outbox is the source of truth and records are write-if-absent, so
-    the push is always a fast-forward and a transient conflict or a crash mid-operation can never
-    wedge the checkout. Returns the number of files landed."""
+
+def _store(data_dir, bodies):
+    """Write blobs (one batch) and return their ids, in order."""
+    if not bodies:
+        return []
+    ids = []
+    with tempfile.TemporaryDirectory(dir=data_dir / ".git", prefix="archive-blobs-") as tmp:
+        paths = []
+        for i, body in enumerate(bodies):
+            path = pathlib.Path(tmp) / str(i)
+            path.write_bytes(body)
+            paths.append(str(path))
+        r = _git(["hash-object", "-w", "--no-filters", "--stdin-paths"], data_dir,
+                 input="".join(p + "\n" for p in paths))
+        ids = r.stdout.split()
+    if len(ids) != len(bodies):
+        raise RuntimeError("git hash-object returned the wrong number of ids")
+    return ids
+
+
+def _tree(data_dir, base, additions):
+    """The tree of `base` plus `additions` ({rel: blob id}), built in a private index."""
+    fd, index = tempfile.mkstemp(dir=data_dir / ".git", prefix="archive-index-")
+    os.close(fd)
+    os.unlink(index)  # read-tree writes it; an empty file is not a valid index
+    env_index = {"GIT_INDEX_FILE": index}
+    try:
+        def git(args, **kw):
+            r = subprocess.run(["git", *args], cwd=data_dir, text=True, capture_output=True,
+                               env={**os.environ, **env_index}, **kw)
+            if r.returncode != 0:
+                raise RuntimeError(f"git {' '.join(args)} failed: {r.stderr[-500:]}")
+            return r.stdout.strip()
+
+        git(["read-tree", base])
+        if additions:
+            git(["update-index", "--add", "--index-info"],
+                input="".join(f"100644 {sha}\t{rel}\n" for rel, sha in sorted(additions.items())))
+        return git(["write-tree"])
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(index)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(index + ".lock")
+
+
+def _settle(data_dir, commit, checked_out):
+    """Point local main at `commit`, and keep an existing working tree in step with it."""
+    if checked_out:
+        _git(["checkout", "-q", "-f", "-B", "main", commit], data_dir)
+    else:
+        _git(["update-ref", "refs/heads/main", commit], data_dir)
+        _git(["symbolic-ref", "HEAD", "refs/heads/main"], data_dir)
+
+
+def sync(outbox, data_dir, remote="", retries=5):
+    """Drain the outbox into a TauCetiData clone and push.
+
+    Each attempt builds a commit on origin/main with Git plumbing (a private index read from
+    origin/main, the outbox's new files added by blob id, write-tree, commit-tree) instead of
+    checking files out and rebasing local commits. The outbox is the source of truth and records
+    are write-if-absent, so the push is always a fast-forward and a transient conflict or a crash
+    mid-operation can never wedge the clone. New clones have no working tree (`--no-checkout`);
+    an older clone's tree is kept current (`_checked_out`). Returns the number of files landed."""
     outbox = pathlib.Path(outbox)
     data_dir = pathlib.Path(data_dir)
     url = remote or f"https://github.com/{DATA_REPO}"
     if not (data_dir / ".git").is_dir():
         data_dir.parent.mkdir(parents=True, exist_ok=True)
-        r = subprocess.run(["git", "clone", "-q", url, str(data_dir)],
+        r = subprocess.run(["git", "clone", "-q", "--no-checkout", url, str(data_dir)],
                            text=True, capture_output=True)
         if r.returncode != 0:
             raise RuntimeError(f"clone of {DATA_REPO} failed: {r.stderr[-500:]}")
@@ -216,34 +308,50 @@ def sync(outbox, data_dir, remote="", retries=5):
 
     last = ""
     for _ in range(retries):
-        _heal(data_dir)
+        checked_out = _checked_out(data_dir)
+        if checked_out:
+            _heal(data_dir)
         _git(["fetch", "-q", "origin", "main"], data_dir)
-        _rescue_unpushed(data_dir, outbox)
-        _git(["checkout", "-q", "-B", "main", "origin/main"], data_dir)
-        _assert_no_lfs(data_dir)
+        base = _git(["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
+                    data_dir).stdout.strip()
+        _rescue_unpushed(data_dir, outbox, base)
+        _assert_no_lfs(data_dir, base)
         entries = [p for p in sorted(outbox.rglob("*")) if p.is_file()]
-        copied = []
-        for src in entries:
-            rel = src.relative_to(outbox)
-            dst = data_dir / rel
-            if dst.exists():
-                if dst.suffix == ".json" and dst.read_bytes() != src.read_bytes():
-                    _preserve_collision(dst, src)
-            else:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, dst)
-            copied.append(src)
-        _git(["add", "-A"], data_dir)
-        if not _git(["status", "--porcelain"], data_dir).stdout.strip():
-            _drain(outbox, copied)  # everything already upstream
+        rels = [src.relative_to(outbox).as_posix() for src in entries]
+        bodies = [src.read_bytes() for src in entries]
+        ids = _store(data_dir, bodies)
+        upstream = _existing(data_dir, base, rels)
+        additions, siblings = {}, {}
+        for rel, body, sha in zip(rels, bodies, ids):
+            if rel not in upstream:
+                additions[rel] = sha
+            elif rel.endswith(".json") and upstream[rel] != (sha, "blob"):
+                sib, sib_body = _collision_sibling(rel, body)
+                siblings.setdefault(sib, sib_body)
+        if siblings:
+            present = _existing(data_dir, base, sorted(siblings))
+            fresh = [s for s in sorted(siblings) if s not in present and s not in additions]
+            for sib, sha in zip(fresh, _store(data_dir, [siblings[s] for s in fresh])):
+                additions[sib] = sha
+                print(f"sync: collision at {pathlib.PurePosixPath(sib).name}; preserved outbox "
+                      f"copy as {pathlib.PurePosixPath(sib).name}", file=sys.stderr)
+        tree = _tree(data_dir, base, additions)
+        if tree == _git(["rev-parse", f"{base}^{{tree}}"], data_dir).stdout.strip():
+            _settle(data_dir, base, checked_out)
+            _drain(outbox, entries)  # everything already upstream
             return 0
-        _git(["-c", "user.name=tauceti-archive", "-c",
-              "user.email=tauceti-archive@users.noreply.github.com",
-              "commit", "-q", "-m", f"archive: {len(copied)} file(s) from outbox"], data_dir)
-        push = _git(["push", "-q", "origin", "HEAD:main"], data_dir, check=False)
+        commit = _git(["-c", "user.name=tauceti-archive", "-c",
+                       "user.email=tauceti-archive@users.noreply.github.com",
+                       "commit-tree", tree, "-p", base, "-m",
+                       f"archive: {len(entries)} file(s) from outbox"], data_dir).stdout.strip()
+        # Local main first: a push that fails leaves the commit where the rescue finds it.
+        _git(["update-ref", "refs/heads/main", commit], data_dir)
+        push = _git(["push", "-q", "origin", f"{commit}:refs/heads/main"], data_dir, check=False)
         if push.returncode == 0:
-            _drain(outbox, copied)
-            return len(copied)
+            if checked_out:
+                _settle(data_dir, commit, checked_out)
+            _drain(outbox, entries)
+            return len(entries)
         last = push.stderr.strip()[-300:]
     raise RuntimeError(f"push to {DATA_REPO} failed after {retries} attempts; outbox kept for a "
                        f"later sync. last push error: {last or '(none)'}")
