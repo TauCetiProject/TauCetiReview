@@ -204,6 +204,23 @@ class Sync(unittest.TestCase):
         versions = sorted(json.loads(self.remote_file(n)).get("v") for n in names if "/x" in n)
         self.assertEqual(versions, [1, 2])
 
+    def test_a_tip_version_already_upstream_is_not_republished(self):
+        self.put("records/runs/1/x.json", '{"run_id": "x", "v": 1}\n')
+        self.sync()  # main == upstream, holding v1
+        work = self.root / "work"
+        git(self.data, "worktree", "add", "-q", "--detach", str(work), "HEAD~1")
+        (work / "records/runs/1").mkdir(parents=True, exist_ok=True)
+        (work / "records/runs/1/x.json").write_text('{"run_id": "x", "v": 2}\n')
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "detached, local only")
+        detached = git(work, "rev-parse", "HEAD")
+        git(self.data, "worktree", "remove", "--force", str(work))
+        git(self.data, "update-ref", "--no-deref", "HEAD", detached)
+        self.assertEqual(self.sync(), 1)  # only HEAD's v2, as a sibling of upstream's v1
+        names = git(self.remote, "ls-tree", "--name-only", "main", "records/runs/1/").split()
+        versions = sorted(json.loads(self.remote_file(n)).get("v") for n in names)
+        self.assertEqual(versions, [1, 2])
+
     def test_nested_lfs_routing_refuses_to_sync(self):
         self.upstream({"blobs/.gitattributes": "*.gz filter=lfs diff=lfs merge=lfs -text\n"})
         self.put("blobs/ab/abc.gz", b"x")

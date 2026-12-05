@@ -173,31 +173,43 @@ def _rescue_unpushed(data_dir, outbox, base):
     is not already in the outbox. Rebuilding is only safe because the outbox is the source of
     truth; this guard upholds that invariant even if a prior run committed locally but never
     pushed. Contents come from the commit, so no working tree is needed."""
-    # HEAD and local main: an indexless clone's HEAD may have been left detached.
-    tips = [t for t in ("HEAD", "refs/heads/main")
-            if _git(["rev-parse", "--verify", "--quiet", f"{t}^{{commit}}"], data_dir,
-                    check=False).returncode == 0]
+    # HEAD and local main (an indexless clone's HEAD may have been left detached), once each.
+    tips = []
+    for ref in ("HEAD", "refs/heads/main"):
+        r = _git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], data_dir, check=False)
+        if r.returncode == 0 and r.stdout.strip() not in tips:
+            tips.append(r.stdout.strip())
     if not tips:
         return
     r = _git(["log", "--name-only", "--diff-filter=A", "--pretty=format:", *tips, "--not", base],
              data_dir, check=False)
+    rels = sorted({l.strip() for l in r.stdout.splitlines() if l.strip()})
+    if not rels:
+        return
+    # One batched lookup of every path at base and at each tip; bodies only for what is missing.
+    revs = [base, *tips]
+    found = _existing(data_dir, None, [f"{rev}:{rel}" for rel in rels for rev in revs], raw=True)
     rescued = 0
-    for rel in {l.strip() for l in r.stdout.splitlines() if l.strip()}:
+    wanted = {}
+    for rel in rels:
         dst = outbox / rel
+        upstream = found.get(f"{base}:{rel}", (None,))[0]
+        held = _blob_id(dst.read_bytes()) if dst.exists() else None
+        # Each tip's version that is neither upstream already nor the outbox's copy.
+        ids = list(dict.fromkeys(
+            oid for oid, kind in (found.get(f"{t}:{rel}", (None, None)) for t in tips)
+            if kind == "blob" and oid not in (upstream, held)))
+        if ids:
+            wanted[rel] = (dst, held, ids)
+    bodies = _blobs(data_dir, sorted({oid for _, _, ids in wanted.values() for oid in ids}))
+    for rel, (dst, held, ids) in wanted.items():
         # Both tips may have added the path, each with its own content, and the outbox may hold a
         # third: keep every version, extra ones as collision siblings, as sync would upstream.
-        bodies = list(dict.fromkeys(b for b in (_blob(data_dir, t, rel) for t in tips) if b is not None))
-        if dst.exists():
-            held = dst.read_bytes()
-            bodies = [b for b in bodies if b != held]
-            extra = bodies
-        else:
-            if not bodies:
-                continue
+        extra = [bodies[oid] for oid in ids]
+        if held is None:
             dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(bodies[0])
+            dst.write_bytes(extra.pop(0))
             rescued += 1
-            extra = bodies[1:]
         for body in extra:
             if not rel.endswith(".json"):
                 continue  # content-addressed blobs: one version is the right one
@@ -239,12 +251,34 @@ def _drain(outbox, srcs):
             d.rmdir()
 
 
-def _existing(data_dir, base, rels):
-    """{rel: (object id, type)} for the paths that exist at `base` (one batched lookup)."""
+def _blob_id(body):
+    """Git's blob id of these bytes."""
+    return hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest()
+
+
+def _blobs(data_dir, ids):
+    """{id: bytes} for these blob ids, read by one `git cat-file --batch`."""
+    if not ids:
+        return {}
+    out = _git(["cat-file", "--batch"], data_dir, input="".join(f"{i}\n" for i in ids).encode(),
+               binary=True).stdout
+    bodies = {}
+    for oid in ids:
+        header, _, out = out.partition(b"\n")
+        size = int(header.split()[2])
+        bodies[oid], out = out[:size], out[size + 1:]
+    return bodies
+
+
+def _existing(data_dir, base, rels, raw=False):
+    """{rel: (object id, type)} for the paths that exist at `base` (one batched lookup).
+
+    With `raw`, each entry of `rels` is already a full `<rev>:<path>` name."""
     if not rels:
         return {}
+    names = rels if raw else [f"{base}:{rel}" for rel in rels]
     r = _git(["cat-file", "--batch-check=%(objectname) %(objecttype)"], data_dir,
-             input="".join(f"{base}:{rel}\n" for rel in rels))
+             input="".join(f"{n}\n" for n in names))
     found = {}
     for rel, line in zip(rels, r.stdout.splitlines()):
         parts = line.split()
