@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 DATA_REPO = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData")
 
@@ -201,16 +202,21 @@ def _rescue_unpushed(data_dir, outbox, base):
             if kind == "blob" and oid not in (upstream, held)))
         if ids:
             wanted[rel] = (dst, held, ids)
-    bodies = _blobs(data_dir, sorted({oid for _, _, ids in wanted.values() for oid in ids}))
-    for rel, (dst, held, ids) in wanted.items():
-        # Both tips may have added the path, each with its own content, and the outbox may hold a
-        # third: keep every version, extra ones as collision siblings, as sync would upstream.
-        extra = [bodies[oid] for oid in ids]
-        if held is None:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(extra.pop(0))
-            rescued += 1
-        for body in extra:
+    users = {}
+    for rel, (_, _, ids) in wanted.items():
+        for oid in ids:
+            users.setdefault(oid, []).append(rel)
+    for oid, body in _blobs(data_dir, sorted(users)):
+        for rel in users[oid]:
+            dst, held, ids = wanted[rel]
+            # Both tips may have added the path, each with its own content, and the outbox may
+            # hold a third: keep every version, extra ones as collision siblings, as sync would
+            # upstream. The first tip's version takes the path when the outbox has none.
+            if held is None and oid == ids[0]:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(body)
+                rescued += 1
+                continue
             if not rel.endswith(".json"):
                 continue  # content-addressed blobs: one version is the right one
             sib, sib_body = _collision_sibling(rel, body)
@@ -257,17 +263,34 @@ def _blob_id(body):
 
 
 def _blobs(data_dir, ids):
-    """{id: bytes} for these blob ids, read by one `git cat-file --batch`."""
+    """Yield `(id, bytes)` for these blob ids, in order, streamed from one `git cat-file --batch`:
+    one body in memory at a time, however large the rescue."""
     if not ids:
-        return {}
-    out = _git(["cat-file", "--batch"], data_dir, input="".join(f"{i}\n" for i in ids).encode(),
-               binary=True).stdout
-    bodies = {}
-    for oid in ids:
-        header, _, out = out.partition(b"\n")
-        size = int(header.split()[2])
-        bodies[oid], out = out[:size], out[size + 1:]
-    return bodies
+        return
+    process = subprocess.Popen(["git", "cat-file", "--batch"], cwd=data_dir, stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def feed():
+        with contextlib.suppress(BrokenPipeError):
+            process.stdin.write("".join(f"{i}\n" for i in ids).encode())
+        with contextlib.suppress(BrokenPipeError):
+            process.stdin.close()
+
+    writer = threading.Thread(target=feed, daemon=True)
+    writer.start()
+    try:
+        for oid in ids:
+            header = process.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                raise RuntimeError(f"git cat-file could not read blob {oid}")
+            body = process.stdout.read(int(header[2]))
+            process.stdout.read(1)  # the newline after each object
+            yield oid, body
+    finally:
+        process.stdout.close()
+        process.kill()
+        process.wait()
+        writer.join()
 
 
 def _existing(data_dir, base, rels, raw=False):
@@ -396,6 +419,10 @@ def sync(outbox, data_dir, remote="", retries=5):
                 siblings.setdefault(sib, (rel, sib_body))
         if siblings:
             present = _existing(data_dir, base, sorted(siblings))
+            for sib, (oid, _) in present.items():
+                if oid != _blob_id(siblings[sib][1]):
+                    raise RuntimeError(f"archive collision at {siblings[sib][0]}: sibling "
+                                       f"{pathlib.PurePosixPath(sib).name} already differs upstream")
             fresh = [s for s in sorted(siblings) if s not in present and s not in additions]
             for sib, sha in zip(fresh, _store_bytes(data_dir, [siblings[s][1] for s in fresh])):
                 additions[sib] = sha

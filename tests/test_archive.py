@@ -221,6 +221,15 @@ class Sync(unittest.TestCase):
         versions = sorted(json.loads(self.remote_file(n)).get("v") for n in names)
         self.assertEqual(versions, [1, 2])
 
+    def test_a_sibling_already_upstream_with_other_bytes_stops_the_sync(self):
+        body = '{"round_id": "a", "other": 1}\n'
+        sib, _ = archive._collision_sibling("records/rounds/1/a.json", body.encode())
+        self.upstream({sib: '{"something": "else"}\n'})
+        self.put("records/rounds/1/a.json", body)
+        with self.assertRaisesRegex(RuntimeError, "already differs upstream"):
+            self.sync()
+        self.assertTrue((self.outbox / "records/rounds/1/a.json").exists())
+
     def test_nested_lfs_routing_refuses_to_sync(self):
         self.upstream({"blobs/.gitattributes": "*.gz filter=lfs diff=lfs merge=lfs -text\n"})
         self.put("blobs/ab/abc.gz", b"x")
