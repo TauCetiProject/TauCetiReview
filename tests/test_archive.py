@@ -183,6 +183,32 @@ class Sync(unittest.TestCase):
         self.assertTrue((self.data / "records/rounds/7/g.json").is_file())
         self.assertEqual(git(self.data, "status", "--porcelain"), "")
 
+    def test_divergent_head_and_main_both_keep_their_records(self):
+        self.put("records/runs/1/first.json", "{}\n")
+        self.sync()
+        tips = []
+        for body in ('{"run_id": "x", "v": 1}\n', '{"run_id": "x", "v": 2}\n'):
+            work = self.root / f"work{len(tips)}"
+            git(self.data, "worktree", "add", "-q", "--detach", str(work), "main")
+            (work / "records/runs/1/x.json").write_text(body)
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "local only")
+            tips.append(git(work, "rev-parse", "HEAD"))
+            git(self.data, "worktree", "remove", "--force", str(work))
+        git(self.data, "update-ref", "refs/heads/main", tips[0])
+        git(self.data, "update-ref", "--no-deref", "HEAD", tips[1])
+        self.put("records/runs/1/next.json", "{}\n")
+        self.assertEqual(self.sync(), 3)
+        names = git(self.remote, "ls-tree", "--name-only", "main", "records/runs/1/").split()
+        versions = sorted(json.loads(self.remote_file(n)).get("v") for n in names if "/x" in n)
+        self.assertEqual(versions, [1, 2])
+
+    def test_nested_lfs_routing_refuses_to_sync(self):
+        self.upstream({"blobs/.gitattributes": "*.gz filter=lfs diff=lfs merge=lfs -text\n"})
+        self.put("blobs/ab/abc.gz", b"x")
+        with self.assertRaisesRegex(RuntimeError, "Git LFS"):
+            self.sync()
+
     def test_lfs_routing_refuses_to_sync(self):
         self.upstream({".gitattributes": "*.gz filter=lfs diff=lfs merge=lfs -text\n"})
         self.put("blobs/ab/abc.gz", b"x")

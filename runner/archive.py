@@ -160,8 +160,9 @@ def _assert_no_lfs(data_dir, rev):
     """The store is plain gzipped blobs today, no Git LFS. Sync writes blobs as raw bytes (no clean
     filters), so if a .gitattributes ever starts routing paths through LFS, fail loudly rather
     than push content where LFS pointers belong, whether or not git-lfs is installed."""
-    ga = _blob(data_dir, rev, ".gitattributes")
-    if ga is not None and b"filter=lfs" in ga:
+    names = _git(["ls-tree", "-r", "--name-only", rev], data_dir).stdout.splitlines()
+    attributes = [n for n in names if n == ".gitattributes" or n.endswith("/.gitattributes")]
+    if any(b"filter=lfs" in (_blob(data_dir, rev, n) or b"") for n in attributes):
         raise RuntimeError(f"{DATA_REPO} now uses Git LFS, which archive sync does not support; "
                            "teach it LFS before syncing to avoid committing content LFS expects as "
                            "pointer files")
@@ -185,12 +186,21 @@ def _rescue_unpushed(data_dir, outbox, base):
         dst = outbox / rel
         if dst.exists():
             continue
-        body = next((b for b in (_blob(data_dir, t, rel) for t in tips) if b is not None), None)
-        if body is None:
+        # Both tips may have added the path with different content: keep every version, the
+        # second as a collision sibling, as sync would for an upstream record.
+        bodies = list(dict.fromkeys(b for b in (_blob(data_dir, t, rel) for t in tips) if b is not None))
+        if not bodies:
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(body)
+        dst.write_bytes(bodies[0])
         rescued += 1
+        for body in bodies[1:]:
+            if not rel.endswith(".json"):
+                continue  # content-addressed blobs: one version is the right one
+            sib, sib_body = _collision_sibling(rel, body)
+            if not (outbox / sib).exists():
+                (outbox / sib).write_bytes(sib_body)
+                rescued += 1
     if rescued:
         print(f"sync: rescued {rescued} unpushed file(s) into the outbox before reset",
               file=sys.stderr)
