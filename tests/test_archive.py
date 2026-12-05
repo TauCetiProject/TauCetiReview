@@ -119,7 +119,7 @@ class Sync(unittest.TestCase):
         disc = siblings[0].rsplit("-", 1)[1][:-len(".json")]
         record = json.loads(self.remote_file(siblings[0]))
         self.assertEqual(record, {"round_id": f"a-{disc}", "other": 1})
-        self.assertIn("preserved outbox copy", self.stderr)
+        self.assertIn("collision at a.json; preserved outbox copy as a-", self.stderr)
         # The same collision again adds nothing: the sibling is already upstream.
         self.put("records/rounds/1/a.json", '{"round_id": "a", "other": 1}\n')
         self.assertEqual(self.sync(), 0)
@@ -142,6 +142,46 @@ class Sync(unittest.TestCase):
         self.assertEqual(self.remote_file("records/runs/1/lost.json"), b'{"run_id": "lost"}\n')
         self.assertEqual(self.remote_file("records/runs/2/other.json"), b"{}\n")
         self.assertIn("rescued 1 unpushed file", self.stderr)
+
+    def test_a_detached_head_is_rescued_and_reattached(self):
+        self.put("records/runs/1/first.json", "{}\n")
+        self.sync()
+        work = self.root / "work"
+        git(self.data, "worktree", "add", "-q", "--detach", str(work), "main")
+        (work / "records/runs/1/detached.json").write_text("{}\n")
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "detached, local only")
+        detached = git(work, "rev-parse", "HEAD")
+        git(self.data, "worktree", "remove", "--force", str(work))
+        git(self.data, "update-ref", "--no-deref", "HEAD", detached)  # HEAD detached, off main
+        # Every push rejected: the detached commit's file is rescued, and HEAD follows local main.
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.put("records/runs/1/next.json", "{}\n")
+        with self.assertRaisesRegex(RuntimeError, "outbox kept"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                archive.sync(self.outbox, self.data, remote=str(self.remote), retries=1)
+        self.assertTrue((self.outbox / "records/runs/1/detached.json").is_file())
+        self.assertEqual(git(self.data, "symbolic-ref", "HEAD"), "refs/heads/main")
+        self.assertEqual(git(self.data, "show", "HEAD:records/runs/1/next.json"), "{}")
+        hook.unlink()
+        self.assertEqual(self.sync(), 2)
+        self.assertEqual(self.remote_file("records/runs/1/detached.json"), b"{}\n")
+        self.assertEqual(git(self.data, "rev-parse", "HEAD"), git(self.remote, "rev-parse", "main"))
+
+    def test_a_checkout_shows_the_outbox_even_when_every_push_fails(self):
+        subprocess.run(["git", "clone", "-q", str(self.remote), str(self.data)], check=True,
+                       capture_output=True)
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.put("records/rounds/7/g.json", "{}\n")
+        with self.assertRaisesRegex(RuntimeError, "outbox kept"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                archive.sync(self.outbox, self.data, remote=str(self.remote), retries=1)
+        self.assertTrue((self.data / "records/rounds/7/g.json").is_file())
+        self.assertEqual(git(self.data, "status", "--porcelain"), "")
 
     def test_lfs_routing_refuses_to_sync(self):
         self.upstream({".gitattributes": "*.gz filter=lfs diff=lfs merge=lfs -text\n"})

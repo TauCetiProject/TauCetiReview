@@ -172,14 +172,20 @@ def _rescue_unpushed(data_dir, outbox, base):
     is not already in the outbox. Rebuilding is only safe because the outbox is the source of
     truth; this guard upholds that invariant even if a prior run committed locally but never
     pushed. Contents come from the commit, so no working tree is needed."""
-    r = _git(["log", "--name-only", "--diff-filter=A", "--pretty=format:",
-              f"{base}..HEAD"], data_dir, check=False)
+    # HEAD and local main: an indexless clone's HEAD may have been left detached.
+    tips = [t for t in ("HEAD", "refs/heads/main")
+            if _git(["rev-parse", "--verify", "--quiet", f"{t}^{{commit}}"], data_dir,
+                    check=False).returncode == 0]
+    if not tips:
+        return
+    r = _git(["log", "--name-only", "--diff-filter=A", "--pretty=format:", *tips, "--not", base],
+             data_dir, check=False)
     rescued = 0
     for rel in {l.strip() for l in r.stdout.splitlines() if l.strip()}:
         dst = outbox / rel
         if dst.exists():
             continue
-        body = _blob(data_dir, "HEAD", rel)
+        body = next((b for b in (_blob(data_dir, t, rel) for t in tips) if b is not None), None)
         if body is None:
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -233,23 +239,29 @@ def _existing(data_dir, base, rels):
     return found
 
 
-def _store(data_dir, bodies):
-    """Write blobs (one batch) and return their ids, in order."""
+def _store(data_dir, paths):
+    """Write the files at these absolute paths as blobs (one batch, raw bytes); their ids, in order."""
+    if not paths:
+        return []
+    r = _git(["hash-object", "-w", "--no-filters", "--stdin-paths"], data_dir,
+             input="".join(f"{p}\n" for p in paths))
+    ids = r.stdout.split()
+    if len(ids) != len(paths):
+        raise RuntimeError("git hash-object returned the wrong number of ids")
+    return ids
+
+
+def _store_bytes(data_dir, bodies):
+    """Write these contents as blobs, through temporary files in the clone's Git directory."""
     if not bodies:
         return []
-    ids = []
     with tempfile.TemporaryDirectory(dir=data_dir / ".git", prefix="archive-blobs-") as tmp:
         paths = []
         for i, body in enumerate(bodies):
             path = pathlib.Path(tmp) / str(i)
             path.write_bytes(body)
-            paths.append(str(path))
-        r = _git(["hash-object", "-w", "--no-filters", "--stdin-paths"], data_dir,
-                 input="".join(p + "\n" for p in paths))
-        ids = r.stdout.split()
-    if len(ids) != len(bodies):
-        raise RuntimeError("git hash-object returned the wrong number of ids")
-    return ids
+            paths.append(path)
+        return _store(data_dir, paths)
 
 
 def _tree(data_dir, base, additions):
@@ -319,25 +331,28 @@ def sync(outbox, data_dir, remote="", retries=5):
                     data_dir).stdout.strip()
         _rescue_unpushed(data_dir, outbox, base)
         _assert_no_lfs(data_dir, base)
+        if not checked_out:
+            # Commits go to local main; keep HEAD on it (the worker's attribution reads HEAD).
+            _git(["symbolic-ref", "HEAD", "refs/heads/main"], data_dir)
         entries = [p for p in sorted(outbox.rglob("*")) if p.is_file()]
         rels = [src.relative_to(outbox).as_posix() for src in entries]
-        bodies = [src.read_bytes() for src in entries]
-        ids = _store(data_dir, bodies)
+        # Hashed in place, so a long outage's backlog is never held in memory.
+        ids = _store(data_dir, [src.absolute() for src in entries])
         upstream = _existing(data_dir, base, rels)
         additions, siblings = {}, {}
-        for rel, body, sha in zip(rels, bodies, ids):
+        for src, rel, sha in zip(entries, rels, ids):
             if rel not in upstream:
                 additions[rel] = sha
             elif rel.endswith(".json") and upstream[rel] != (sha, "blob"):
-                sib, sib_body = _collision_sibling(rel, body)
-                siblings.setdefault(sib, sib_body)
+                sib, sib_body = _collision_sibling(rel, src.read_bytes())
+                siblings.setdefault(sib, (rel, sib_body))
         if siblings:
             present = _existing(data_dir, base, sorted(siblings))
             fresh = [s for s in sorted(siblings) if s not in present and s not in additions]
-            for sib, sha in zip(fresh, _store(data_dir, [siblings[s] for s in fresh])):
+            for sib, sha in zip(fresh, _store_bytes(data_dir, [siblings[s][1] for s in fresh])):
                 additions[sib] = sha
-                print(f"sync: collision at {pathlib.PurePosixPath(sib).name}; preserved outbox "
-                      f"copy as {pathlib.PurePosixPath(sib).name}", file=sys.stderr)
+                print(f"sync: collision at {pathlib.PurePosixPath(siblings[sib][0]).name}; "
+                      f"preserved outbox copy as {pathlib.PurePosixPath(sib).name}", file=sys.stderr)
         tree = _tree(data_dir, base, additions)
         if tree == _git(["rev-parse", f"{base}^{{tree}}"], data_dir).stdout.strip():
             _settle(data_dir, base, checked_out)
@@ -350,9 +365,8 @@ def sync(outbox, data_dir, remote="", retries=5):
         # Local main first: a push that fails leaves the commit where the rescue finds it.
         _git(["update-ref", "refs/heads/main", commit], data_dir)
         push = _git(["push", "-q", "origin", f"{commit}:refs/heads/main"], data_dir, check=False)
+        _settle(data_dir, commit, checked_out)  # an existing tree shows the outbox either way
         if push.returncode == 0:
-            if checked_out:
-                _settle(data_dir, commit, checked_out)
             _drain(outbox, entries)
             return len(entries)
         last = push.stderr.strip()[-300:]
