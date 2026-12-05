@@ -43,11 +43,12 @@ PHASED_RUBRICS = {"quality-pass": {
 # of. The merge gate is unaffected: the rubric's row is required either way.
 #
 # roadmap-report (correctness): a PR that departs from its roadmap target because the roadmap's
-# statement is wrong carries a roadmap report in its description. Set the cutoffs as for
-# quality-pass once Tau Ceti's workers write the report.
+# statement is wrong carries a roadmap report in its description. Tau Ceti's workers write the
+# report since TauCetiProject/TauCetiWorker#1007 (merged 2026-12-04). The cutoffs are set ahead of
+# the newest PR on each forge that day (GitHub #52980, Forgejo #11665), as for quality-pass.
 PHASED_CLAUSES = {"correctness": {"roadmap-report": {
-    "TauCetiProject/TauCeti": None,
-    "forgejo:https://git.taucetiproject.org/TauCetiProject/TauCeti": None,
+    "TauCetiProject/TauCeti": 55000,
+    "forgejo:https://git.taucetiproject.org/TauCetiProject/TauCeti": 13500,
 }}}
 
 
