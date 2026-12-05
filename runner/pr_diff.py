@@ -46,6 +46,10 @@ import sys
 import tempfile
 
 from tauceti_tools import git_inputs
+try:
+    from . import tree_snapshots
+except ImportError:
+    import tree_snapshots
 from tauceti_tools.git_inputs import (INDEX_ABBREV, MAX_BYTES, MAX_FETCH_BYTES, FETCH_TIMEOUT, DIFF_TIMEOUT,
                                      PREPARATION_WAIT_EXIT as PREPARATION_WAIT_EXIT, PreparationUnavailable, transport_unavailable, _git_env)
 
@@ -58,7 +62,8 @@ _changed_blobs = git_inputs._changed_blobs
 
 
 def git_diff(remote, merge_base, head, diff_out=None, limit=MAX_BYTES,
-             fetch_limit=MAX_FETCH_BYTES, source_dir=None, cache_dir=None, environment=None):
+             fetch_limit=MAX_FETCH_BYTES, source_dir=None, cache_dir=None, environment=None,
+             shared_trees=None):
     """Diff `merge_base..head` from a throwaway bare clone of `remote`. Only the two commits'
     trees (blobless, depth 1) are fetched, then, when `diff_out` is given, exactly the changed
     files' blobs, all under `fetch_limit` bytes in total. git never fetches lazily after that
@@ -67,6 +72,8 @@ def git_diff(remote, merge_base, head, diff_out=None, limit=MAX_BYTES,
     If source_dir is given, fetch both endpoint trees with their blobs once,
     generate the identical patch, then check out the head there without Git
     administration. None limits stream without an application byte ceiling.
+    With `shared_trees` (a host directory of read-only tree snapshots), files the
+    head shares with a snapshot are hard-linked instead (runner/tree_snapshots.py).
     Raises RuntimeError on failure, or PreparationUnavailable for transport/host
     failures that a fleet caller should retry before inference."""
     if not (merge_base and head):
@@ -101,14 +108,53 @@ def git_diff(remote, merge_base, head, diff_out=None, limit=MAX_BYTES,
             # discarded, instead of in the cache, where it would fail every later review.
             os.mkdir(source_dir)
             try:
-                with tempfile.TemporaryDirectory(prefix="pr-index-", dir=parent) as private:
-                    _git(d, ["--work-tree", os.fspath(source_dir), "checkout", "--force", head, "--", "."],
-                         {**local, "GIT_INDEX_FILE": os.path.join(private, "index")}, DIFF_TIMEOUT,
-                         limit=limit)
+                _materialize(d, local, merge_base, head, source_dir, parent, limit, shared_trees)
             except BaseException:
                 shutil.rmtree(source_dir, ignore_errors=True)
                 raise
     return [p.decode("utf-8", "surrogateescape") for p in names.split(b"\0") if p]
+
+
+def _checkout(d, env, commit, work_tree, parent, limit, paths=None):
+    """Write `commit`'s version of `paths` (default: the whole tree) into `work_tree`."""
+    with tempfile.TemporaryDirectory(prefix="pr-index-", dir=parent) as private:
+        env = {**env, "GIT_INDEX_FILE": os.path.join(private, "index")}
+        if paths is None:
+            _git(d, ["--work-tree", os.fspath(work_tree), "checkout", "--force", commit, "--", "."],
+                 env, DIFF_TIMEOUT, limit=limit)
+        else:
+            _git(d, ["--work-tree", os.fspath(work_tree), "checkout", "--force", commit,
+                     "--pathspec-from-file=-", "--pathspec-file-nul"],
+                 {**env, "GIT_LITERAL_PATHSPECS": "1"}, DIFF_TIMEOUT, limit=limit,
+                 stdin=b"".join(path + b"\0" for path in paths))
+
+
+def _materialize(d, env, merge_base, head, source_dir, parent, limit, shared_trees):
+    """Check out `head` into the empty `source_dir`, linking files a shared snapshot has."""
+    if shared_trees:
+        def listing(commit):
+            return _git(d, ["ls-tree", "-r", "-z", "--full-tree", commit], env, DIFF_TIMEOUT, limit=None)
+
+        def write_base(destination):
+            os.mkdir(destination)
+            _checkout(d, env, merge_base, destination, parent, limit)
+            return listing(merge_base)
+
+        def publish_base():
+            tree_snapshots.publish(shared_trees, merge_base, write_base)
+
+        try:
+            linked, written = tree_snapshots.materialize(
+                shared_trees, tree_snapshots.parse_listing(listing(head)), merge_base, source_dir,
+                checkout_paths=lambda paths: _checkout(d, env, head, source_dir, parent, limit, paths),
+                publish_base=publish_base)
+            print(f"Linked {linked} shared source files; checked out {written}", file=sys.stderr)
+            return
+        except tree_snapshots.Unshared as reason:
+            print(f"tauceti-review: checking out the whole head: {reason}", file=sys.stderr)
+            shutil.rmtree(source_dir)
+            os.mkdir(source_dir)
+    _checkout(d, env, head, source_dir, parent, limit)
 
 
 def _gh_api(path, jq):

@@ -146,7 +146,7 @@ def borrowed(directory, pin):
     finally:
         held.close()
         if root is not None:
-            for error in collect(directory)["errors"]:
+            for error in _collect(directory)["errors"]:
                 _notice(error)
 
 
@@ -174,7 +174,7 @@ def publish(directory, pin, checkout):
             stage.mkdir(mode=0o700)
             try:
                 (stage / "ready.json").write_text(json.dumps(dict(OWNER, revision=pin)))
-                copy_tree(checkout, stage / "source")
+                copy_tree(checkout, stage / "source", share=False)
                 if not _ready(stage, pin):
                     raise ValueError("Mathlib source is incomplete")
                 for directory_path, dirs, files in os.walk(stage, topdown=False):
@@ -204,7 +204,21 @@ def publish(directory, pin, checkout):
 
 
 def collect(directory, *, now=None, dry=False):
-    """Collect owned, unleased old publications and interrupted staging/trash."""
+    """Collect owned, unleased old publications and interrupted staging/trash.
+
+    The same directory's reviewed-repository tree snapshots are collected too, so
+    the Worker's cleanup command covers them without knowing their layout."""
+    result = _collect(directory, now=now, dry=dry)
+    try:
+        from . import tree_snapshots
+    except ImportError:
+        import tree_snapshots
+    for key, values in tree_snapshots.collect(directory, now=now, dry=dry).items():
+        result[key].extend(values)
+    return result
+
+
+def _collect(directory, *, now=None, dry=False):
     result = dict(removed=[], protected=[], errors=[])
     if not directory or not _supported():
         return result
