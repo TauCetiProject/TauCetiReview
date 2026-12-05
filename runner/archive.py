@@ -184,17 +184,21 @@ def _rescue_unpushed(data_dir, outbox, base):
     rescued = 0
     for rel in {l.strip() for l in r.stdout.splitlines() if l.strip()}:
         dst = outbox / rel
-        if dst.exists():
-            continue
-        # Both tips may have added the path with different content: keep every version, the
-        # second as a collision sibling, as sync would for an upstream record.
+        # Both tips may have added the path, each with its own content, and the outbox may hold a
+        # third: keep every version, extra ones as collision siblings, as sync would upstream.
         bodies = list(dict.fromkeys(b for b in (_blob(data_dir, t, rel) for t in tips) if b is not None))
-        if not bodies:
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(bodies[0])
-        rescued += 1
-        for body in bodies[1:]:
+        if dst.exists():
+            held = dst.read_bytes()
+            bodies = [b for b in bodies if b != held]
+            extra = bodies
+        else:
+            if not bodies:
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(bodies[0])
+            rescued += 1
+            extra = bodies[1:]
+        for body in extra:
             if not rel.endswith(".json"):
                 continue  # content-addressed blobs: one version is the right one
             sib, sib_body = _collision_sibling(rel, body)

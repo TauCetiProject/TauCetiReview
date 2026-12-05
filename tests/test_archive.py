@@ -198,6 +198,7 @@ class Sync(unittest.TestCase):
         git(self.data, "update-ref", "refs/heads/main", tips[0])
         git(self.data, "update-ref", "--no-deref", "HEAD", tips[1])
         self.put("records/runs/1/next.json", "{}\n")
+        self.put("records/runs/1/x.json", '{"run_id": "x", "v": 2}\n')  # the outbox holds HEAD's
         self.assertEqual(self.sync(), 3)
         names = git(self.remote, "ls-tree", "--name-only", "main", "records/runs/1/").split()
         versions = sorted(json.loads(self.remote_file(n)).get("v") for n in names if "/x" in n)
