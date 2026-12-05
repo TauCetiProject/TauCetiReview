@@ -15,6 +15,7 @@ import tempfile
 import pathlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "runner"))
+os.environ.setdefault("TAUCETI_SCOREBOARD_SIGNERS", "reviewer")
 import sweep  # noqa: E402
 import merge_from_scoreboard as mfs  # noqa: E402
 import merge as mfs_merge  # noqa: E402
@@ -141,7 +142,7 @@ def _scoreboard(head, states, updated="2026-06-26T00:00:00Z", mode="commit", mer
     if mode is not None:
         payload["mode"] = mode
     meta = "<!--tauceti-meta:v1 " + json.dumps(payload) + "-->"
-    return [{"body": "<!--tauceti-scoreboard-->\n" + meta, "updated_at": updated}]
+    return [{"body": "<!--tauceti-scoreboard-->\n" + meta, "updated_at": updated, "author": "reviewer"}]
 
 
 def _marker(head, expires_at):
