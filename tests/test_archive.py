@@ -143,13 +143,42 @@ class Sync(unittest.TestCase):
         self.assertEqual(self.remote_file("records/runs/2/other.json"), b"{}\n")
         self.assertIn("rescued 1 unpushed file", self.stderr)
 
-    def test_lfs_routing_without_git_lfs_refuses_to_sync(self):
+    def test_lfs_routing_refuses_to_sync(self):
         self.upstream({".gitattributes": "*.gz filter=lfs diff=lfs merge=lfs -text\n"})
         self.put("blobs/ab/abc.gz", b"x")
-        with patch.object(archive.shutil, "which", lambda name: None):
-            with self.assertRaisesRegex(RuntimeError, "Git LFS"):
-                self.sync()
+        for which in (lambda name: None, lambda name: "/usr/bin/" + name):
+            with patch.object(archive.shutil, "which", which):
+                with self.assertRaisesRegex(RuntimeError, "Git LFS"):
+                    self.sync()
         self.assertTrue((self.outbox / "blobs/ab/abc.gz").exists())
+
+    def test_a_relative_data_dir_works(self):
+        self.put("records/runs/1/r.json", "{}\n")
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, cwd)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(archive.sync("store/outbox", "cache/data", remote=str(self.remote)), 1)
+        self.assertEqual(self.remote_file("records/runs/1/r.json"), b"{}\n")
+
+    def test_main_advancing_before_the_push_keeps_both_writers(self):
+        real = archive._git
+        raced = []
+
+        def git(args, cwd, **kw):
+            if args[0] == "push" and not raced:
+                raced.append(True)
+                self.upstream({"records/runs/9/theirs.json": "{}\n"})  # lands between fetch and push
+            return real(args, cwd, **kw)
+
+        self.put("records/runs/1/ours.json", "{}\n")
+        with patch.object(archive, "_git", git):
+            self.assertEqual(self.sync(), 1)
+        self.assertEqual(raced, [True])
+        self.assertEqual(self.remote_file("records/runs/1/ours.json"), b"{}\n")
+        self.assertEqual(self.remote_file("records/runs/9/theirs.json"), b"{}\n")
+        self.assertEqual(self.remote_file("records/rounds/1/a.json"), b'{"round_id": "a"}\n')
+        self.assertEqual(git(["rev-list", "--count", "main"], self.remote).stdout.strip(), "3")  # seed, theirs, ours
 
     def test_a_rejected_push_is_retried_on_the_new_main_and_kept_locally(self):
         hook = self.remote / "hooks" / "pre-receive"

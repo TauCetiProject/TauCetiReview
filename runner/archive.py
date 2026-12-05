@@ -157,12 +157,14 @@ def _blob(data_dir, rev, rel):
 
 
 def _assert_no_lfs(data_dir, rev):
-    """The store is plain gzipped blobs today, no Git LFS. If a .gitattributes ever starts routing
-    paths through LFS and git-lfs is absent, fail loudly rather than push broken pointer files."""
+    """The store is plain gzipped blobs today, no Git LFS. Sync writes blobs as raw bytes (no clean
+    filters), so if a .gitattributes ever starts routing paths through LFS, fail loudly rather
+    than push content where LFS pointers belong, whether or not git-lfs is installed."""
     ga = _blob(data_dir, rev, ".gitattributes")
-    if ga is not None and b"filter=lfs" in ga and not shutil.which("git-lfs"):
-        raise RuntimeError(f"{DATA_REPO} now uses Git LFS but git-lfs is not installed; install "
-                           "it before syncing to avoid committing corrupt pointer files")
+    if ga is not None and b"filter=lfs" in ga:
+        raise RuntimeError(f"{DATA_REPO} now uses Git LFS, which archive sync does not support; "
+                           "teach it LFS before syncing to avoid committing content LFS expects as "
+                           "pointer files")
 
 
 def _rescue_unpushed(data_dir, outbox, base):
@@ -295,7 +297,8 @@ def sync(outbox, data_dir, remote="", retries=5):
     mid-operation can never wedge the clone. New clones have no working tree (`--no-checkout`);
     an older clone's tree is kept current (`_checked_out`). Returns the number of files landed."""
     outbox = pathlib.Path(outbox)
-    data_dir = pathlib.Path(data_dir)
+    # Absolute: Git runs inside the clone, and is handed paths of files made under it.
+    data_dir = pathlib.Path(data_dir).absolute()
     url = remote or f"https://github.com/{DATA_REPO}"
     if not (data_dir / ".git").is_dir():
         data_dir.parent.mkdir(parents=True, exist_ok=True)
