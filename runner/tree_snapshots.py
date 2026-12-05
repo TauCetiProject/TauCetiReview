@@ -21,6 +21,7 @@ its snapshot's collection, so a review never depends on the snapshot afterwards.
 """
 import concurrent.futures
 import contextlib
+import contextvars
 import errno
 import json
 import os
@@ -217,14 +218,24 @@ def publish(directory, commit, checkout):
         return False
 
 
-@contextlib.contextmanager
-def _inherited(lock):
-    """Pass the publication lock to Git children, so it outlives a killed publisher's Git."""
+def _lock_passing():
+    """TauCetiTools' git_inputs if its Git launcher passes held locks to Git, else None."""
     try:
         from tauceti_tools import git_inputs
     except ImportError:
-        yield
-        return
+        return None
+    held = getattr(git_inputs, "_HELD_LOCKS", None)
+    return git_inputs if isinstance(held, contextvars.ContextVar) else None
+
+
+@contextlib.contextmanager
+def _inherited(lock):
+    """Pass the publication lock to Git children, so it outlives a killed publisher's Git.
+
+    A TauCetiTools without held-lock passing cannot give that guarantee: do not publish."""
+    git_inputs = _lock_passing()
+    if git_inputs is None:
+        raise RuntimeError("this TauCetiTools cannot pass the publication lock to Git")
     token = git_inputs._HELD_LOCKS.set((*git_inputs._HELD_LOCKS.get(), lock))
     try:
         yield

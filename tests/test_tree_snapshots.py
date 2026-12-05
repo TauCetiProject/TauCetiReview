@@ -222,6 +222,13 @@ class SharedTrees(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertEqual(git_inputs._HELD_LOCKS.get(), ())
 
+    def test_tools_without_held_locks_never_publish(self):
+        with patch.object(tree_snapshots, "_lock_passing", return_value=None):
+            linked = self.prepare()
+        self.assertIn("cannot pass the publication lock", self.log)
+        self.assertFalse((self.snapshots / self.base).exists())
+        self.assertEqual(contents(linked), contents(self.prepare(shared=False)))
+
     def test_plan_requires_path_mode_and_blob(self):
         head = {b"a": (b"100644", b"blob", b"1", b"9"), b"b": (b"100755", b"blob", b"2", b"9"),
                 b"c": (b"120000", b"blob", b"3", b"9"), b"d": (b"160000", b"commit", b"4", b"-")}
