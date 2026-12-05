@@ -344,6 +344,57 @@ class Sync(unittest.TestCase):
             self.assertEqual(self.sync(), 1)
         self.assertEqual(seen, [True])
 
+    def test_a_line_separator_in_a_name_cannot_shift_lookups(self):
+        self.upstream({"records/runs/1/b.json": '{"run_id": "b"}\n'})
+        self.put("records/runs/1/a\u2028x.json", "{}\n")
+        self.put("records/runs/1/b.json", '{"run_id": "b", "other": 1}\n')
+        self.assertEqual(self.sync(), 2)
+        # The existing record is kept, and the different outbox copy is preserved beside it.
+        self.assertEqual(self.remote_file("records/runs/1/b.json"), b'{"run_id": "b"}\n')
+        self.assertEqual(self.remote_file("records/runs/1/a\u2028x.json"), b"{}\n")
+        self.assertIn("preserved outbox copy", self.stderr)
+
+    def test_unpushed_records_with_unusual_names_are_rescued_exactly(self):
+        self.put("records/runs/1/first.json", "{}\n")
+        self.sync()
+        rel = "records/runs/5/caf\u00e9 x.json"
+        git(self.data, "update-ref", "refs/heads/main",
+            self.local_commit({rel: b'{"run_id": "c"}\n'}))
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(self.remote_file(rel), b'{"run_id": "c"}\n')
+
+    def test_a_failed_history_read_keeps_the_unpushed_commit(self):
+        self.put("records/runs/1/first.json", "{}\n")
+        self.sync()
+        commit = self.local_commit({"records/runs/5/x.json": b"{}\n"})
+        git(self.data, "update-ref", "refs/heads/main", commit)
+        real = archive._git
+
+        def failing(args, cwd, *a, **k):
+            if args[:1] == ["log"]:
+                args = ["log", "--no-such-option"]
+            return real(args, cwd, *a, **k)
+
+        self.put("records/runs/1/second.json", "{}\n")
+        with patch.object(archive, "_git", failing), self.assertRaises(RuntimeError):
+            self.sync()
+        self.assertEqual(git(self.data, "rev-parse", "refs/heads/main"), commit)
+
+    def test_git_children_hold_the_archive_lock_too(self):
+        self.put("records/runs/1/r.json", "{}\n")
+        held = []
+        real = archive.subprocess.run
+
+        def run(args, *a, **k):
+            if args[:2] == ["git", "push"]:
+                held.append(bool(k.get("pass_fds")))
+            return real(args, *a, **k)
+
+        with patch.object(archive.subprocess, "run", run):
+            self.assertEqual(self.sync(), 1)
+        self.assertEqual(held, [True])
+        self.assertEqual(archive._HELD, [])
+
     def test_sync_holds_the_archive_lock(self):
         self.put("records/runs/1/r.json", "{}\n")
         seen = []

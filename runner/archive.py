@@ -128,8 +128,14 @@ def archive_post(outbox, record):
     return write_record(outbox, f"records/posts/{record['pr']}/{rid}.json", record)
 
 
-def _git(args, cwd, check=True, input=None, binary=False):
-    r = subprocess.run(["git", *args], cwd=cwd, text=not binary, capture_output=True, input=input)
+# The sync lock's descriptor while a sync holds it. Every Git child inherits it, so the flock lasts
+# as long as any Git process this sync started, even one that outlives a killed sync.
+_HELD = []
+
+
+def _git(args, cwd, check=True, input=None, binary=False, env=None):
+    r = subprocess.run(["git", *args], cwd=cwd, text=not binary, capture_output=True, input=input,
+                       env=env, pass_fds=tuple(_HELD))
     if check and r.returncode != 0:
         err = r.stderr if not binary else r.stderr.decode(errors="replace")
         raise RuntimeError(f"git {' '.join(args)} failed: {err[-500:]}")
@@ -190,9 +196,11 @@ def _rescue_unpushed(data_dir, outbox, base):
             tips.append(r.stdout.strip())
     if not tips:
         return
-    r = _git(["log", "--name-only", "--diff-filter=A", "--pretty=format:", *tips, "--not", base],
-             data_dir, check=False)
-    rels = sorted({l.strip() for l in r.stdout.splitlines() if l.strip()})
+    # NUL-separated and unquoted, so every path comes back exactly; a failed walk stops the sync
+    # before the local tips move (it is all that holds unpushed records).
+    r = _git(["log", "-z", "--name-only", "--diff-filter=A", "--pretty=format:", *tips, "--not",
+              base], data_dir)
+    rels = sorted({rel for rel in r.stdout.split("\0") if rel.strip()})
     if not rels:
         return
     # One batched lookup of every path at base and at each tip; bodies only for what is missing.
@@ -304,7 +312,8 @@ def _blobs(data_dir, ids):
     if not ids:
         return
     process = subprocess.Popen(["git", "cat-file", "--batch"], cwd=data_dir, stdin=subprocess.PIPE,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               pass_fds=tuple(_HELD))
 
     def feed():
         with contextlib.suppress(BrokenPipeError):
@@ -338,13 +347,22 @@ def _existing(data_dir, base, rels, raw=False):
     if not rels:
         return {}
     names = rels if raw else [f"{base}:{rel}" for rel in rels]
-    r = _git(["cat-file", "--batch-check=%(objectname) %(objecttype)"], data_dir,
-             input="".join(f"{n}\n" for n in names))
+    # NUL-framed both ways: a name holding a newline or any other line break cannot shift answers.
+    r = _git(["cat-file", "-Z", "--batch-check=%(objectname) %(objecttype)"], data_dir,
+             input="".join(f"{n}\0" for n in names))
+    answers = r.stdout.split("\0")
+    if answers[-1] == "":
+        answers.pop()
+    if len(answers) != len(names):
+        raise RuntimeError("git cat-file answered the wrong number of names")
     found = {}
-    for rel, line in zip(rels, r.stdout.splitlines()):
-        parts = line.split()
-        if len(parts) == 2 and parts[1] != "missing":
-            found[rel] = (parts[0], parts[1])
+    for rel, name, line in zip(rels, names, answers):
+        if line == f"{name} missing":
+            continue
+        parts = line.split(" ")
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", parts[0]):
+            raise RuntimeError(f"git cat-file gave an unexpected answer for {name!r}")
+        found[rel] = (parts[0], parts[1])
     return found
 
 
@@ -352,6 +370,8 @@ def _store(data_dir, paths):
     """Write the files at these absolute paths as blobs (one batch, raw bytes); their ids, in order."""
     if not paths:
         return []
+    if bad := [p for p in paths if "\n" in str(p)]:
+        raise RuntimeError(f"archive paths cannot hold a newline: {str(bad[0])!r}")
     r = _git(["hash-object", "-w", "--no-filters", "--stdin-paths"], data_dir,
              input="".join(f"{p}\n" for p in paths))
     ids = r.stdout.split()
@@ -381,16 +401,12 @@ def _tree(data_dir, base, additions):
     env_index = {"GIT_INDEX_FILE": index}
     try:
         def git(args, **kw):
-            r = subprocess.run(["git", *args], cwd=data_dir, text=True, capture_output=True,
-                               env={**os.environ, **env_index}, **kw)
-            if r.returncode != 0:
-                raise RuntimeError(f"git {' '.join(args)} failed: {r.stderr[-500:]}")
-            return r.stdout.strip()
+            return _git(args, data_dir, env={**os.environ, **env_index}, **kw).stdout.strip()
 
         git(["read-tree", base])
         if additions:
-            git(["update-index", "--add", "--index-info"],
-                input="".join(f"100644 {sha}\t{rel}\n" for rel, sha in sorted(additions.items())))
+            git(["update-index", "-z", "--add", "--index-info"],
+                input="".join(f"100644 {sha}\t{rel}\0" for rel, sha in sorted(additions.items())))
         return git(["write-tree"])
     finally:
         with contextlib.suppress(FileNotFoundError):
@@ -432,9 +448,13 @@ def sync(outbox, data_dir, remote="", retries=5):
     # an attempt that may check that tree out. The remote changes under it too, never mid-push.
     with open(data_dir / ".git" / SYNC_LOCK, "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if remote:
-            _git(["remote", "set-url", "origin", remote], data_dir)
-        return _sync_locked(outbox, data_dir, retries)
+        _HELD.append(lock.fileno())
+        try:
+            if remote:
+                _git(["remote", "set-url", "origin", remote], data_dir)
+            return _sync_locked(outbox, data_dir, retries)
+        finally:
+            _HELD.remove(lock.fileno())
 
 
 def _sync_locked(outbox, data_dir, retries):
