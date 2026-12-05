@@ -18,6 +18,7 @@ Usage as a command:  python3 archive.py sync --store <store> --data-dir <clone> 
 """
 import argparse
 import contextlib
+import fcntl
 import gzip
 import hashlib
 import json
@@ -30,6 +31,7 @@ import sys
 import tempfile
 import threading
 
+SYNC_LOCK = "tauceti-archive-sync.lock"
 DATA_REPO = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData")
 
 # Conservative scrubbing for blob text that may quote tool/CLI output: known credential shapes
@@ -161,9 +163,12 @@ def _assert_no_lfs(data_dir, rev):
     """The store is plain gzipped blobs today, no Git LFS. Sync writes blobs as raw bytes (no clean
     filters), so if a .gitattributes ever starts routing paths through LFS, fail loudly rather
     than push content where LFS pointers belong, whether or not git-lfs is installed."""
-    names = _git(["ls-tree", "-r", "--name-only", rev], data_dir).stdout.splitlines()
-    attributes = [n for n in names if n == ".gitattributes" or n.endswith("/.gitattributes")]
-    if any(b"filter=lfs" in (_blob(data_dir, rev, n) or b"") for n in attributes):
+    # Reads only the attribute files of the tree, wherever they are (exit 1: no match).
+    r = _git(["grep", "-l", "-F", "filter=lfs", rev, "--", ".gitattributes",
+              ":(glob)**/.gitattributes"], data_dir, check=False)
+    if r.returncode not in (0, 1):
+        raise RuntimeError(f"could not check {DATA_REPO} for Git LFS: {r.stderr[-300:]}")
+    if r.returncode == 0:
         raise RuntimeError(f"{DATA_REPO} now uses Git LFS, which archive sync does not support; "
                            "teach it LFS before syncing to avoid committing content LFS expects as "
                            "pointer files")
@@ -212,20 +217,48 @@ def _rescue_unpushed(data_dir, outbox, base):
             # Both tips may have added the path, each with its own content, and the outbox may
             # hold a third: keep every version, extra ones as collision siblings, as sync would
             # upstream. The first tip's version takes the path when the outbox has none.
+            dst.parent.mkdir(parents=True, exist_ok=True)
             if held is None and oid == ids[0]:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(body)
+                _install(dst, body)
                 rescued += 1
                 continue
             if not rel.endswith(".json"):
+                if not _intact_blob(dst):
+                    _install(dst, body)  # an interrupted write left a damaged copy
+                    rescued += 1
                 continue  # content-addressed blobs: one version is the right one
             sib, sib_body = _collision_sibling(rel, body)
             if not (outbox / sib).exists():
-                (outbox / sib).write_bytes(sib_body)
+                _install(outbox / sib, sib_body)
                 rescued += 1
+            elif (outbox / sib).read_bytes() != sib_body:
+                raise RuntimeError(f"archive collision at {rel}: outbox sibling "
+                                   f"{pathlib.PurePosixPath(sib).name} already differs")
     if rescued:
         print(f"sync: rescued {rescued} unpushed file(s) into the outbox before reset",
               file=sys.stderr)
+
+
+def _install(path, body):
+    """Write `path` whole or not at all (rename from a temporary file beside it)."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(body)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def _intact_blob(path):
+    """Whether a content-addressed blob file holds what its name says (`blobs/<aa>/<sha>.gz`)."""
+    if not path.name.endswith(".gz") or len(path.name) != 64 + 3:
+        return True  # not a content-addressed blob: nothing to check against
+    try:
+        return hashlib.sha256(gzip.decompress(path.read_bytes())).hexdigest() == path.name[:-3]
+    except (OSError, EOFError, gzip.BadGzipFile):
+        return False
 
 
 def _collision_sibling(rel, body):
@@ -392,6 +425,14 @@ def sync(outbox, data_dir, remote="", retries=5):
     elif remote:
         _git(["remote", "set-url", "origin", remote], data_dir)
 
+    # The worker removes an old clone's working tree under this lock: it must never interleave with
+    # an attempt that may check that tree out.
+    with open(data_dir / ".git" / SYNC_LOCK, "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _sync_locked(outbox, data_dir, retries)
+
+
+def _sync_locked(outbox, data_dir, retries):
     last = ""
     for _ in range(retries):
         checked_out = _checked_out(data_dir)
@@ -423,13 +464,18 @@ def sync(outbox, data_dir, remote="", retries=5):
                 if oid != _blob_id(siblings[sib][1]):
                     raise RuntimeError(f"archive collision at {siblings[sib][0]}: sibling "
                                        f"{pathlib.PurePosixPath(sib).name} already differs upstream")
+            for sib in sorted(siblings):
+                # Another outbox file at the sibling's own path must hold the same record.
+                if sib in additions and additions[sib] != _blob_id(siblings[sib][1]):
+                    raise RuntimeError(f"archive collision at {siblings[sib][0]}: outbox file "
+                                       f"{pathlib.PurePosixPath(sib).name} already differs")
             fresh = [s for s in sorted(siblings) if s not in present and s not in additions]
             for sib, sha in zip(fresh, _store_bytes(data_dir, [siblings[s][1] for s in fresh])):
                 additions[sib] = sha
                 print(f"sync: collision at {pathlib.PurePosixPath(siblings[sib][0]).name}; "
                       f"preserved outbox copy as {pathlib.PurePosixPath(sib).name}", file=sys.stderr)
-        tree = _tree(data_dir, base, additions)
-        if tree == _git(["rev-parse", f"{base}^{{tree}}"], data_dir).stdout.strip():
+        tree = _tree(data_dir, base, additions) if additions else None
+        if tree is None or tree == _git(["rev-parse", f"{base}^{{tree}}"], data_dir).stdout.strip():
             _settle(data_dir, base, checked_out)
             _drain(outbox, entries)  # everything already upstream
             return 0

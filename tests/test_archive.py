@@ -230,6 +230,62 @@ class Sync(unittest.TestCase):
             self.sync()
         self.assertTrue((self.outbox / "records/rounds/1/a.json").exists())
 
+    def local_commit(self, files, *, at="main"):
+        """A local-only commit on `at`, made in a throwaway worktree; returns its id."""
+        work = self.root / f"work-{len(list(self.root.glob('work-*')))}"
+        git(self.data, "worktree", "add", "-q", "--detach", str(work), at)
+        for rel, body in files.items():
+            (work / rel).parent.mkdir(parents=True, exist_ok=True)
+            (work / rel).write_bytes(body)
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "local only")
+        commit = git(work, "rev-parse", "HEAD")
+        git(self.data, "worktree", "remove", "--force", str(work))
+        return commit
+
+    def test_divergent_tips_are_rescued_into_a_missing_outbox_directory(self):
+        self.put("records/runs/1/first.json", "{}\n")
+        self.sync()
+        a = self.local_commit({"records/runs/5/x.json": b'{"run_id": "x", "v": 1}\n'})
+        b = self.local_commit({"records/runs/5/x.json": b'{"run_id": "x", "v": 2}\n'})
+        git(self.data, "update-ref", "refs/heads/main", a)
+        git(self.data, "update-ref", "--no-deref", "HEAD", b)
+        self.assertFalse((self.outbox / "records/runs/5").exists())
+        self.assertEqual(self.sync(), 2)
+        names = git(self.remote, "ls-tree", "--name-only", "main", "records/runs/5/").split()
+        self.assertEqual(sorted(json.loads(self.remote_file(n))["v"] for n in names), [1, 2])
+
+    def test_a_damaged_blob_in_the_outbox_is_replaced_by_the_committed_one(self):
+        import gzip
+        import hashlib
+        data = b"transcript"
+        sha = hashlib.sha256(data).hexdigest()
+        rel = f"blobs/{sha[:2]}/{sha}.gz"
+        whole = gzip.compress(data, mtime=0)
+        self.put("records/runs/1/first.json", "{}\n")
+        self.sync()
+        git(self.data, "update-ref", "refs/heads/main", self.local_commit({rel: whole}))
+        self.put(rel, whole[:5])  # an interrupted write
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(self.remote_file(rel), whole)
+
+    def test_sync_holds_the_archive_lock(self):
+        self.put("records/runs/1/r.json", "{}\n")
+        seen = []
+        real = archive._sync_locked
+
+        def locked(*a, **k):
+            import fcntl
+            with open(self.data / ".git" / archive.SYNC_LOCK) as other:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seen.append(True)
+            return real(*a, **k)
+
+        with patch.object(archive, "_sync_locked", locked):
+            self.assertEqual(self.sync(), 1)
+        self.assertEqual(seen, [True])
+
     def test_nested_lfs_routing_refuses_to_sync(self):
         self.upstream({"blobs/.gitattributes": "*.gz filter=lfs diff=lfs merge=lfs -text\n"})
         self.put("blobs/ab/abc.gz", b"x")
