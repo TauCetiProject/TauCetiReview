@@ -269,13 +269,36 @@ resolved namespace, avoiding repeated access discovery in review subprocesses.
 
 Fleet host reviews can set `TAUCETI_REVIEW_MATHLIB_CACHE` (or
 `--mathlib-cache-dir`) to an absolute shared directory. Review caches clean source
-at the exact Mathlib commit in the fetched PR manifest, then creates its normal
-private writable input using reflinks where available. Cache misses and busy or
-unavailable entries use the existing private Git fetch. `--mathlib-dir` and
-`--no-mathlib` keep their existing precedence.
+at the exact Mathlib commit in the fetched PR manifest, then hard-links its
+read-only files into the workspace. Cache misses and busy or unavailable entries
+use the existing private Git fetch. `--mathlib-dir` and `--no-mathlib` keep their
+existing precedence.
+
+Review inputs share read-only files instead of copying them. A staged input tree
+(`--roadmap-dir`, `--mathlib-dir`, a cached Mathlib source) whose root directory
+grants no write permission is a publication: each of its files whose mode grants
+no write permission is hard-linked into the workspace; other files are
+copied as before (reflinks where available) and made writable. Directories are
+always private. The same cache directory holds `tree-snapshots-v1`: read-only
+checkouts of recent merge bases of the reviewed repository, each with the
+`git ls-tree -r -l` listing it came from. A review links every head file whose path,
+mode and blob id match a snapshot's and checks out only the rest from Git; it
+publishes its merge base's snapshot first when every snapshot would leave Git more
+than 5% (and 500) of the head's files. A head whose `.gitattributes` differ from the
+snapshot's, a snapshot file no longer read-only or of its blob's size, a link
+refused because the workspace is on another mount (a container bind mount), a busy
+snapshot, or any Git failure on the shared path gets the whole private checkout.
+A publisher's flock is inherited by its Git children, and each attempt stages
+under a fresh name, so a killed publisher's checkout cannot write into a later one. A linked file is
+the shared inode: nothing in the engine writes or changes the mode of an input,
+and reviewers reach inputs only through read-only tools and sandboxes (Codex's
+mounts the filesystem read-only, so chmod fails too), as they
+already reach the shared caches themselves. Snapshots are collected with the
+Mathlib sources: after a day, or beyond the newest eight after ten minutes, never
+the newest; a workspace's links survive their snapshot's removal.
 
 The `exact-sources-v1` subdirectory has an ownership record and stable per-commit
-file locks. A reader holds its lock only during copying; publication and cleanup
+file locks. A reader holds its lock only while staging; publication and cleanup
 require exclusive ownership. Published trees are never edited in place. Later
 acquisitions, or the Fleet cleanup command using the same collector, remove
 unleased publications after the existing repository-cache publication age of one

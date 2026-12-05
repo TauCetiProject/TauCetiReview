@@ -111,7 +111,8 @@ def need(tool, hint):
 
 
 def stage_tree(src, dst, *, ignore_extra=()):
-    """Copy a pre-staged input tree (roadmap / Mathlib) into the workspace. symlinks=True so a symlink
+    """Stage a pre-staged input tree (roadmap / Mathlib) into the workspace: read-only files (the host's
+    immutable snapshots) are hard-linked, others copied (runner/source_tree.py). symlinks=True so a symlink
     in the staged tree is copied AS a symlink, never dereferenced — a malicious/stray link can't pull
     host files into the reviewer workspace (and transcripts). Skip .git and heavy non-source dirs so a
     plain dev checkout doesn't blow disk/time. Fail loudly instead of tracebacking."""
@@ -326,18 +327,22 @@ def unreachable_head(error, head):
     return head in str(error) and re.search(r"not our ref|unadvertised object", str(error), re.I) is not None
 
 
-def prepare_review_source(repo, head, merge_base, work, number=None):
+def prepare_review_source(repo, head, merge_base, work, number=None, shared_trees=None):
     """One endpoint fetch supplies the canonical patch and exact source, without history.
 
     The base repository is tried first. When it cannot serve the head commit of PR `number`,
     the same exact commits are fetched from the PR's head repository instead.
+
+    `shared_trees` is the host's source cache directory: files the head shares with a published
+    read-only tree snapshot there are hard-linked rather than written (runner/tree_snapshots.py).
 
     Returns the PR-level diff guards this exact diff fails (see `diff_guard_violations`)."""
     if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (head, merge_base)):
         raise RuntimeError("invalid review comparison identity")
     source = review_source(repo)
     try:
-        return _prepare_review_source(source, source.repository.clone_url, head, merge_base, work)
+        return _prepare_review_source(source, source.repository.clone_url, head, merge_base, work,
+                                      shared_trees=shared_trees)
     except RuntimeError as error:
         if not unreachable_head(error, head):
             raise
@@ -346,7 +351,7 @@ def prepare_review_source(repo, head, merge_base, work, number=None):
             raise
         print(f"PR #{number} head {head[:12]} is not in the base repository; fetching it from {remote}",
               file=sys.stderr)
-        return _prepare_review_source(source, remote, head, merge_base, work)
+        return _prepare_review_source(source, remote, head, merge_base, work, shared_trees=shared_trees)
 
 
 _BUBBLE_PRIVATE_NETS = (
@@ -462,7 +467,7 @@ def _bubble_git_transport(remote, environment, *, gitconfig_path=None, env_map=N
     return proxied_remote, git_env
 
 
-def _prepare_review_source(source, remote, head, merge_base, work):
+def _prepare_review_source(source, remote, head, merge_base, work, shared_trees=None):
     partial = work / "diff.txt.partial"
     cache = CACHE_DIR / 'git' / source.cache_key
     fetch_remote, fetch_env = _bubble_git_transport(remote, source.git_environment())
@@ -472,7 +477,8 @@ def _prepare_review_source(source, remote, head, merge_base, work):
                                             diff_out=out, limit=None, fetch_limit=None,
                                             source_dir=work / 'code',
                                             cache_dir=cache,
-                                            environment=fetch_env)
+                                            environment=fetch_env,
+                                            shared_trees=shared_trees)
         os.replace(partial, work / 'diff.txt')
         repository_diff.write_paths(work / 'paths.z', paths)
         print(f"Prepared source and diff: {merge_base[:12]}..{head[:12]}", file=sys.stderr)
@@ -987,14 +993,17 @@ def _main(cleanup, leases, phase):
     ap.add_argument("--no-mathlib", action="store_true",
                     help="skip fetching the pinned Mathlib source (faster; reuse checks weaker)")
     ap.add_argument("--roadmap-dir", default="",
-                    help="use a pre-staged roadmap tree (copied into the workspace) instead of cloning "
+                    help="use a pre-staged roadmap tree (read-only files hard-linked, others copied into "
+                         "the workspace) instead of cloning "
                          "--roadmap-repo. For sandboxes whose network can't reach a second repo "
                          "(e.g. a repo-scoped review bubble): stage the roadmap on the host and mount it.")
     ap.add_argument("--mathlib-dir", default="",
-                    help="use a pre-staged Mathlib source tree (copied into the workspace) instead of "
+                    help="use a pre-staged Mathlib source tree (staged like --roadmap-dir) instead of "
                          "fetching it. Same motivation as --roadmap-dir; ignored with --no-mathlib.")
     ap.add_argument("--mathlib-cache-dir", default=os.environ.get("TAUCETI_REVIEW_MATHLIB_CACHE", ""),
-                    help="optional shared immutable Mathlib source cache; private preparation on a miss")
+                    help="optional shared immutable source cache: exact Mathlib sources and snapshots of "
+                         "the reviewed repository's trees, hard-linked into workspaces; private "
+                         "preparation on a miss")
     ap.add_argument("--repo-dir", default="",
                     help="path to a TauCetiReview checkout (default: auto-detect / cached clone)")
     ap.add_argument("--workdir", default="", help="workspace dir (default: a fresh temp dir)")
@@ -1279,7 +1288,8 @@ def _main(cleanup, leases, phase):
         if not merge_base:
             die(f"could not resolve the merge base of PR #{a.pr} ({base[:12]}...{head[:12]})")
         with preparation_step("exact Git source and diff"):
-            guards = tuple(prepare_review_source(a.repo, head, merge_base, work, number=int(a.pr)) or ())
+            guards = tuple(prepare_review_source(a.repo, head, merge_base, work, number=int(a.pr),
+                                                 shared_trees=a.mathlib_cache_dir or None) or ())
     except RuntimeError as error:
         if re.search(r"HTTP (?:404|422)|not our ref|unadvertised object", str(error), re.I):
             current, current_base = pr_ref_oids(a.repo, a.pr)
