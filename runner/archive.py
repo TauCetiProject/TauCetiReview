@@ -347,10 +347,14 @@ def _existing(data_dir, base, rels, raw=False):
     if not rels:
         return {}
     names = rels if raw else [f"{base}:{rel}" for rel in rels]
-    # NUL-framed both ways: a name holding a newline or any other line break cannot shift answers.
-    r = _git(["cat-file", "-Z", "--batch-check=%(objectname) %(objecttype)"], data_dir,
-             input="".join(f"{n}\0" for n in names))
-    answers = r.stdout.split("\0")
+    # Git splits these batches on "\n" alone (`-Z` needs Git 2.42; the worker image has 2.39), so
+    # a name with a newline is refused and answers are split on "\n" only, never on the other line
+    # breaks `str.splitlines` honours, which a record name may hold.
+    if bad := [n for n in names if "\n" in n]:
+        raise RuntimeError(f"archive paths cannot hold a newline: {bad[0]!r}")
+    r = _git(["cat-file", "--batch-check=%(objectname) %(objecttype)"], data_dir,
+             input="".join(f"{n}\n" for n in names))
+    answers = r.stdout.split("\n")
     if answers[-1] == "":
         answers.pop()
     if len(answers) != len(names):
