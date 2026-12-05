@@ -91,7 +91,7 @@ def _lock(root, pin, *, write=False, create=True):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
             raise ValueError("unrecognized source cache lock")
         fcntl.flock(fd, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-        yield
+        yield fd
     finally:
         os.close(fd)
 

@@ -133,7 +133,7 @@ def _materialize(d, env, merge_base, head, source_dir, parent, limit, shared_tre
     """Check out `head` into the empty `source_dir`, linking files a shared snapshot has."""
     if shared_trees:
         def listing(commit):
-            return _git(d, ["ls-tree", "-r", "-z", "--full-tree", commit], env, DIFF_TIMEOUT, limit=None)
+            return _git(d, ["ls-tree", "-r", "-z", "-l", "--full-tree", commit], env, DIFF_TIMEOUT, limit=None)
 
         def write_base(destination):
             os.mkdir(destination)
@@ -150,7 +150,9 @@ def _materialize(d, env, merge_base, head, source_dir, parent, limit, shared_tre
                 publish_base=publish_base)
             print(f"Linked {linked} shared source files; checked out {written}", file=sys.stderr)
             return
-        except tree_snapshots.Unshared as reason:
+        except (tree_snapshots.Unshared, RuntimeError) as reason:
+            # Any failure of the shared path, including Git's, gets the old private checkout
+            # into an emptied directory; a real Git or host failure recurs there and is raised.
             print(f"tauceti-review: checking out the whole head: {reason}", file=sys.stderr)
             shutil.rmtree(source_dir)
             os.mkdir(source_dir)

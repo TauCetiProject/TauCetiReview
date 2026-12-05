@@ -5,7 +5,7 @@ delete it again at the end. On a host running many reviews an hour, that is
 millions of inode allocations and frees and tens of gigabytes written per hour.
 
 Instead, a host keeps a few immutable checkouts of recent merge bases, each with
-the `git ls-tree -r` listing it was checked out from. A review hard-links every
+the `git ls-tree -r -l` listing it was checked out from. A review hard-links every
 file whose path, mode and blob id in the PR head equal the snapshot's, and checks
 out only the remaining paths from Git. Link targets are read-only (0444/0555) and
 never edited in place, so a workspace link always has the content of its blob.
@@ -20,6 +20,7 @@ collection removes snapshots older than a day except the newest. A link survives
 its snapshot's collection, so a review never depends on the snapshot afterwards.
 """
 import concurrent.futures
+import contextlib
 import errno
 import json
 import os
@@ -28,6 +29,7 @@ import shutil
 import stat
 import sys
 import time
+import uuid
 
 try:
     from . import source_cache
@@ -76,14 +78,14 @@ def _root(directory, *, create=False):
 
 
 def parse_listing(raw):
-    """`git ls-tree -r -z` output as {path: (mode, type, oid)}, paths as bytes."""
+    """`git ls-tree -r -z -l` output as {path: (mode, type, oid, size)}, paths as bytes."""
     entries = {}
     for record in raw.split(b"\0"):
         if not record:
             continue
         meta, _, path = record.partition(b"\t")
-        mode, kind, oid = meta.split(b" ")
-        entries[path] = (mode, kind, oid)
+        mode, kind, oid, size = meta.split()
+        entries[path] = (mode, kind, oid, size)
     return entries
 
 
@@ -101,7 +103,12 @@ def _ready(entry, pin):
 
 def _owned(entry, pin):
     source_cache._directory(entry)
-    return entry.name in (pin + ".staging", pin + ".trash") or _ready(entry, pin)
+    return _interrupted(entry.name, pin) or _ready(entry, pin)
+
+
+def _interrupted(name, pin):
+    """A staging generation or trash of `pin`, owned by whoever holds its EX lock."""
+    return name == pin + ".trash" or name.startswith(pin + ".staging-")
 
 
 def _remove(entry):
@@ -129,7 +136,7 @@ def plan(head_listing, snapshot_listing):
     shared, private = [], []
     for path, value in head_listing.items():
         if value[0] in FILE_MODES and snapshot_listing.get(path) == value:
-            shared.append(path)
+            shared.append((path, value[3]))
         else:
             private.append(path)
     return shared, private
@@ -166,28 +173,29 @@ def publish(directory, commit, checkout):
         root = _root(directory, create=True)
         if root is None or not PIN.fullmatch(commit):
             return False
-        with source_cache._lock(root, commit, write=True):
+        with source_cache._lock(root, commit, write=True) as lock, _inherited(lock):
             entry = root / commit
             if entry.exists():
                 return _ready(entry, commit)
-            for suffix in ("staging", "trash"):
-                old = root / (commit + "." + suffix)
-                if old.exists():
-                    if not _owned(old, commit):
-                        raise ValueError(f"unrecognized tree snapshot staging/trash: {old}")
+            # Git children inherit the EX lock (_inherited), so holding it means no
+            # earlier publisher's checkout can still be writing into its staging.
+            for old in root.iterdir():
+                if _interrupted(old.name, commit):
+                    source_cache._directory(old)
                     _remove(old)
-            stage = root / (commit + ".staging")
+            # A fresh name per attempt, so nothing addressed to an earlier attempt lands here.
+            stage = root / (commit + ".staging-" + uuid.uuid4().hex)
             stage.mkdir(mode=0o700)
             try:
                 listing = checkout(stage / "source")
                 (stage / "listing.z").write_bytes(listing)
                 (stage / "ready.json").write_text(json.dumps(dict(OWNER, revision=commit)))
-                for path, (mode, _, _) in parse_listing(listing).items():
+                for path, (mode, _, _, size) in parse_listing(listing).items():
                     if mode not in FILE_MODES:
                         continue
                     item = stage / "source" / os.fsdecode(path)
                     info = item.lstat()
-                    if not stat.S_ISREG(info.st_mode):
+                    if not stat.S_ISREG(info.st_mode) or info.st_size != int(size):
                         raise ValueError("snapshot checkout is incomplete")
                 for top, dirs, files in os.walk(stage, topdown=False):
                     for name in files:
@@ -209,11 +217,29 @@ def publish(directory, commit, checkout):
         return False
 
 
+@contextlib.contextmanager
+def _inherited(lock):
+    """Pass the publication lock to Git children, so it outlives a killed publisher's Git."""
+    try:
+        from tauceti_tools import git_inputs
+    except ImportError:
+        yield
+        return
+    token = git_inputs._HELD_LOCKS.set((*git_inputs._HELD_LOCKS.get(), lock))
+    try:
+        yield
+    finally:
+        git_inputs._HELD_LOCKS.reset(token)
+
+
 def link(snapshot, shared, destination):
-    """Hard-link each shared path from `snapshot`'s tree into `destination`."""
+    """Hard-link each shared (path, size) from `snapshot`'s tree into `destination`.
+
+    Each target must still be a read-only regular file of its blob's size: a cheap
+    check that the published file has not been changed, before it is shared again."""
     made = set()
     source = snapshot / "source"
-    for path in shared:
+    for path, size in shared:
         name = os.fsdecode(path)
         parent = os.path.dirname(name)
         if parent and parent not in made:
@@ -221,8 +247,8 @@ def link(snapshot, shared, destination):
             made.add(parent)
         target = os.path.join(source, name)
         info = os.lstat(target)
-        if not (stat.S_ISREG(info.st_mode) and not info.st_mode & 0o222):
-            raise ValueError(f"tree snapshot file is not read-only: {name}")
+        if not (stat.S_ISREG(info.st_mode) and not info.st_mode & 0o222 and info.st_size == int(size)):
+            raise ValueError(f"tree snapshot file is no longer its published blob: {name}")
         try:
             os.link(target, os.path.join(destination, name), follow_symlinks=False)
         except OSError as error:
@@ -315,7 +341,8 @@ def collect(directory, *, now=None, dry=False):
         return result
     for entry in entries:
         pin, _, suffix = entry.name.partition(".")
-        if not PIN.fullmatch(pin) or suffix not in ("", "staging", "trash") or entry.name in published[:1]:
+        if (not PIN.fullmatch(pin) or not (suffix in ("", "trash") or suffix.startswith("staging-"))
+                or entry.name in published[:1]):
             continue
         try:
             age = now - entry.lstat().st_mtime

@@ -182,7 +182,7 @@ class SharedTrees(unittest.TestCase):
         self.assertEqual((linked / "TauCeti/D1/F01.lean").read_text(), "theorem t1 : True := trivial\n")
 
     def test_interrupted_publication_is_replaced(self):
-        stage = self.snapshots / (self.base + ".staging")
+        stage = self.snapshots / (self.base + ".staging-0123")
         stage.mkdir(parents=True)
         (stage / "partial").write_text("")
         linked = self.prepare()
@@ -190,13 +190,45 @@ class SharedTrees(unittest.TestCase):
         self.assertIn("Linked 38", self.log)
         self.assertEqual(contents(linked), contents(self.prepare(shared=False)))
 
+    def test_git_failure_on_the_shared_path_retries_privately(self):
+        self.prepare()
+        real = pr_diff._checkout
+        def failing(d, env, commit, work_tree, parent, limit, paths=None):
+            if paths is not None:
+                raise RuntimeError("git checkout failed (128): fixture")
+            return real(d, env, commit, work_tree, parent, limit, paths)
+        with patch.object(pr_diff, "_checkout", failing):
+            linked = self.prepare()
+        self.assertIn("checking out the whole head: git checkout failed", self.log)
+        self.assertEqual(contents(linked), contents(self.prepare(shared=False)))
+
+    def test_changed_snapshot_file_is_not_shared(self):
+        self.prepare()
+        published = self.snapshots / self.base / "source/TauCeti/D3/F03.lean"
+        published.chmod(0o644)  # As if something had made it writable.
+        linked = self.prepare()
+        self.assertIn("no longer its published blob", self.log)
+        self.assertEqual(contents(linked), contents(self.prepare(shared=False)))
+        self.assertNotEqual((linked / "TauCeti/D3/F03.lean").stat().st_ino, published.stat().st_ino)
+
+    def test_publication_lock_is_inherited_by_git(self):
+        from tauceti_tools import git_inputs
+        seen = []
+        def checkout(destination):
+            seen.extend(git_inputs._HELD_LOCKS.get())
+            os.mkdir(destination)
+            return b""
+        self.assertTrue(tree_snapshots.publish(str(self.shared), self.base, checkout))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(git_inputs._HELD_LOCKS.get(), ())
+
     def test_plan_requires_path_mode_and_blob(self):
-        head = {b"a": (b"100644", b"blob", b"1"), b"b": (b"100755", b"blob", b"2"),
-                b"c": (b"120000", b"blob", b"3"), b"d": (b"160000", b"commit", b"4")}
-        snap = {b"a": (b"100644", b"blob", b"1"), b"b": (b"100644", b"blob", b"2"),
-                b"c": (b"120000", b"blob", b"3"), b"d": (b"160000", b"commit", b"4")}
-        self.assertEqual(tree_snapshots.plan(head, snap), ([b"a"], [b"b", b"c", b"d"]))
-        snap[b"x/.gitattributes"] = (b"100644", b"blob", b"5")
+        head = {b"a": (b"100644", b"blob", b"1", b"9"), b"b": (b"100755", b"blob", b"2", b"9"),
+                b"c": (b"120000", b"blob", b"3", b"9"), b"d": (b"160000", b"commit", b"4", b"-")}
+        snap = {b"a": (b"100644", b"blob", b"1", b"9"), b"b": (b"100644", b"blob", b"2", b"9"),
+                b"c": (b"120000", b"blob", b"3", b"9"), b"d": (b"160000", b"commit", b"4", b"-")}
+        self.assertEqual(tree_snapshots.plan(head, snap), ([(b"a", b"9")], [b"b", b"c", b"d"]))
+        snap[b"x/.gitattributes"] = (b"100644", b"blob", b"5", b"9")
         self.assertIsNone(tree_snapshots.plan(head, snap))
 
 

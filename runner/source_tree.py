@@ -1,13 +1,15 @@
 """Review input trees: shared read-only files by hard link, else private copies.
 
-A file whose mode grants no write permission is treated as part of an immutable
-published tree (the host's roadmap snapshot, the exact Mathlib source cache, the
-TauCeti tree snapshots): it is hard-linked into the workspace, so a review costs
+A tree whose root directory and file both grant no write permission is treated as
+an immutable publication (the host's roadmap snapshot, the exact Mathlib source
+cache, which publish every directory 0555 and file 0444/0555): such a file is
+hard-linked into the workspace, so a review costs
 directory entries instead of new inodes and data writes. Every other file is
 copied, sharing extents through reflinks where the filesystem supports them, and
 made writable for its private owner as before. A hard link is the same inode as
 the shared file, so nothing here ever changes the mode or contents of a linked
-file; reviewers reach the workspace only through read-only tools and sandboxes.
+file; reviewers reach the workspace only through read-only tools and sandboxes
+(Codex's read-only sandbox mounts the filesystem read-only, refusing chmod too).
 """
 import errno
 import os
@@ -84,7 +86,9 @@ def repair_directories(dst):
 
 
 def copy_tree(src, dst, *, ignore_extra=(), share=True):
-    """Stage `src` at `dst`: read-only files by hard link when `share`, others copied."""
+    """Stage `src` at `dst`: read-only files by hard link when `share` and `src` itself is
+    read-only (a published tree, not someone's working checkout), others copied."""
+    share = share and not os.stat(src).st_mode & 0o222
     os.makedirs(dst)  # Refuse existing destinations before touching their permissions.
     try:
         shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True,
