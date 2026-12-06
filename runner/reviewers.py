@@ -288,13 +288,20 @@ def reviewer_env(provider, keys, subscription=False):
         # or conversations leak into the review, failing closed if no file-based login exists.
         if subscription:
             src_dir = _agy_auth_dir()
-            if (src_dir / "antigravity-oauth-token").is_file() or (src_dir / "jetski_state.pbtxt").is_file():
+            if (src_dir / "antigravity-oauth-token").is_file():
                 _copy_agy_auth(src_dir, _agy_auth_dir(home))
             else:
                 cleanup_rev_home(home)
+                if sys.platform == "darwin" and (src_dir / "jetski_state.pbtxt").is_file():
+                    raise ValueError(
+                        f"no file-based Antigravity login found under {src_dir}: "
+                        "missing antigravity-oauth-token (jetski_state.pbtxt has no OAuth token; "
+                        "on macOS `agy` uses Keychain, which the isolated review HOME cannot read "
+                        "— provide a file-based antigravity-oauth-token or set $TAUCETI_AGY_HOME)"
+                    )
                 raise ValueError(
                     f"no file-based Antigravity login found under {src_dir} "
-                    "(sign in with `agy` or set $TAUCETI_AGY_HOME)"
+                    "(missing antigravity-oauth-token; sign in with `agy` or set $TAUCETI_AGY_HOME)"
                 )
         if _agy_disable_inner_sandbox():
             env["TAUCETI_AGY_DISABLE_INNER_SANDBOX"] = "1"
