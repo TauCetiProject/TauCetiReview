@@ -224,6 +224,212 @@ def test_build_hint_never_uses_another_head_or_unverified_success():
         assert reviewers.ci_status_block(status, "reviewed-head") == "", meta
 
 
+CI_HEAD = "a" * 40
+
+
+class _CISource:
+    """A real review source whose exact-head execution metadata is canned for the test."""
+
+    def __init__(self, source, meta):
+        self.source, self.meta = source, meta
+
+    def __getattr__(self, name):
+        return getattr(self.source, name)
+
+    def execution_metadata(self, number):
+        if isinstance(self.meta, BaseException):
+            raise self.meta
+        return self.meta
+
+
+def _ci_meta(nodes, head=CI_HEAD):
+    return {"headRefOid": head, "statusCheckRollup": nodes}
+
+
+def _ci_status(state, **extra):
+    return {"__typename": "StatusContext", "context": "build", "state": state, **extra}
+
+
+def _ci_check(conclusion, status="COMPLETED", **extra):
+    return {"__typename": "CheckRun", "name": "build", "status": status,
+            "conclusion": conclusion, **extra}
+
+
+def test_ci_build_result_names_every_non_green_state():
+    cases = [
+        ("success", _ci_meta([_ci_status("SUCCESS")]), True),
+        ("success", _ci_meta([_ci_check("SUCCESS")]), True),
+        ("pending", _ci_meta([_ci_status("PENDING")]), False),
+        ("pending", _ci_meta([_ci_status("EXPECTED")]), False),
+        ("pending", _ci_meta([_ci_check(None, "IN_PROGRESS")]), False),
+        ("failed", _ci_meta([_ci_status("FAILURE")]), False),
+        ("failed", _ci_meta([_ci_check("FAILURE")]), False),
+        ("failed", _ci_meta([_ci_check("TIMED_OUT")]), False),
+        ("cancelled", _ci_meta([_ci_check("CANCELLED")]), False),
+        ("missing", _ci_meta([]), False),
+        ("missing", _ci_meta([{"__typename": "CheckRun", "name": "scope",
+                               "status": "COMPLETED", "conclusion": "SUCCESS"}]), False),
+        ("missing", {"headRefOid": CI_HEAD, "statusCheckRollup": None}, False),
+        ("indeterminate", _ci_meta([_ci_check("SKIPPED")]), False),
+        ("indeterminate", _ci_meta([_ci_status("SOMETHING_NEW")]), False),
+        ("indeterminate", _ci_meta(["not-a-node"]), False),
+        # A success on another commit is never evidence for this one.
+        ("head-mismatch", _ci_meta([_ci_status("SUCCESS")], head="b" * 40), False),
+        # One pending/failed build alongside a success still blocks: all entries must be green.
+        ("failed", _ci_meta([_ci_status("SUCCESS"), _ci_check("FAILURE")]), False),
+    ]
+    for expected, meta, ok in cases:
+        result = cli.ci_build_result(meta, CI_HEAD)
+        assert result["ok"] is ok and result["state"] == expected, (expected, meta, result)
+        assert cli.ci_build_status(meta, CI_HEAD) == ("success" if ok else ""), (meta, result)
+
+
+def test_ci_build_result_records_check_identity_and_completion_time():
+    result = cli.ci_build_result(_ci_meta([_ci_check(
+        "SUCCESS", completedAt="2026-12-06T01:02:03Z",
+        detailsUrl="https://example.test/actions/runs/1")]), CI_HEAD)
+    assert result["ok"] is True
+    assert result["completed_at"] == "2026-12-06T01:02:03Z"
+    assert result["identity"] == "https://example.test/actions/runs/1"
+    # StatusContexts often only carry their creation time; it is still recorded best-effort.
+    status = cli.ci_build_result(_ci_meta([_ci_status(
+        "SUCCESS", startedAt="2026-12-06T01:00:00Z",
+        targetUrl="https://example.test/status/1")]), CI_HEAD)
+    assert status["completed_at"] == "2026-12-06T01:00:00Z"
+    assert status["identity"] == "https://example.test/status/1"
+
+
+def _run_post_cli(tmp, meta, *, extra=(), post=True, shadow=False):
+    """Run the CLI to the inference boundary with canned exact-head CI metadata.
+
+    Returns (exit code, ordered coordination/review/post events, captured engine inputs, stderr,
+    result-file path). The engine is stubbed to raise SystemExit(99) once it is invoked, so an
+    invocation that never reaches it leaves `events` empty.
+    """
+    events, captured = [], {}
+    real_source = cli.review_source
+
+    def fake_run(cmd, **kwargs):
+        if len(cmd) > 1 and pathlib.Path(cmd[1]).name == "review.py":
+            events.append("review")
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env") or {}
+            raise SystemExit(99)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def fake_coordinate(*args, **kwargs):
+        events.append("coordinate")
+        return ["claude"]
+
+    root = pathlib.Path(tmp)
+    argv = ["tauceti-review", "1", "--reviewer", "claude", "--no-mathlib",
+            "--workdir", str(root / "work"), "--store", str(root / "store"),
+            "--submitted-by", "test-reviewer"]
+    if shadow:
+        argv += ["--shadow", "--label", "arm"]
+    else:
+        argv.append("--no-archive")
+        if post:
+            argv.append("--post")
+    argv += list(extra)
+    stderr = io.StringIO()
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.object(sys, "argv", argv))
+        stack.enter_context(patch.dict(os.environ, {
+            "TAUCETI_REVIEW_RESULT_FILE": str(root / "result.json")}))
+        stack.enter_context(patch.object(cli, "run", fake_run))
+        stack.enter_context(patch.object(cli, "need"))
+        stack.enter_context(patch.object(cli.shutil, "which",
+                                         side_effect=lambda n: "/bin/claude" if n == "claude" else None))
+        stack.enter_context(patch.object(cli.subprocess, "run", return_value=types.SimpleNamespace(
+            returncode=0, stdout=b"", stderr=b"")))
+        stack.enter_context(patch.object(
+            cli, "resolve_repo_dir",
+            return_value=pathlib.Path(cli.__file__).resolve().parent.parent))
+        stack.enter_context(patch.object(cli, "pr_ref_oids", return_value=(CI_HEAD, "b" * 40)))
+        stack.enter_context(patch.object(cli, "gh_json", return_value={}))
+        stack.enter_context(patch.object(cli, "fetch_thread_replies", return_value={}))
+        stack.enter_context(patch.object(cli, "issue_comments", return_value=[]))
+        stack.enter_context(patch.object(cli, "rubrics_repo_sha", return_value=("c" * 40, False)))
+        stack.enter_context(patch.object(cli, "merge_base_sha", return_value="b" * 40))
+        stack.enter_context(patch.object(cli, "prepare_review_source"))
+        stack.enter_context(patch.object(cli, "coordinate", side_effect=fake_coordinate))
+        stack.enter_context(patch.object(cli.publication, "prepare_review"))
+        stack.enter_context(patch.object(cli.publication.post, "transport_for",
+                                         return_value=types.SimpleNamespace(
+                                             identity=lambda: "test-reviewer")))
+        stack.enter_context(patch.object(cli.publication, "publish",
+                                         side_effect=lambda *args: events.append("post") or 0))
+        stack.enter_context(patch.object(
+            cli, "review_source",
+            side_effect=lambda repo: _CISource(real_source(repo), meta)))
+        stack.enter_context(contextlib.redirect_stderr(stderr))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        code = None
+        try:
+            code = cli.main()
+        except SystemExit as stop:
+            code = stop.code
+    return code, events, captured, stderr.getvalue(), root / "result.json"
+
+
+def test_post_refuses_every_non_green_exact_head_ci_before_spend_or_post():
+    cases = [
+        ("pending", _ci_meta([_ci_status("PENDING")])),
+        ("failed", _ci_meta([_ci_check("FAILURE")])),
+        ("cancelled", _ci_meta([_ci_check("CANCELLED")])),
+        ("missing", _ci_meta([{"__typename": "CheckRun", "name": "scope",
+                               "status": "COMPLETED", "conclusion": "SUCCESS"}])),
+        ("indeterminate", _ci_meta([_ci_check("SKIPPED")])),
+        ("head-mismatch", _ci_meta([_ci_status("SUCCESS")], head="b" * 40)),
+        ("unavailable", OSError("gh is down")),
+    ]
+    for state, meta in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            # A matching --expect-head narrows the head but must not bypass the CI precondition.
+            code, events, captured, stderr, result = _run_post_cli(
+                tmp, meta, extra=["--expect-head", CI_HEAD])
+            assert code == cli.CI_NOT_READY_EXIT and code != 0, (state, code, stderr)
+            assert events == [], (state, events)
+            assert "refusing --post" in stderr and state in stderr, (state, stderr)
+            outcome = json.loads(result.read_text())
+            assert outcome == {"head_sha": CI_HEAD, "changed": False,
+                               "outcome": "ci-not-ready", "ci_state": state}, outcome
+
+
+def test_post_verifies_ci_before_coordination_and_records_identity():
+    meta = _ci_meta([_ci_check("SUCCESS", completedAt="2026-12-06T01:02:03Z",
+                               detailsUrl="https://example.test/actions/runs/1")])
+    with tempfile.TemporaryDirectory() as tmp:
+        code, events, captured, stderr, _ = _run_post_cli(tmp, meta)
+        assert code == 99, (code, stderr)
+        assert events == ["coordinate", "review"], events
+        assert "authoritative `build` verified green" in stderr, stderr
+        cmd, env = captured["cmd"], captured["env"]
+        assert cmd[cmd.index("--ci-build") + 1] == "success", cmd
+        assert env["TAUCETI_CI_BUILD"] == "success"
+        assert env["TAUCETI_CI_COMPLETED_AT"] == "2026-12-06T01:02:03Z"
+        assert env["TAUCETI_CI_IDENTITY"] == "https://example.test/actions/runs/1"
+        assert len(env["TAUCETI_CI_VERIFIED_AT"]) == 20 and env["TAUCETI_CI_VERIFIED_AT"].endswith("Z")
+        context = json.loads((pathlib.Path(tmp) / "work" / "review-context.json").read_text())
+        assert context["ci"] == {"head_sha": CI_HEAD, "state": "success",
+                                 "verified_at": env["TAUCETI_CI_VERIFIED_AT"],
+                                 "completed_at": "2026-12-06T01:02:03Z",
+                                 "identity": "https://example.test/actions/runs/1"}, context
+
+
+def test_non_post_runs_keep_best_effort_ci_and_never_post():
+    pending = _ci_meta([_ci_status("PENDING")])
+    for kwargs in ({"post": False}, {"shadow": True}):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, events, captured, _, _ = _run_post_cli(tmp, pending, **kwargs)
+            assert code == 99, (kwargs, code)
+            assert events == ["review"], (kwargs, events)
+            assert "post" not in events
+            # The gate's verification record is absent; the prompt hint stays best-effort.
+            assert "TAUCETI_CI_VERIFIED_AT" not in captured["env"], kwargs
+
+
 def test_checkout_dirty_ignores_untracked_files_only():
     import subprocess
     with tempfile.TemporaryDirectory() as d:
@@ -369,6 +575,13 @@ def test_review_error_exits_after_posting_and_coordination_skip_stays_successful
             stack.enter_context(patch.object(cli, "rubrics_repo_sha", return_value=("c" * 40, False)))
             stack.enter_context(patch.object(cli, "merge_base_sha", return_value="b" * 40))
             stack.enter_context(patch.object(cli, "prepare_review_source"))
+            real_source = cli.review_source
+            ci_success = {"headRefOid": "a" * 40, "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "build", "status": "COMPLETED",
+                 "conclusion": "SUCCESS"}]}
+            stack.enter_context(patch.object(
+                cli, "review_source",
+                side_effect=lambda repo: _CISource(real_source(repo), ci_success)))
             stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             status = 0

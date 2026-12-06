@@ -252,6 +252,10 @@ def _fresh_archive_failure(post_status):
         stack.enter_context(patch.object(cli, 'pr_ref_oids', return_value=('a' * 40, 'b' * 40)))
         stack.enter_context(patch.object(cli, 'merge_base_sha', return_value='c' * 40))
         stack.enter_context(patch.object(cli, 'prepare_review_source'))
+        # These tests exercise archive retention, not the --post CI gate.
+        stack.enter_context(patch.object(cli, 'verify_exact_head_ci', return_value={
+            'head_sha': 'a' * 40, 'state': 'success', 'verified_at': '2026-12-06T00:00:00Z',
+            'completed_at': '2026-12-06T00:00:00Z', 'identity': 'test-build'}))
         stack.enter_context(patch.object(cli, 'fetch_thread_replies', return_value=None))
         stack.enter_context(patch.object(cli, 'issue_comments', return_value=[]))
         stack.enter_context(patch.object(cli, 'gh_json', return_value={}))
