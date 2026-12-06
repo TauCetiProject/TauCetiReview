@@ -24,6 +24,7 @@ two you have available.
 import argparse
 import atexit
 import contextlib
+import datetime
 import errno
 import hashlib
 import ipaddress
@@ -66,6 +67,7 @@ PROVIDER_DOWN_EXIT = 3
 REVIEWER_CRASHED_EXIT = 4
 COORDINATED_ELSEWHERE_EXIT = 81
 HEAD_CHANGED_EXIT = 82
+CI_NOT_READY_EXIT = 88
 PREPARATION_WAIT_EXIT = repository_diff.PREPARATION_WAIT_EXIT
 
 REVIEW_REPO = os.environ.get("TAUCETI_REVIEW_REPO", "TauCetiProject/TauCetiReview")
@@ -254,29 +256,163 @@ def write_quality_pass_comments(repo, pr, pr_desc_file):
         print(f"quality-pass: {len(found)} report(s) found in the PR's comments", file=sys.stderr)
 
 
-def ci_build_status(meta, head):
-    """Assert a green build only for the reviewed head, across both GitHub status formats.
+def _ci_build_node(node):
+    """(state, raw, completed_at, identity) for one `build` status/check node.
 
-    TauCeti's workflow-pinned audit posts a StatusContext, whereas older builds used a
-    CheckRun. A pending or conflicting build entry must not become a trusted success.
+    GitHub exposes two disjoint vocabularies here: a StatusContext carries `state`, a CheckRun
+    carries `status`/`conclusion`. Read each through its own fields (the same split review.yml
+    and sweep.status_states use). A `gh` that omits `__typename` falls back to the field shape;
+    the two node types carry disjoint keys, so that stays unambiguous. Only "success" authorizes
+    a review; every other reported value keeps a named state instead of collapsing to "missing",
+    so the refusal can say what it actually saw. `completed_at`/`identity` are best effort:
+    CheckRuns carry `completedAt`/`detailsUrl`, StatusContexts often only a creation time.
     """
-    if meta.get("headRefOid") != head:
-        return ""
-    statuses = []
-    for c in (meta.get("statusCheckRollup") or []):
-        # Discriminate on `__typename`, the way review.yml and sweep.status_states do, so the
-        # two vocabularies never cross-read. Older `gh` that omits it falls back to the field
-        # shape; the two node types carry disjoint keys, so that stays unambiguous.
-        kind = c.get("__typename")
+    if not isinstance(node, dict):
+        return "indeterminate", "malformed status entry", None, None
+
+    def classify(raw, mapping):
+        return mapping.get(raw, "indeterminate")
+
+    kind = node.get("__typename")
+    if kind == "StatusContext":
+        raw = str(node.get("state") or "").strip().lower()
+        state = classify(raw, {"success": "success", "pending": "pending", "expected": "pending",
+                               "failure": "failed", "error": "failed"})
+        completed = (node.get("updatedAt") or node.get("completedAt")
+                     or node.get("startedAt") or node.get("createdAt"))
+        identity = node.get("targetUrl") or node.get("id")
+    elif kind == "CheckRun":
+        status = str(node.get("status") or "").strip().lower()
+        conclusion = str(node.get("conclusion") or "").strip().lower()
+        if not conclusion and status not in ("", "completed"):
+            raw, state = status, "pending"
+        else:
+            raw = conclusion
+            state = classify(raw, {"success": "success", "failure": "failed",
+                                   "timed_out": "failed", "action_required": "failed",
+                                   "startup_failure": "failed", "cancelled": "cancelled",
+                                   "canceled": "cancelled", "neutral": "indeterminate",
+                                   "skipped": "indeterminate", "stale": "indeterminate"})
+        completed = node.get("completedAt") or node.get("updatedAt")
+        identity = node.get("detailsUrl") or node.get("id")
+    else:
+        raw = str(node.get("conclusion") or node.get("state") or "").strip().lower()
+        state = classify(raw, {"success": "success", "pending": "pending", "expected": "pending",
+                               "queued": "pending", "in_progress": "pending", "waiting": "pending",
+                               "requested": "pending", "failure": "failed", "error": "failed",
+                               "timed_out": "failed", "action_required": "failed",
+                               "startup_failure": "failed", "cancelled": "cancelled",
+                               "canceled": "cancelled", "neutral": "indeterminate",
+                               "skipped": "indeterminate", "stale": "indeterminate"})
+        completed = (node.get("completedAt") or node.get("updatedAt")
+                     or node.get("startedAt") or node.get("createdAt"))
+        identity = (node.get("targetUrl") or node.get("detailsUrl") or node.get("id"))
+    # Metadata/contexts are JSON; environment variables and the meta block need strings.
+    return state, raw, (str(completed) if completed else None), (str(identity) if identity else None)
+
+
+def ci_build_result(meta, head):
+    """The authoritative `build` check's verdict on exactly `head`.
+
+    Returns {"ok", "state", "detail", "completed_at", "identity"}. `state` is a closed
+    vocabulary — success, pending, failed, cancelled, missing, indeterminate, head-mismatch —
+    so callers can explain a refusal instead of treating every non-green as "missing". A head
+    other than the reviewed one is never trusted, and a head with no `build` entry is missing
+    rather than assumed green (a self-tested PR skips the PR-level build).
+    """
+    if not isinstance(meta, dict):
+        return {"ok": False, "state": "indeterminate",
+                "detail": "CI metadata is not an object", "completed_at": None, "identity": None}
+    actual = meta.get("headRefOid")
+    if actual != head:
+        return {"ok": False, "state": "head-mismatch",
+                "detail": (f"the CI result is for {str(actual or 'an unknown commit')[:12]}, "
+                           f"not the reviewed head {head[:12]}"),
+                "completed_at": None, "identity": None}
+    if "statusCheckRollup" not in meta or meta.get("statusCheckRollup") is None:
+        return {"ok": False, "state": "missing",
+                "detail": "no status checks are attached to the reviewed head",
+                "completed_at": None, "identity": None}
+    rollup = meta["statusCheckRollup"]
+    if not isinstance(rollup, list):
+        return {"ok": False, "state": "indeterminate",
+                "detail": "the status check rollup is malformed",
+                "completed_at": None, "identity": None}
+    nodes = []
+    for node in rollup:
+        if not isinstance(node, dict):
+            return {"ok": False, "state": "indeterminate",
+                    "detail": "the status check rollup contains a malformed entry",
+                    "completed_at": None, "identity": None}
+        kind = node.get("__typename")
         if kind == "StatusContext":
-            if c.get("context") == "build":
-                statuses.append((c.get("state") or "").lower())
+            if node.get("context") != "build":
+                continue
         elif kind == "CheckRun":
-            if c.get("name") == "build":
-                statuses.append((c.get("conclusion") or "").lower())
-        elif (c.get("name") or c.get("context")) == "build":
-            statuses.append((c.get("conclusion") or c.get("state") or "").lower())
-    return "success" if statuses and all(s == "success" for s in statuses) else ""
+            if node.get("name") != "build":
+                continue
+        elif (node.get("name") or node.get("context")) != "build":
+            continue
+        nodes.append(_ci_build_node(node))
+    if not nodes:
+        return {"ok": False, "state": "missing",
+                "detail": "no authoritative `build` check is attached to the reviewed head",
+                "completed_at": None, "identity": None}
+    bad = [node for node in nodes if node[0] != "success"]
+    if bad:
+        state = next(candidate for candidate in ("failed", "cancelled", "pending", "indeterminate")
+                     if any(node[0] == candidate for node in bad))
+        seen = ", ".join(f"{node[1] or 'unknown'} ({node[0]})" for node in bad)
+        last = bad[-1]
+        return {"ok": False, "state": state,
+                "detail": f"the authoritative `build` check is {seen}",
+                "completed_at": last[2], "identity": last[3]}
+    completed_at = next((node[2] for node in reversed(nodes) if node[2]), None)
+    identity = next((node[3] for node in reversed(nodes) if node[3]), None)
+    return {"ok": True, "state": "success",
+            "detail": "the authoritative `build` check is green",
+            "completed_at": completed_at, "identity": identity}
+
+
+def ci_build_status(meta, head):
+    """The old string interface: "success" only when `ci_build_result` authorizes it.
+
+    Kept for the prompt-context lookup on dry runs and shadow arms, where a blank status means
+    "say nothing" rather than "refuse". The --post gate uses `ci_build_result` directly.
+    """
+    return "success" if ci_build_result(meta, head)["ok"] else ""
+
+
+class ExactHeadCINotGreen(Exception):
+    """The PR's exact head has no verified green authoritative build."""
+
+    def __init__(self, state, detail):
+        super().__init__(detail)
+        self.state = state
+        self.detail = detail
+
+
+def verify_exact_head_ci(repo, pr, head):
+    """Verify the exact head's authoritative build, recording its identity and times.
+
+    Fail closed: a transport error is not "no CI", it is a refusal. This is the --post
+    precondition, so callers run it before coordination, workspace preparation, reviewer
+    dispatch, or any GitHub write. The returned record rides in the review context and the
+    engine's environment, so a review's start can be shown to follow the verified build.
+    """
+    try:
+        meta = review_source(repo).execution_metadata(int(pr))
+    except Exception as error:
+        raise ExactHeadCINotGreen(
+            "unavailable",
+            f"could not read CI status ({type(error).__name__}: {error})") from error
+    result = ci_build_result(meta, head)
+    if not result["ok"]:
+        raise ExactHeadCINotGreen(result["state"], result["detail"])
+    return {"head_sha": head, "state": "success",
+            "verified_at": datetime.datetime.now(datetime.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"),
+            "completed_at": result["completed_at"], "identity": result["identity"]}
 
 
 def pr_ref_oids(repo, pr):
@@ -1207,6 +1343,30 @@ def _main(cleanup, leases, phase):
               "select current work before reviewing", file=sys.stderr)
         sys.exit(HEAD_CHANGED_EXIT)
 
+    # --post spends subscription quota and writes to the PR, so both are allowed only after the
+    # exact current head has a green authoritative build. Run this before coordination (a claim can
+    # make a peer skip this PR) and before workspace preparation or reviewer dispatch. A success
+    # recorded on an older head cannot satisfy this: the metadata must name `head`. `--expect-head`
+    # only narrows which head we accept; it never bypasses this check.
+    ci_verified = None
+    if a.post:
+        try:
+            ci_verified = verify_exact_head_ci(a.repo, a.pr, head)
+        except ExactHeadCINotGreen as error:
+            print(f"tauceti-review: PR #{a.pr} @ {head[:12]}: refusing --post: exact-head CI is "
+                  f"not verified green ({error.state}: {error.detail}). No reviewer ran and "
+                  "nothing was posted.", file=sys.stderr)
+            try:
+                write_review_result(head, False, outcome="ci-not-ready", ci_state=error.state)
+            except OSError as failure:
+                print(f"tauceti-review: could not retain CI-gate result: {failure}", file=sys.stderr)
+            if not a.keep and not a.workdir:
+                shutil.rmtree(work, ignore_errors=True)
+            return CI_NOT_READY_EXIT
+        print(f"CI: authoritative `build` verified green at {head[:12]}"
+              + (f" (completed {ci_verified['completed_at']})" if ci_verified["completed_at"] else "")
+              + f"; verified at {ci_verified['verified_at']}", file=sys.stderr)
+
     # De-contend concurrent reviewers BEFORE the expensive workspace setup + inference. Only for a
     # contributing run (one that posts or archives): a pure read-only dry run (--no-archive, no --post)
     # touches nothing, and a shadow arm deliberately re-reviews the same diff, so both opt out.
@@ -1240,8 +1400,11 @@ def _main(cleanup, leases, phase):
         from .ledger import atomic_write_json as write_context
     except ImportError:
         from ledger import atomic_write_json as write_context
-    write_context(work / "review-context.json", dict(source=publication.source_record(review_source(a.repo)),
-                  pr=int(a.pr), head=head, store=str(store / "ledger.json"), lifecycle=2))
+    review_context = dict(source=publication.source_record(review_source(a.repo)),
+                          pr=int(a.pr), head=head, store=str(store / "ledger.json"), lifecycle=2)
+    if ci_verified:
+        review_context["ci"] = ci_verified
+    write_context(work / "review-context.json", review_context)
 
     # Read the author's replies on the rubric threads from GitHub and pass them to the engine, so a
     # re-review audits the contest (e.g. a push-back on a finding) instead of re-judging the diff
@@ -1305,14 +1468,16 @@ def _main(cleanup, leases, phase):
                 raise repository_diff.PreparationUnavailable(str(error)) from error
         raise
     # CI's build-check conclusion for this head — GitHub's own result (trusted, not author input).
-    # Passed to the engine so the prompt can assert the code compiles; best-effort (a fetch failure
-    # just leaves it blank, and the engine then injects nothing).
-    ci_build = ""
-    try:
-        build_meta = review_source(a.repo).execution_metadata(int(a.pr))
-        ci_build = ci_build_status(build_meta, head)
-    except Exception:
-        ci_build = ""
+    # For --post the exact-head gate above already verified it, and re-fetching best-effort could
+    # blank a verified success on a transient error; dry runs and shadow arms keep the old
+    # best-effort lookup for prompt context only (a fetch failure just injects nothing).
+    ci_build = "success" if ci_verified else ""
+    if not ci_verified:
+        try:
+            build_meta = review_source(a.repo).execution_metadata(int(a.pr))
+            ci_build = ci_build_status(build_meta, head)
+        except Exception:
+            ci_build = ""
     if guards and ci_build.lower() != "success" and not a.shadow:
         # A head without a green PR build (a self-tested PR skips PR CI) never met the PR-level
         # diff guards there, and queue admission refuses it on exactly these. Spend no review on
@@ -1379,6 +1544,20 @@ def _main(cleanup, leases, phase):
                   "TAUCETI_RUBRICS_DRIFT": tristate(drift),
                   "TAUCETI_RUBRICS_PUBLISHED": tristate(published)}
     engine_env.pop("TAUCETI_REVIEW_MATHLIB_CACHE", None)
+    # Carry the verified CI record into the engine's provenance (scoreboard/thread meta), so the
+    # review's start can be compared with the build it was admitted against. Older pinned engines
+    # simply ignore these variables.
+    # Always overwrite, never inherit a caller's claim: empty values are dropped by meta_block.
+    for key, value in {
+        "TAUCETI_CI_BUILD": ci_build,
+        "TAUCETI_CI_COMPLETED_AT": (ci_verified or {}).get("completed_at") or "",
+        "TAUCETI_CI_VERIFIED_AT": (ci_verified or {}).get("verified_at") or "",
+        "TAUCETI_CI_IDENTITY": (ci_verified or {}).get("identity") or "",
+    }.items():
+        if value:
+            engine_env[key] = value
+        else:
+            engine_env.pop(key, None)
     # Shadow outbox lives under the PERSISTENT store, not the throwaway scratch one: if the
     # sync at the end fails, the records must survive the workspace cleanup for a later sync.
     outbox_store = (CACHE_DIR / "store" / a.repo.replace("/", "__")) if a.shadow else store
