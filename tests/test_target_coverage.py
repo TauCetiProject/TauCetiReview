@@ -53,7 +53,10 @@ A remark inside F1.1.
 
 ### F1.2 Naturality
 
-Prove that `Phi` is natural in `C`.
+Prove that `Phi` is natural in `C`:
+
+1. in each object;
+2. in each morphism.
 
 ### Dependencies
 
@@ -134,17 +137,98 @@ class Markers(unittest.TestCase):
         self.assertEqual([m.get("problem") for m in found], [None] * 3 + ["too-many-markers"] * 2)
 
 
+# The goal generator's fixture `test_exclusion_through_two_goals` (TauCetiRoadmap,
+# .github/scripts/test_gen_goals.py `ROUTE`): Layer 1 is an item for its own construction, and the
+# nested comparison layer, which that test's goals exclude, is a separate unit.
+ROUTE = """# Roadmap: route
+
+## Layer 1: the route
+
+A construction stated in one piece.
+
+*Needs:* Alpha §1.2.
+
+### Layer 2: Comparison with the standard theory
+
+#### 2.1 The standard objects
+
+*Needs:* Layer 1; Zeta §1.1.
+
+#### Dependencies
+
+Gamma §2.1.
+"""
+
+LABELS = """# Roadmap: labels
+
+## Layer 3: labelled work
+
+### 3.1 Bold steps
+
+Opening of 3.1.
+
+**3.1.1 First step.** Do the first step.
+
+**3.1.2 Second step.** Do the second step.
+
+### 3.2 Paragraph steps
+
+3.2.1. Prove the first claim
+over two lines.
+
+3.2.2. Prove the second claim.
+
+A closing remark of 3.2.
+"""
+
+
 class Sections(unittest.TestCase):
-    def test_a_section_runs_to_the_next_heading_of_its_level(self):
-        text = tc.section_text(README, "Functors", "Functors.F1.1")
+    def test_a_section_owns_its_text_to_the_next_heading_of_its_level(self):
+        text = tc.unit_text(README, "Functors", "Functors.F1.1")
         self.assertTrue(text.startswith("### F1.1 The functor"))
         self.assertIn("A remark inside F1.1.", text)
         self.assertNotIn("Naturality", text)
 
-    def test_layers_and_colon_ids_use_the_generators_keys(self):
-        self.assertIn("Prove the extra statement.", tc.section_text(README, "Functors", "Functors.LayerF2-extra"))
-        self.assertIn("### F1.2", tc.section_text(README, "Functors", "Functors.LayerF1"))
-        self.assertIsNone(tc.section_text(README, "Functors", "Functors.F9.9"))
+    def test_a_layer_owns_its_introduction_and_dependencies_not_its_sections(self):
+        text = tc.unit_text(README, "Functors", "Functors.LayerF1")
+        self.assertIn("Introduction to the layer.", text)
+        self.assertIn("F1.2 needs F1.1.", text)
+        self.assertNotIn("Construct the functor", text)
+        self.assertNotIn("natural in", text)
+        self.assertIn("[nested unit `Functors.F1.1` left out by the runner", text)
+        self.assertIn("[nested unit `Functors.F1.2` left out by the runner", text)
+        self.assertIn("Prove the extra statement.", tc.unit_text(README, "Functors", "Functors.LayerF2-extra"))
+        self.assertIsNone(tc.unit_text(README, "Functors", "Functors.F9.9"))
+
+    def test_a_layer_marker_is_not_held_to_its_excluded_nested_layer(self):
+        layer = tc.unit_text(ROUTE, "FamRoute", "FamRoute.Layer1")
+        self.assertEqual(layer, "## Layer 1: the route\n\nA construction stated in one piece.\n\n"
+                                "*Needs:* Alpha §1.2.\n\n[nested unit `FamRoute.Layer2` left out by the "
+                                "runner: a separate item, not part of this obligation]")
+        for child in ("Comparison with the standard theory", "The standard objects", "Zeta", "Gamma"):
+            self.assertNotIn(child, layer)
+        nested = tc.unit_text(ROUTE, "FamRoute", "FamRoute.Layer2")
+        self.assertIn("Gamma §2.1.", nested)
+        self.assertNotIn("Zeta", nested)
+        self.assertEqual(tc.unit_text(ROUTE, "FamRoute", "FamRoute.2.1"),
+                         "#### 2.1 The standard objects\n\n*Needs:* Layer 1; Zeta §1.1.")
+
+    def test_bold_labels_and_labelled_paragraphs_are_units_of_their_own(self):
+        self.assertEqual(tc.unit_text(LABELS, "Labels", "Labels.3.1"),
+                         "### 3.1 Bold steps\n\nOpening of 3.1.\n\n"
+                         "[nested unit `Labels.3.1.1` left out by the runner: a separate item, not part "
+                         "of this obligation]\n"
+                         "[nested unit `Labels.3.1.2` left out by the runner: a separate item, not part "
+                         "of this obligation]")
+        self.assertEqual(tc.unit_text(LABELS, "Labels", "Labels.3.1.2"),
+                         "**3.1.2 Second step.** Do the second step.")
+        # a labelled paragraph owns no lines of its section's own text: the generator's items share them
+        self.assertIn("3.2.1. Prove the first claim", tc.unit_text(LABELS, "Labels", "Labels.3.2"))
+        self.assertEqual(tc.unit_text(LABELS, "Labels", "Labels.3.2.1"),
+                         "3.2.1. Prove the first claim\nover two lines.")
+
+    def test_a_unit_named_by_its_place_in_a_list_is_not_located(self):
+        self.assertIsNone(tc.unit_text(README, "Functors", "Functors.F1.2.1"))
 
     def test_roadmap_paths(self):
         self.assertEqual(tc.roadmap_paths("Functors", "Functors.F1.1"),
@@ -436,6 +520,17 @@ class Engine(unittest.TestCase):
         self.assertEqual([(c["verdict"], c["author"], c["independent"]) for c in meta["coverage"]],
                          [("covers", "author-account", True)])
 
+    def test_a_layer_marker_is_compared_with_its_own_text_and_the_readme_is_context(self):
+        self.coverage = [{"id": "Functors.LayerF1", "verdict": "covers"}]
+        _cf, _states, meta = self.review(marker("Functors.LayerF1", roadmap_sha=self.on_main))
+        block = self.prompts["correctness"].split("# Your rubric")[1]
+        obligation = block.split("The obligation:")[1]
+        self.assertIn("Introduction to the layer.", obligation)
+        self.assertNotIn("Construct the functor", obligation)
+        self.assertNotIn("natural in", obligation)
+        self.assertIn("Context only, not part of the obligation", block.split("The obligation:")[0])
+        self.assertEqual([c["verdict"] for c in meta["coverage"]], ["covers"])
+
     def test_a_section_covered_whole_is_recorded_as_compared(self):
         self.coverage = [{"id": "Functors.F1.1", "verdict": "covers"}]
         cf, states, meta = self.review(marker(roadmap_sha=self.on_main))
@@ -449,6 +544,7 @@ class Engine(unittest.TestCase):
             (marker(roadmap_sha=self.on_main), False, None, "not-prepared"),
             (marker(roadmap_sha="d" * 40), True, None, "commit-not-on-main"),
             (marker("Functors.F7.7", roadmap_sha=self.on_main), True, None, "section-not-found"),
+            (marker("Functors.F1.2.1", roadmap_sha=self.on_main), True, None, "section-not-found"),
             (marker(roadmap_sha=self.on_main), True, None, "no-answer"),
             (marker(roadmap_sha=self.on_main), True, [{"id": "Functors.F1.1", "verdict": "outstanding",
                                                        "outstanding": []}], "no-answer"),

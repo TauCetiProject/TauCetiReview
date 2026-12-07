@@ -133,8 +133,20 @@ completes a roadmap section. For each such marker that records its `roadmap_sha`
 the roadmap's README and `Suggested.lean` at that commit, provided the commit is on the roadmap's
 main, from a commits-only clone of the roadmap (or from `--roadmap-dir` when that is a Git checkout
 whose history has the commit), and puts them in the workspace under `target-roadmap/`. The
-correctness reviewer is given the section's text and asked whether the PR covers all of it; an
-answer that something is outstanding becomes a finding that the marker should be partial. The
+correctness reviewer is given the unit's own text as its obligation and asked whether the PR covers
+all of it; an answer that something is outstanding becomes a finding that the marker should be
+partial. The own text is bounded as the goal generator bounds a unit (TauCetiRoadmap's
+`gen_umbrella.py` `Roadmap.units`, the text its fingerprint hashes): a heading that starts with the
+id it defines runs to the next heading of its level or a higher one, a bold label that starts with
+an id inside such a unit runs to the next heading or label of its level, and each unit owns only
+the lines no unit nested in it owns. A layer's obligation is therefore its introduction, its
+`*Needs:*` lines and its `Dependencies` subsection, never its sections or nested layers, which are
+items of their own and may be excluded from a goal. Each nested unit is replaced by a line naming
+it; the README and `Suggested.lean` stay in the workspace as context. A bold label or labelled
+paragraph (`2.2.3. Prove ...`) that is no unit of a heading is located as the generator finds it
+through a citation. A unit the generator names otherwise (an item of a numbered list, an id in a
+parenthesis, a heading that opens with a range of ids, a repeated heading named by its place) is
+not located, and its marker is recorded as `not-compared` with reason `section-not-found`. The
 correctness case file and the scoreboard's hidden metadata carry a `coverage` list with one record
 per full marker: the marker's fields, the head, run, model and publishing account (`reviewer`) of
 the review, the PR's author as the forge reports it (`author`), `independent` (true only when both

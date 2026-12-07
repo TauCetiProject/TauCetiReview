@@ -49,10 +49,12 @@ only pasted into a reply never reaches the roadmap's authors and excuses nothing
 
 ## Target coverage
 
-A target marker without `"partial":true` claims the PR completes its roadmap section. Where the
-runner's target-coverage block gives such a section's text, compare what the PR lands, with what
-`main` already has, against everything the section requires, and answer in the `coverage` list
-that block specifies. Something left outstanding means the marker should be partial; the runner
+A target marker without `"partial":true` claims the PR completes its roadmap unit. Where the
+runner's target-coverage block gives such a unit's obligation, compare what the PR lands, with what
+`main` already has, against everything that obligation requires, and answer in the `coverage` list
+that block specifies. The obligation is the unit's own text, without the sections and layers nested
+in it, which are items of their own; the roadmap files the block names are context, never further
+obligations. Something left outstanding means the marker should be partial; the runner
 turns that answer into the finding. Where the block says a marker could not be compared, do not
 judge its coverage.
 
