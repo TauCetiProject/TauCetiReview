@@ -545,7 +545,8 @@ def answers(verdict_obj, asked):
     got = {}
     entries = (verdict_obj or {}).get("coverage")
     for e in entries if isinstance(entries, list) else []:
-        if not isinstance(e, dict) or e.get("id") not in ids or e["id"] in got:
+        if not (isinstance(e, dict) and isinstance(e.get("id"), str)) or e["id"] not in ids \
+                or e["id"] in got:
             continue
         answer = e.get("verdict")
         items = e.get("outstanding")

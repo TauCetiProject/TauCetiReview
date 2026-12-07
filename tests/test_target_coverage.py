@@ -516,7 +516,8 @@ class Engine(unittest.TestCase):
             (marker(roadmap_sha=self.on_main), True, [{"id": "Functors.F1.1", "verdict": "could-not-compare",
                                                        "reason": "the section cites a missing file"}],
              "reviewer-could-not-compare"),
-        ]
+        ] + [(marker(roadmap_sha=self.on_main), True, [{"id": bad, "verdict": "covers"}], "no-answer")
+             for bad in (["Functors.F1.1"], {"id": "Functors.F1.1"}, 7)]
         for body, prepare, coverage, reason in cases:
             self.coverage, self.store = coverage, None
             cf, states, meta = self.review(body, prepare)
