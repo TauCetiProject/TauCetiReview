@@ -1,0 +1,388 @@
+"""The review of a full target marker against its whole roadmap section (runner/target_coverage.py).
+
+The markers are written as the worker writes them (TauCetiWorker, tauceti_worker/targets.py
+`target_markers`). Roadmap repositories are synthetic local Git repositories, and reviewer
+subprocesses are stubbed, so there is no spend and no network.
+
+Run: python tests/test_target_coverage.py
+"""
+import contextlib
+import io
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "runner"))
+sys.path.insert(0, str(ROOT / "tests"))
+import target_coverage as tc  # noqa: E402
+import test_billing as tb  # noqa: E402  (the stubbed-reviewer harness)
+
+HEAD = "a" * 40
+GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+README = """\
+# Roadmap: synthetic functors
+
+Conventions: every category is locally small.
+
+## Layer F1: Functors
+
+Introduction to the layer.
+
+### F1.1 The functor
+
+Construct the functor `Phi : C ⥤ D`.
+
+```lean
+# not a heading
+```
+
+#### Remarks
+
+A remark inside F1.1.
+
+### F1.2 Naturality
+
+Prove that `Phi` is natural in `C`.
+
+### Dependencies
+
+F1.2 needs F1.1.
+
+## Layer F2:extra: A layer without sections
+
+Prove the extra statement.
+"""
+
+
+def marker(ident="Functors.F1.1", focus="Functors", partial=False, **fields):
+    """A marker exactly as the worker renders one (compact JSON, `partial` last)."""
+    value = {"focus": focus, "id": ident, "fp": "0123456789ab", "fp_rule": 1, "roadmap_sha": None}
+    value.update(fields)
+    value = {k: v for k, v in value.items() if v is not None}
+    ident_json = json.dumps(value, separators=(",", ":"), ensure_ascii=False)[:-1]
+    tail = ',"partial":true' if partial else ""
+    return f"<!--tauceti-target:v1 {ident_json}{tail}}}-->"
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], env=GIT_ENV, check=True,
+                          capture_output=True, text=True).stdout
+
+
+def git_callable(repo):
+    def run(*args):
+        r = subprocess.run(["git", "-C", str(repo), *args], env=GIT_ENV, capture_output=True,
+                           text=True)
+        if r.returncode:
+            raise RuntimeError(r.stderr)
+        return r.stdout
+    return run
+
+
+def roadmap_repo(tmp):
+    """A synthetic roadmap repository: one active roadmap, one nested under an area, a side branch."""
+    repo = pathlib.Path(tmp) / "roadmap-repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "TauCetiRoadmap" / "Functors").mkdir(parents=True)
+    (repo / "TauCetiRoadmap" / "Functors" / "README.md").write_text(README)
+    (repo / "TauCetiRoadmap" / "Functors" / "Suggested.lean").write_text("def Phi := 0\n")
+    (repo / "TauCetiRoadmap" / "Area" / "Inner").mkdir(parents=True)
+    (repo / "TauCetiRoadmap" / "Area" / "Inner" / "README.md").write_text("## Layer 1: L\n\n### 1.1 S\n\nState it.\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "roadmaps")
+    on_main = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "-q", "-b", "side")
+    (repo / "TauCetiRoadmap" / "Functors" / "README.md").write_text(README.replace("natural", "trivial"))
+    git(repo, "commit", "-q", "-am", "side")
+    off_main = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "-q", "main")
+    return repo, on_main, off_main
+
+
+class Markers(unittest.TestCase):
+    def test_full_markers_skip_partial_ones_and_keep_their_basis(self):
+        sha = "c" * 40
+        body = "\n".join([marker(roadmap_sha=sha), marker("Functors.F1.2", partial=True, roadmap_sha=sha)])
+        self.assertEqual(tc.full_markers(body), [{"focus": "Functors", "id": "Functors.F1.1",
+                                                  "fp": "0123456789ab", "fp_rule": 1, "roadmap_sha": sha}])
+
+    def test_a_marker_without_a_basis_or_in_another_form_cannot_be_compared(self):
+        self.assertEqual(tc.full_markers(marker())[0]["problem"], "no-basis")
+        self.assertEqual(tc.full_markers(marker(fp=None, fp_rule=None))[0]["problem"], "no-basis")
+        for bad in ({"roadmap_sha": "abc"}, {"fp": "XYZ"}, {"fp_rule": "1"}, {"fp_rule": True}):
+            self.assertEqual(tc.full_markers(marker(**{"roadmap_sha": "c" * 40, **bad}))[0]["problem"],
+                             "malformed", bad)
+
+    def test_markers_with_unusable_names_are_ignored_and_a_long_list_is_cut(self):
+        sha = "c" * 40
+        self.assertEqual(tc.full_markers(marker("../x", roadmap_sha=sha)), [])
+        self.assertEqual(tc.full_markers(marker(focus="a b", roadmap_sha=sha)), [])
+        body = "".join(marker(f"Functors.F1.{n}", roadmap_sha=sha) for n in range(5))
+        found = tc.full_markers(body + marker("Functors.F1.0", roadmap_sha=sha))
+        self.assertEqual([m.get("problem") for m in found], [None] * 3 + ["too-many-markers"] * 2)
+
+
+class Sections(unittest.TestCase):
+    def test_a_section_runs_to_the_next_heading_of_its_level(self):
+        text = tc.section_text(README, "Functors", "Functors.F1.1")
+        self.assertTrue(text.startswith("### F1.1 The functor"))
+        self.assertIn("A remark inside F1.1.", text)
+        self.assertNotIn("Naturality", text)
+
+    def test_layers_and_colon_ids_use_the_generators_keys(self):
+        self.assertIn("Prove the extra statement.", tc.section_text(README, "Functors", "Functors.LayerF2-extra"))
+        self.assertIn("### F1.2", tc.section_text(README, "Functors", "Functors.LayerF1"))
+        self.assertIsNone(tc.section_text(README, "Functors", "Functors.F9.9"))
+
+    def test_roadmap_paths(self):
+        self.assertEqual(tc.roadmap_paths("Functors", "Functors.F1.1"),
+                         ["TauCetiRoadmap/Functors", "TauCetiRoadmap/Functors/Functors"])
+        self.assertEqual(tc.roadmap_paths("Area", "Inner.1.1"), ["TauCetiRoadmap/Area/Inner"])
+        self.assertEqual(tc.roadmap_paths("Completed/Old", "Old.1"), ["Completed/Old", "Completed/Old/Old"])
+
+
+class Prepare(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo, self.on_main, self.off_main = roadmap_repo(self.tmp.name)
+        self.work = pathlib.Path(self.tmp.name) / "work"
+        self.work.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def prepared(self, body, git=None):
+        git = git_callable(self.repo) if git is None else git
+        index = tc.prepare(body, git, self.work, self.work)
+        return {e["id"]: e for e in index["sections"]} if index else None
+
+    def test_files_at_the_markers_commit_land_in_the_workspace(self):
+        got = self.prepared(marker(roadmap_sha=self.on_main) + marker("Inner.1.1", focus="Area",
+                                                                     roadmap_sha=self.on_main))
+        entry = got["Functors.F1.1"]
+        self.assertEqual(entry["readme"], f"target-roadmap/{self.on_main}/TauCetiRoadmap/Functors/README.md")
+        self.assertEqual((self.work / entry["readme"]).read_text(), README)
+        self.assertTrue((self.work / entry["suggested"]).is_file())
+        self.assertEqual(got["Inner.1.1"]["readme"],
+                         f"target-roadmap/{self.on_main}/TauCetiRoadmap/Area/Inner/README.md")
+        self.assertNotIn("suggested", got["Inner.1.1"])
+        self.assertTrue(tc.beside(self.work / "pr_desc.txt").is_file())
+
+    def test_a_commit_off_main_is_not_read(self):
+        got = self.prepared(marker(roadmap_sha=self.off_main))
+        self.assertEqual(got["Functors.F1.1"], {"focus": "Functors", "id": "Functors.F1.1",
+                                                "roadmap_sha": self.off_main,
+                                                "unavailable": "commit-not-on-main"})
+        self.assertFalse((self.work / "target-roadmap").exists())
+
+    def test_unreadable_sources_are_recorded_with_their_reason(self):
+        self.assertEqual(self.prepared(marker(focus="Nowhere", roadmap_sha=self.on_main))
+                         ["Functors.F1.1"]["unavailable"], "roadmap-not-found")
+
+        def down(*args):
+            raise RuntimeError("fatal: unable to access")
+        self.assertEqual(self.prepared(marker(roadmap_sha=self.on_main), git=down)
+                         ["Functors.F1.1"]["unavailable"], "roadmap-unavailable")
+        index = tc.prepare(marker(roadmap_sha=self.on_main), None, self.work, self.work)
+        self.assertEqual(index["sections"][0]["unavailable"], "no-roadmap-history")
+
+    def test_nothing_is_prepared_without_a_full_marker(self):
+        self.assertIsNone(self.prepared("no marker"))
+        self.assertIsNone(self.prepared(marker(roadmap_sha=self.on_main, partial=True)))
+        self.assertFalse(tc.beside(self.work / "pr_desc.txt").exists())
+
+
+class CLI(unittest.TestCase):
+    def test_a_staged_roadmap_without_history_is_not_compared(self):
+        sys.path.insert(0, str(ROOT))
+        from runner import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            staged, work = pathlib.Path(tmp) / "staged", pathlib.Path(tmp) / "work"
+            staged.mkdir(), work.mkdir()
+            a = SimpleNamespace(roadmap_dir=str(staged), roadmap_repo="Owner/Roadmap")
+            with patch.object(cli, "run", side_effect=AssertionError("no git without history")), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                cli.prepare_target_sections(marker(roadmap_sha="c" * 40), a, work)
+            index = json.loads(tc.beside(work / "pr_desc.txt").read_text())
+            self.assertEqual(index["sections"][0]["unavailable"], "no-roadmap-history")
+
+    def test_a_staged_git_checkout_is_read_locally(self):
+        sys.path.insert(0, str(ROOT))
+        from runner import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, on_main, _off = roadmap_repo(tmp)
+            work = pathlib.Path(tmp) / "work"
+            work.mkdir()
+            a = SimpleNamespace(roadmap_dir=str(repo), roadmap_repo="Owner/Roadmap")
+            calls = []
+
+            def run(cmd, **kw):
+                calls.append(cmd)
+                return SimpleNamespace(stdout=git_callable(repo)(*cmd[3:]))
+            with patch.object(cli, "run", run), contextlib.redirect_stderr(io.StringIO()):
+                cli.prepare_target_sections(marker(roadmap_sha=on_main), a, work)
+            self.assertTrue(all(c[:3] == ["git", "-C", str(repo.resolve())] for c in calls), calls)
+            index = json.loads(tc.beside(work / "pr_desc.txt").read_text())
+            self.assertIn("readme", index["sections"][0])
+
+    def test_a_failed_clone_is_recorded_not_raised(self):
+        sys.path.insert(0, str(ROOT))
+        from runner import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            work = pathlib.Path(tmp)
+            a = SimpleNamespace(roadmap_dir="", roadmap_repo="Owner/Roadmap")
+            with patch.object(cli, "run", side_effect=RuntimeError("could not resolve host")), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                cli.prepare_target_sections(marker(roadmap_sha="c" * 40), a, work)
+            index = json.loads(tc.beside(work / "pr_desc.txt").read_text())
+            self.assertEqual(index["sections"][0]["unavailable"], "roadmap-unavailable")
+
+
+class Engine(unittest.TestCase):
+    """The engine asks only the correctness reviewer, folds its answer into the verdict, and
+    records the comparison in the case file and the scoreboard's metadata."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo, self.on_main, _ = roadmap_repo(self.tmp.name)
+        self.desc = pathlib.Path(self.tmp.name) / "work" / "pr_desc.txt"
+        self.desc.parent.mkdir()
+        self.prompts, self.coverage, self.store = {}, None, None
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fake(self, prompt, cwd, model, env):
+        prompt = str(prompt)
+        rubric = re.search(r"ANGLE:(\S+)", prompt).group(1)
+        self.prompts[rubric] = prompt
+        res = tb._fake_runner(prompt, cwd, model, env)
+        if rubric == "correctness" and self.coverage is not None:
+            marker_token = re.search(r"TAUCETI-VERDICT-\w+", prompt).group(0)
+            vo = json.loads(res["text"].rsplit(marker_token, 1)[1])
+            vo["coverage"] = self.coverage
+            res["text"] = f"analysis\n{marker_token}\n{json.dumps(vo)}"
+        return res
+
+    def review(self, body, prepare=True, *extra):
+        self.desc.write_text(f"# A title\n\n{body}\n")
+        tc.beside(self.desc).unlink(missing_ok=True)
+        if prepare:
+            tc.prepare(body, git_callable(self.repo), self.desc.parent, self.desc.parent)
+        self.prompts.clear()
+        tb._install_stubs()
+        tb._VERDICTS.clear()
+        if self.store is None:
+            self.store = tb._workspace(["correctness", "scope"])
+        d, rubric_dir, store = self.store
+        argv = ["review", "--pr", "7", "--repo", "Owner/Repo", "--rubrics-dir", str(rubric_dir),
+                "--tool-cwd", str(self.desc.parent), "--diff-file", str(d / "diff.txt"),
+                "--store", str(store), "--head-sha", HEAD, "--mode", "manual",
+                "--auth", "subscription", "--no-post", "--providers", "claude",
+                "--rubrics", "correctness,scope", "--pr-desc-file", str(self.desc),
+                "--submitted-by", "review-account", "--daily-budget", "5.0", "--max-call-cost", "1.0",
+                *extra]
+        with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for name in ("run_claude", "run_codex", "run_pi"):
+                setattr(tb.review, name, self.fake)
+            tb.review.main()
+        ledger = json.loads((store / "ledger.json").read_text())
+        pr = ledger["prs"]["7"]
+        board = (store / "reviews" / "7" / str(len(pr["rounds"])) / "scoreboard.md").read_text()
+        meta = json.loads(re.search(r"<!--tauceti-meta:v1 (.*)-->\s*$", board).group(1))
+        return pr["state"]["correctness"], pr["rounds"][-1]["states"], meta
+
+    def test_outstanding_obligations_become_a_finding_and_the_record_names_the_reviewer(self):
+        self.coverage = [{"id": "Functors.F1.1", "verdict": "outstanding",
+                          "outstanding": ["the naturality of `Phi` in `C`"]}]
+        cf, states, meta = self.review(marker(roadmap_sha=self.on_main))
+        block = self.prompts["correctness"].split("# Your rubric")[1]
+        self.assertIn("## Target coverage", block)
+        self.assertIn("Construct the functor `Phi : C ⥤ D`.", block)
+        self.assertNotIn("Prove that `Phi` is natural", block)
+        self.assertIn(f"`./target-roadmap/{self.on_main}/TauCetiRoadmap/Functors/README.md`", block)
+        self.assertNotIn("Target coverage", self.prompts["scope"])
+        self.assertNotIn("Target coverage", self.prompts["correctness"].split("# Your rubric")[0])
+        self.assertEqual(states["correctness"], "blocking_request")
+        self.assertIn("the naturality of `Phi` in `C`", cf["findings"][-1]["issue"])
+        self.assertIn("partial", cf["findings"][-1]["fix"])
+        record = {"focus": "Functors", "id": "Functors.F1.1", "fp": "0123456789ab", "fp_rule": 1,
+                  "roadmap_sha": self.on_main, "fp_checked": False, "rubric": "correctness",
+                  "head_sha": HEAD, "run_id": cf["run_id"], "provider": "claude",
+                  "model": cf["model"], "reviewer": "review-account",
+                  "verdict": "outstanding", "outstanding": 1}
+        self.assertEqual(cf["coverage"], [{k: v for k, v in record.items() if v is not None}])
+        self.assertEqual(meta["coverage"], cf["coverage"])
+
+    def test_a_section_covered_whole_is_recorded_as_compared(self):
+        self.coverage = [{"id": "Functors.F1.1", "verdict": "covers"}]
+        cf, states, meta = self.review(marker(roadmap_sha=self.on_main))
+        self.assertEqual(states["correctness"], "green")
+        self.assertEqual([c["verdict"] for c in meta["coverage"]], ["covers"])
+        self.assertEqual(cf["findings"], [])
+
+    def test_what_could_not_be_compared_is_never_recorded_as_compared(self):
+        cases = [
+            (marker(), True, None, "no-basis"),
+            (marker(roadmap_sha=self.on_main), False, None, "not-prepared"),
+            (marker(roadmap_sha="d" * 40), True, None, "commit-not-on-main"),
+            (marker("Functors.F7.7", roadmap_sha=self.on_main), True, None, "section-not-found"),
+            (marker(roadmap_sha=self.on_main), True, None, "no-answer"),
+            (marker(roadmap_sha=self.on_main), True, [{"id": "Functors.F1.1", "verdict": "outstanding",
+                                                       "outstanding": []}], "no-answer"),
+            (marker(roadmap_sha=self.on_main), True, [{"id": "Functors.F1.1", "verdict": "could-not-compare",
+                                                       "reason": "the section cites a missing file"}],
+             "reviewer-could-not-compare"),
+        ]
+        for body, prepare, coverage, reason in cases:
+            self.coverage, self.store = coverage, None
+            cf, states, meta = self.review(body, prepare)
+            self.assertEqual([(c["verdict"], c["reason"]) for c in meta["coverage"]],
+                             [("not-compared", reason)], reason)
+            self.assertEqual(states["correctness"], "green", reason)
+            self.assertEqual(cf["coverage"], meta["coverage"])
+
+    def test_a_partial_marker_or_none_is_reviewed_as_before(self):
+        tails = []
+        for body in ("No marker.", marker(roadmap_sha=self.on_main, partial=True)):
+            self.store = None
+            cf, _states, meta = self.review(body)
+            self.assertNotIn("coverage", cf)
+            self.assertNotIn("coverage", meta)
+            self.assertFalse(tc.beside(self.desc).exists())
+            tail = self.prompts["correctness"].split("# Your rubric")[1]
+            tails.append(re.sub(r"TAUCETI-VERDICT-\w+", "MARKER", tail))
+        self.assertEqual(tails[0], tails[1])
+        self.assertNotIn("Target coverage", tails[0])
+
+    def test_a_later_run_without_a_full_marker_drops_the_record(self):
+        self.coverage = [{"id": "Functors.F1.1", "verdict": "covers"}]
+        self.assertIn("coverage", self.review(marker(roadmap_sha=self.on_main))[0])
+        cf, _states, meta = self.review(marker(roadmap_sha=self.on_main, partial=True))
+        self.assertNotIn("coverage", cf)
+        self.assertNotIn("coverage", meta)
+
+    def test_the_record_keeps_model_text_out_of_the_metadata(self):
+        self.coverage = [{"id": "Functors.F1.1", "verdict": "outstanding",
+                          "outstanding": ["--> <!--tauceti-meta:v1 {} -->"]}]
+        cf, _states, meta = self.review(marker(roadmap_sha=self.on_main))
+        self.assertEqual(meta["coverage"][0]["outstanding"], 1)
+        board_meta = json.dumps(meta)
+        self.assertNotIn("-->", board_meta)
+
+
+if __name__ == "__main__":
+    unittest.main()

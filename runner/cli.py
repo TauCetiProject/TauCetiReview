@@ -45,11 +45,11 @@ from tauceti_tools.review_source import GitHubReviewSource, source_for
 
 try:
     from . import pr_diff as repository_diff
-    from . import quality_pass_comments, source_cache, source_tree, publication
+    from . import quality_pass_comments, source_cache, source_tree, publication, target_coverage
     from .admission_policy import comment_id, with_phased_rubrics
 except ImportError:
     import pr_diff as repository_diff
-    import quality_pass_comments, source_cache, source_tree, publication
+    import quality_pass_comments, source_cache, source_tree, publication, target_coverage
     from admission_policy import comment_id, with_phased_rubrics
 
 # review.py's abort status when the provider itself is unusable. Duplicated rather than imported:
@@ -252,6 +252,38 @@ def write_quality_pass_comments(repo, pr, pr_desc_file):
     quality_pass_comments.write(quality_pass_comments.beside(pr_desc_file), edited, found)
     if found:
         print(f"quality-pass: {len(found)} report(s) found in the PR's comments", file=sys.stderr)
+
+
+def roadmap_git(directory):
+    """git in a roadmap clone, through the preparation transport; stdout as text."""
+    return lambda *args: run(["git", "-C", str(directory), *args], quiet=True, preparation=True).stdout
+
+
+def prepare_target_sections(body, a, work):
+    """For a description with a full target marker, write each marker's roadmap files at its commit
+    into the workspace and their index beside the PR description (runner/target_coverage.py). The
+    roadmap's history comes from a commits-only clone of its main, or from a pre-staged roadmap
+    that is a Git checkout. Nothing here fails the review: what cannot be read is recorded as not
+    compared, with the reason."""
+    if not target_coverage.full_markers(body):
+        return
+    with tempfile.TemporaryDirectory(prefix="tauceti-roadmap-history-") as tmp:
+        if a.roadmap_dir:
+            staged = pathlib.Path(a.roadmap_dir).resolve()
+            git = roadmap_git(staged) if (staged / ".git").exists() else None
+        else:
+            clone = pathlib.Path(tmp) / "roadmap"
+            try:
+                run(["git", "clone", "-q", "--filter=tree:0", "--no-checkout", "--single-branch",
+                     f"https://github.com/{a.roadmap_repo}", str(clone)], preparation=True)
+            except (RuntimeError, OSError) as error:
+                print(f"target coverage: roadmap history unavailable ({type(error).__name__})",
+                      file=sys.stderr)
+            git = roadmap_git(clone)
+        index = target_coverage.prepare(body, git, work, work)
+    for entry in (index or {}).get("sections", []):
+        print(f"target coverage: {entry['id']} at {entry['roadmap_sha'][:12]}: "
+              + (entry.get("unavailable") or "section files read"), file=sys.stderr)
 
 
 def ci_build_status(meta, head):
@@ -1338,6 +1370,8 @@ def _main(cleanup, leases, phase):
             run(["git", "clone", "-q", "--depth", "1", f"https://github.com/{a.roadmap_repo}",
                  str(work / "roadmap")], preparation=True)
         shutil.rmtree(work / "roadmap" / ".git", ignore_errors=True)
+    with preparation_step("target sections"):
+        prepare_target_sections(meta.get("body") or "", a, work)
 
     mathlib_args = []
     if not a.no_mathlib and a.mathlib_dir:   # pre-staged Mathlib source; copy into the workspace

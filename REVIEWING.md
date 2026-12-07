@@ -128,6 +128,21 @@ Add `--post` to publish. Useful flags:
    `approve` (this anti-forgery channel is kept even though you are trusted).
 5. Prints the scoreboard + threads, and with `--post`, publishes them via `gh` as you.
 
+A PR description whose target marker (`tauceti-target:v1`) has no `"partial":true` claims the PR
+completes a roadmap section. For each such marker that records its `roadmap_sha`, preparation reads
+the roadmap's README and `Suggested.lean` at that commit, provided the commit is on the roadmap's
+main, from a commits-only clone of the roadmap (or from `--roadmap-dir` when that is a Git checkout
+whose history has the commit), and puts them in the workspace under `target-roadmap/`. The
+correctness reviewer is given the section's text and asked whether the PR covers all of it; an
+answer that something is outstanding becomes a finding that the marker should be partial. The
+correctness case file and the scoreboard's hidden metadata carry a `coverage` list with one record
+per full marker: the marker's fields, the head, run, model and publishing account of the review,
+and `verdict` `covers`, `outstanding` (with a count) or `not-compared` (with a `reason`). A marker
+without a recorded commit, a commit not on main, a section the runner cannot find, a staged roadmap
+without history, or a reviewer that gave no valid answer is recorded as `not-compared`; it never
+fails the review. The fingerprint is recorded as the marker states it, with `fp_checked: false`.
+Partial markers and descriptions without a marker are reviewed as before.
+
 Preparation transport or host failures stop before inference with status 83. Current fleet
 workers treat that as an uncharged backoff and retry through normal scheduling; the standalone
 command reports the error and exits. Invalid comparisons keep ordinary failure handling.

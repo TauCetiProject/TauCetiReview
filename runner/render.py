@@ -243,5 +243,8 @@ def render_scoreboard(candidates, state_map, head_sha, overall, budget_note, cos
         errors={r: (state_map.get(r) or {}).get("error_kind") or "unknown_error"
                 for r in candidates if states[r] == "error"
                 and (state_map.get(r) or {}).get("verdict")} or None,
-        runs=[run_meta(r) for r in (runs or [])])]
+        runs=[run_meta(r) for r in (runs or [])],
+        # Per full target marker, whether a review compared it with its whole roadmap section, at
+        # which head, by whom, and the result (runner/target_coverage.py).
+        coverage=[c for r in candidates for c in ((state_map.get(r) or {}).get("coverage") or [])])]
     return "\n".join(lines)

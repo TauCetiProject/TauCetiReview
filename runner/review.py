@@ -18,6 +18,7 @@ if os.environ.get("TAUCETI_CONF") or any(arg == "--conf" or arg.startswith("--co
 import archive
 import quality_pass_comments
 import roadmap_reports
+import target_coverage
 from dataclasses import dataclass, field
 
 from ledger import Ledger
@@ -487,6 +488,9 @@ def run_rubric(ctx, rubric):
     # base_context is the same for every rubric of the round, so its prompt prefix can be cached;
     # the phased-in clauses and the reactivation block are per-rubric and go after the rubric text.
     clauses = phased_clause_block(*phased_clauses_checked(a, rubric))
+    asked, unasked = (target_coverage.plan(a.pr_desc_file) if rubric == target_coverage.RUBRIC
+                      else ([], []))
+    clauses += target_coverage.prompt_block(asked, unasked)
     prompt = build_prompt(pathlib.Path(a.rubrics_dir), rubric, base_context, marker, clauses + reblock)
     # Pin the provider to whoever first reviewed this rubric, so a follow-up audits its own
     # prior finding (and an author can't shop for a softer model); else roll at random over
@@ -577,6 +581,7 @@ def run_rubric(ctx, rubric):
     # Normalize finding file paths to PR-relative (strip the reviewer-workspace prefix) so the
     # rendered locations and the thread anchor are valid PR paths.
     vo = res.get("verdict_obj")
+    target_coverage.apply(vo, asked)
     for fnd in (vo.get("findings") or []) if vo else []:
         if fnd.get("file"):
             fnd["file"] = normalize_finding_path(fnd["file"], a.code_path)
@@ -623,6 +628,9 @@ def run_rubric(ctx, rubric):
             "verdict": vo.get("verdict") or "error",
             "error_kind": res.get("error_kind"),
             "summary": vo.get("summary"), "findings": vo.get("findings") or [],
+            "coverage": target_coverage.records(asked, unasked, res.get("verdict_obj"), res, head,
+                                                a.submitted_by) or None,
+            "coverage_answers": target_coverage.archive_answers(vo, asked) or None,
             "fidelity": "exact",
         }
         try:
@@ -632,6 +640,13 @@ def run_rubric(ctx, rubric):
             print(f"WARNING: archive write failed for {rubric}: {e}", file=sys.stderr)
     cf = update_case_file(state_map, rubric, res, head, ctx.prov.get("patch_digest"),
                           ctx.rubrics_version)
+    if rubric == target_coverage.RUBRIC:
+        coverage = target_coverage.records(asked, unasked, res.get("verdict_obj"), res, head,
+                                           a.submitted_by)
+        if coverage:
+            cf["coverage"] = coverage
+        else:
+            cf.pop("coverage", None)
     # PR-level write-ahead marker for the final scoreboard. The case-file marker protects adverse
     # thread publication; this also covers an all-green run whose scoreboard POST/PATCH is
     # interrupted. The trusted poster clears it only after the current-head scoreboard lands.
