@@ -59,6 +59,7 @@ _FOCUS = re.compile(r"(?:Completed/)?[A-Za-z0-9_-]+")
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _FP = re.compile(r"[0-9a-f]{12,64}")
 _SHA = re.compile(r"[0-9a-f]{40}")
+_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}(?:\[bot\])?")
 _HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t#]*$")
 _FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 _LAYER = re.compile(r"Layer[ \t]+(\S+?)(?::(?=\s|$)|\s|$)")
@@ -108,6 +109,11 @@ def full_markers(body):
             marker["problem"] = "too-many-markers"
         out.append(marker)
     return out
+
+
+def login(value):
+    """`value` when it is an account login of the form allowed in the record, else None."""
+    return value if isinstance(value, str) and _LOGIN.fullmatch(value) else None
 
 
 def key(marker):
@@ -165,12 +171,13 @@ def roadmap_paths(focus, ident):
     return paths + [f"{base}/{name}"]
 
 
-def prepare(body, git, out_dir, workspace):
+def prepare(body, git, out_dir, workspace, author=None):
     """Read each comparable full marker's roadmap at its commit and write the index beside the PR
     description (`out_dir`/FILENAME). `git(*args)` runs git in a roadmap clone whose HEAD is the
     roadmap's main and returns stdout as text, raising on failure; None when the runner has no such
-    clone (`no-roadmap-history`). Files land under `workspace`/WORKSPACE_DIR. Returns the index, or
-    None when the description has no full marker."""
+    clone (`no-roadmap-history`). Files land under `workspace`/WORKSPACE_DIR. `author` is the PR
+    author's login as the forge reports it. Returns the index, or None when the description has no
+    full marker."""
     found = full_markers(body)
     if not found:
         return None
@@ -213,6 +220,8 @@ def prepare(body, git, out_dir, workspace):
         else:
             entry["unavailable"] = "roadmap-not-found"
     index = {"version": 1, "workspace": str(workspace), "sections": entries}
+    if login(author):
+        index["pr_author"] = author
     (pathlib.Path(out_dir) / FILENAME).write_text(json.dumps(index, indent=1))
     return index
 
@@ -267,6 +276,14 @@ def plan(pr_desc_file):
         files = [p for p in (rel, entry.get("suggested")) if isinstance(p, str) and ".." not in p]
         asked.append((marker, text, files))
     return asked, unasked
+
+
+def pr_author(pr_desc_file):
+    """The PR author's login recorded by preparation beside the description file, or None."""
+    try:
+        return login(json.loads(beside(pr_desc_file).read_text()).get("pr_author"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
 
 
 def prompt_block(asked, unasked):
@@ -355,13 +372,16 @@ def apply(verdict_obj, asked):
             verdict_obj["verdict"] = "request_changes"
 
 
-def records(asked, unasked, verdict_obj, res, head, submitted_by):
+def records(asked, unasked, verdict_obj, res, head, submitted_by, author=None):
     """The coverage record of a correctness run, one entry per full marker: runner-verified fields
-    and closed vocabularies only, so that it is safe in hidden comment metadata."""
+    and closed vocabularies only, so that it is safe in hidden comment metadata. `independent` says
+    whether the publishing account is known, the PR author is known, and they differ."""
     got = answers(verdict_obj, asked) if verdict_obj else {}
+    reviewer, author = login(submitted_by), login(author)
     who = {k: v for k, v in (("rubric", RUBRIC), ("head_sha", head), ("run_id", res.get("run_id")),
                              ("provider", res.get("provider")), ("model", res.get("model")),
-                             ("reviewer", submitted_by or None)) if v}
+                             ("reviewer", reviewer), ("author", author)) if v}
+    who["independent"] = bool(reviewer and author and reviewer.casefold() != author.casefold())
     out = []
     for marker, _t, _f in asked:
         rec = _base(marker) | who

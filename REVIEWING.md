@@ -136,8 +136,10 @@ whose history has the commit), and puts them in the workspace under `target-road
 correctness reviewer is given the section's text and asked whether the PR covers all of it; an
 answer that something is outstanding becomes a finding that the marker should be partial. The
 correctness case file and the scoreboard's hidden metadata carry a `coverage` list with one record
-per full marker: the marker's fields, the head, run, model and publishing account of the review,
-and `verdict` `covers`, `outstanding` (with a count) or `not-compared` (with a `reason`). A marker
+per full marker: the marker's fields, the head, run, model and publishing account (`reviewer`) of
+the review, the PR's author as the forge reports it (`author`), `independent` (true only when both
+logins are known and differ, ignoring case), and `verdict` `covers`, `outstanding` (with a count) or
+`not-compared` (with a `reason`). `independent` is recorded only; it changes no verdict. A marker
 without a recorded commit, a commit not on main, a section the runner cannot find, a staged roadmap
 without history, or a reviewer that gave no valid answer is recorded as `not-compared`; it never
 fails the review. The fingerprint is recorded as the marker states it, with `fp_checked: false`.

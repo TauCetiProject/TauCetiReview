@@ -490,6 +490,7 @@ def run_rubric(ctx, rubric):
     clauses = phased_clause_block(*phased_clauses_checked(a, rubric))
     asked, unasked = (target_coverage.plan(a.pr_desc_file) if rubric == target_coverage.RUBRIC
                       else ([], []))
+    author = target_coverage.pr_author(a.pr_desc_file) if asked or unasked else None
     clauses += target_coverage.prompt_block(asked, unasked)
     prompt = build_prompt(pathlib.Path(a.rubrics_dir), rubric, base_context, marker, clauses + reblock)
     # Pin the provider to whoever first reviewed this rubric, so a follow-up audits its own
@@ -629,7 +630,7 @@ def run_rubric(ctx, rubric):
             "error_kind": res.get("error_kind"),
             "summary": vo.get("summary"), "findings": vo.get("findings") or [],
             "coverage": target_coverage.records(asked, unasked, res.get("verdict_obj"), res, head,
-                                                a.submitted_by) or None,
+                                                a.submitted_by, author) or None,
             "coverage_answers": target_coverage.archive_answers(vo, asked) or None,
             "fidelity": "exact",
         }
@@ -642,7 +643,7 @@ def run_rubric(ctx, rubric):
                           ctx.rubrics_version)
     if rubric == target_coverage.RUBRIC:
         coverage = target_coverage.records(asked, unasked, res.get("verdict_obj"), res, head,
-                                           a.submitted_by)
+                                           a.submitted_by, author)
         if coverage:
             cf["coverage"] = coverage
         else:

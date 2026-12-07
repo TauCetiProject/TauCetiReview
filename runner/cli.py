@@ -259,7 +259,7 @@ def roadmap_git(directory):
     return lambda *args: run(["git", "-C", str(directory), *args], quiet=True, preparation=True).stdout
 
 
-def prepare_target_sections(body, a, work):
+def prepare_target_sections(body, a, work, author=None):
     """For a description with a full target marker, write each marker's roadmap files at its commit
     into the workspace and their index beside the PR description (runner/target_coverage.py). The
     roadmap's history comes from a commits-only clone of its main, or from a pre-staged roadmap
@@ -280,7 +280,7 @@ def prepare_target_sections(body, a, work):
                 print(f"target coverage: roadmap history unavailable ({type(error).__name__})",
                       file=sys.stderr)
             git = roadmap_git(clone)
-        index = target_coverage.prepare(body, git, work, work)
+        index = target_coverage.prepare(body, git, work, work, author)
     for entry in (index or {}).get("sections", []):
         print(f"target coverage: {entry['id']} at {entry['roadmap_sha'][:12]}: "
               + (entry.get("unavailable") or "section files read"), file=sys.stderr)
@@ -1355,7 +1355,7 @@ def _main(cleanup, leases, phase):
         if not a.keep and not a.workdir:
             shutil.rmtree(work, ignore_errors=True)
         return 0
-    meta = gh_json(a.repo, a.pr, "title,body")
+    meta = gh_json(a.repo, a.pr, "title,body,author")
     (work / "pr_desc.txt").write_text(
         f"# {meta.get('title','')}\n\n{meta.get('body','') or ''}\n")
     if quality_pass_applies(a):
@@ -1371,7 +1371,7 @@ def _main(cleanup, leases, phase):
                  str(work / "roadmap")], preparation=True)
         shutil.rmtree(work / "roadmap" / ".git", ignore_errors=True)
     with preparation_step("target sections"):
-        prepare_target_sections(meta.get("body") or "", a, work)
+        prepare_target_sections(meta.get("body") or "", a, work, (meta.get("author") or {}).get("login"))
 
     mathlib_args = []
     if not a.no_mathlib and a.mathlib_dir:   # pre-staged Mathlib source; copy into the workspace

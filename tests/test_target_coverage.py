@@ -232,10 +232,11 @@ class CLI(unittest.TestCase):
                 calls.append(cmd)
                 return SimpleNamespace(stdout=git_callable(repo)(*cmd[3:]))
             with patch.object(cli, "run", run), contextlib.redirect_stderr(io.StringIO()):
-                cli.prepare_target_sections(marker(roadmap_sha=on_main), a, work)
+                cli.prepare_target_sections(marker(roadmap_sha=on_main), a, work, "author-account")
             self.assertTrue(all(c[:3] == ["git", "-C", str(repo.resolve())] for c in calls), calls)
             index = json.loads(tc.beside(work / "pr_desc.txt").read_text())
             self.assertIn("readme", index["sections"][0])
+            self.assertEqual(tc.pr_author(work / "pr_desc.txt"), "author-account")
 
     def test_a_failed_clone_is_recorded_not_raised(self):
         sys.path.insert(0, str(ROOT))
@@ -259,7 +260,7 @@ class Engine(unittest.TestCase):
         self.repo, self.on_main, _ = roadmap_repo(self.tmp.name)
         self.desc = pathlib.Path(self.tmp.name) / "work" / "pr_desc.txt"
         self.desc.parent.mkdir()
-        self.prompts, self.coverage, self.store = {}, None, None
+        self.prompts, self.coverage, self.store, self.author = {}, None, None, None
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -276,11 +277,11 @@ class Engine(unittest.TestCase):
             res["text"] = f"analysis\n{marker_token}\n{json.dumps(vo)}"
         return res
 
-    def review(self, body, prepare=True, *extra):
+    def review(self, body, prepare=True, *extra, submitted_by="review-account"):
         self.desc.write_text(f"# A title\n\n{body}\n")
         tc.beside(self.desc).unlink(missing_ok=True)
         if prepare:
-            tc.prepare(body, git_callable(self.repo), self.desc.parent, self.desc.parent)
+            tc.prepare(body, git_callable(self.repo), self.desc.parent, self.desc.parent, self.author)
         self.prompts.clear()
         tb._install_stubs()
         tb._VERDICTS.clear()
@@ -292,7 +293,8 @@ class Engine(unittest.TestCase):
                 "--store", str(store), "--head-sha", HEAD, "--mode", "manual",
                 "--auth", "subscription", "--no-post", "--providers", "claude",
                 "--rubrics", "correctness,scope", "--pr-desc-file", str(self.desc),
-                "--submitted-by", "review-account", "--daily-budget", "5.0", "--max-call-cost", "1.0",
+                *(["--submitted-by", submitted_by] if submitted_by else []),
+                "--daily-budget", "5.0", "--max-call-cost", "1.0",
                 *extra]
         with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -322,7 +324,7 @@ class Engine(unittest.TestCase):
         record = {"focus": "Functors", "id": "Functors.F1.1", "fp": "0123456789ab", "fp_rule": 1,
                   "roadmap_sha": self.on_main, "fp_checked": False, "rubric": "correctness",
                   "head_sha": HEAD, "run_id": cf["run_id"], "provider": "claude",
-                  "model": cf["model"], "reviewer": "review-account",
+                  "model": cf["model"], "reviewer": "review-account", "independent": False,
                   "verdict": "outstanding", "outstanding": 1}
         self.assertEqual(cf["coverage"], [{k: v for k, v in record.items() if v is not None}])
         self.assertEqual(meta["coverage"], cf["coverage"])
@@ -374,6 +376,36 @@ class Engine(unittest.TestCase):
         cf, _states, meta = self.review(marker(roadmap_sha=self.on_main, partial=True))
         self.assertNotIn("coverage", cf)
         self.assertNotIn("coverage", meta)
+
+    def test_the_record_says_whether_the_reviewer_is_not_the_author(self):
+        self.coverage = [{"id": "Functors.F1.1", "verdict": "covers"}]
+        body = marker(roadmap_sha=self.on_main)
+        cases = [("author-account", "review-account", True),
+                 ("review-account", "review-account", False),
+                 ("Review-Account", "review-account", False),
+                 (None, "review-account", False),
+                 ("author-account", None, False),
+                 ("bad login -->", "review-account", False)]
+        for author, reviewer, independent in cases:
+            self.author, self.store = author, None
+            cf, _states, meta = self.review(body, submitted_by=reviewer)
+            rec = meta["coverage"][0]
+            self.assertIs(rec["independent"], independent, (author, reviewer))
+            self.assertEqual(rec.get("author"), tc.login(author))
+            self.assertEqual(rec.get("reviewer"), reviewer)
+            self.assertEqual(rec["verdict"], "covers")
+            self.assertEqual(cf["coverage"], meta["coverage"])
+            self.assertEqual(cf["findings"], [])
+
+    def test_logins_are_validated(self):
+        for good in ("someone", "some-one", "app-name[bot]", "a.b_c"):
+            self.assertEqual(tc.login(good), good)
+        for bad in (None, "", "-x", "a b", "x-->", "a[bot]x", "x" * 101, 7):
+            self.assertIsNone(tc.login(bad), bad)
+        rec = tc.records([], [({"focus": "F", "id": "F.1"}, "no-basis")], None, {}, HEAD,
+                         "x-->", "y")[0]
+        self.assertNotIn("reviewer", rec)
+        self.assertFalse(rec["independent"])
 
     def test_the_record_keeps_model_text_out_of_the_metadata(self):
         self.coverage = [{"id": "Functors.F1.1", "verdict": "outstanding",
