@@ -259,28 +259,56 @@ def roadmap_git(directory):
     return lambda *args: run(["git", "-C", str(directory), *args], quiet=True, preparation=True).stdout
 
 
+def staged_main(staged, repo):
+    """The ref of the canonical roadmap's main in a staged roadmap checkout: `main` of a remote
+    whose URL names `repo`, as last fetched; None when the checkout has none."""
+    git = roadmap_git(staged)
+    try:
+        remotes = git("config", "--get-regexp", r"^remote\..*\.url$").splitlines()
+    except (RuntimeError, OSError):
+        return None
+    for line in remotes:
+        name, _, url = line.partition(" ")
+        url = url.strip().rstrip("/").casefold().removesuffix(".git")
+        if not any(url.endswith(sep + repo.casefold()) for sep in "/:"):
+            continue
+        ref = f"refs/remotes/{name[len('remote.'):-len('.url')]}/main"
+        try:
+            git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+            return ref
+        except (RuntimeError, OSError):
+            continue
+    return None
+
+
+def roadmap_mains(a, tmp):
+    """Where target_coverage.prepare reads the roadmap's main, best first: the main a staged Git
+    checkout last fetched from the canonical roadmap, then a commits-only clone of the canonical
+    roadmap's default branch, cloned only when a marker's commit is not in the former."""
+    staged = pathlib.Path(a.roadmap_dir).resolve() if a.roadmap_dir else None
+    ref = staged_main(staged, a.roadmap_repo) if staged and (staged / ".git").exists() else None
+    if ref:
+        yield roadmap_git(staged), ref, False
+    clone = pathlib.Path(tmp) / "roadmap"
+    try:
+        run(["git", "clone", "-q", "--filter=tree:0", "--no-checkout", "--single-branch",
+             f"https://github.com/{a.roadmap_repo}", str(clone)], preparation=True)
+    except (RuntimeError, OSError) as error:
+        print(f"target coverage: roadmap history unavailable ({type(error).__name__})",
+              file=sys.stderr)
+    yield roadmap_git(clone), "HEAD", True
+
+
 def prepare_target_sections(body, a, work, author=None):
     """For a description with a full target marker, write each marker's roadmap files at its commit
-    into the workspace and their index beside the PR description (runner/target_coverage.py). The
-    roadmap's history comes from a commits-only clone of its main, or from a pre-staged roadmap
-    that is a Git checkout. Nothing here fails the review: what cannot be read is recorded as not
-    compared, with the reason."""
+    into the workspace and their index beside the PR description (runner/target_coverage.py). A
+    commit counts as on the roadmap's main only by the canonical roadmap's main (`roadmap_mains`),
+    never by what a staged checkout has at HEAD. Nothing here fails the review: what cannot be read
+    is recorded as not compared, with the reason."""
     if not target_coverage.full_markers(body):
         return
     with tempfile.TemporaryDirectory(prefix="tauceti-roadmap-history-") as tmp:
-        if a.roadmap_dir:
-            staged = pathlib.Path(a.roadmap_dir).resolve()
-            git = roadmap_git(staged) if (staged / ".git").exists() else None
-        else:
-            clone = pathlib.Path(tmp) / "roadmap"
-            try:
-                run(["git", "clone", "-q", "--filter=tree:0", "--no-checkout", "--single-branch",
-                     f"https://github.com/{a.roadmap_repo}", str(clone)], preparation=True)
-            except (RuntimeError, OSError) as error:
-                print(f"target coverage: roadmap history unavailable ({type(error).__name__})",
-                      file=sys.stderr)
-            git = roadmap_git(clone)
-        index = target_coverage.prepare(body, git, work, work, author)
+        index = target_coverage.prepare(body, roadmap_mains(a, tmp), work, work, author)
     for entry in (index or {}).get("sections", []):
         print(f"target coverage: {entry['id']} at {entry['roadmap_sha'][:12]}: "
               + (entry.get("unavailable") or "section files read"), file=sys.stderr)
