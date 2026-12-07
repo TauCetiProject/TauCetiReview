@@ -429,6 +429,60 @@ class Workflows(unittest.TestCase):
             self.assertNotIn("secrets.", step, name)
             self.assertTrue(any("pr_author.txt" in s for s in steps[:at[0]]), name)
 
+    def test_the_trusted_post_step_publishes_the_engines_plan_and_store(self):
+        # The engine runs without a publishing identity; runner/post.py names its own in the
+        # coverage records (`finalize_coverage`), so the post step must publish the plan the engine
+        # wrote, with the store it persists afterwards, under the late-minted token.
+        steps = self.steps("review.yml")
+        titles = [s.split("\n", 1)[0] for s in steps]
+        reviewed = next(i for i, s in enumerate(steps) if "python3 runner/review.py" in s
+                        and "--pr-desc-file pr_desc.txt" in s)
+        self.assertIn('--post-plan-file "$PWD/post_plan.json"', steps[reviewed])
+        self.assertIn("--store store", steps[reviewed])
+        self.assertNotIn("TOKEN", steps[reviewed])
+        posted = next(i for i, t in enumerate(titles) if t.startswith("Post review"))
+        self.assertLess(reviewed, posted)
+        self.assertIn("python3 runner/post.py", steps[posted])
+        self.assertIn('--plan "$PWD/post_plan.json" --store store', steps[posted])
+        self.assertIn("steps.comment_token.outputs.token", steps[posted])
+        minted = next(i for i, t in enumerate(titles) if t.startswith("Mint comment token (TauCeti"))
+        self.assertLess(reviewed, minted)
+        self.assertLess(minted, posted)
+        persisted = next(i for i, t in enumerate(titles) if t.startswith("Persist review store"))
+        self.assertLess(posted, persisted)
+
+
+class Finalize(unittest.TestCase):
+    """The publication phase names its attested identity in the coverage records."""
+
+    def record(self, **fields):
+        return {"id": "Functors.F1.1", "head_sha": HEAD, "author": "author-account",
+                "independent": False, "verdict": "covers", **fields}
+
+    def test_the_attested_account_becomes_the_reviewer(self):
+        old = self.record(head_sha="b" * 40, reviewer="earlier-account", independent=True)
+        got = tc.finalize([self.record(), self.record(author="Review-Bot[bot]"), old,
+                           self.record(head_sha="b" * 40)], "review-bot[bot]", HEAD)
+        self.assertEqual([(r.get("reviewer"), r["independent"]) for r in got],
+                         [("review-bot[bot]", True), ("review-bot[bot]", False),
+                          ("earlier-account", True), ("review-bot[bot]", True)])
+
+    def test_an_identity_that_is_no_login_changes_nothing(self):
+        recs = [self.record()]
+        for who in (None, "", "<bubble:create-only>", "https://forge.example/users/3"):
+            self.assertEqual(tc.finalize(recs, who, HEAD), recs, who)
+
+    def test_the_scoreboard_metadata_is_rewritten_in_its_own_format(self):
+        meta = {"kind": "scoreboard", "coverage": [self.record()], "head_sha": HEAD}
+        body = ("board\n<!--tauceti-meta:v1 " + json.dumps(meta, separators=(",", ":"), sort_keys=True)
+                + "-->\n")
+        final = tc.finalize_scoreboard(body, "review-bot[bot]", HEAD)
+        self.assertTrue(final.startswith("board\n<!--tauceti-meta:v1 {"))
+        self.assertTrue(final.endswith("-->\n"))
+        got = json.loads(re.search(r"<!--tauceti-meta:v1 (.*)-->", final).group(1))
+        self.assertEqual(got["coverage"], tc.finalize(meta["coverage"], "review-bot[bot]", HEAD))
+        self.assertEqual(tc.finalize_scoreboard("no metadata\n", "review-bot[bot]", HEAD), "no metadata\n")
+
 
 class Engine(unittest.TestCase):
     """The engine asks only the correctness reviewer, folds its answer into the verdict, and
@@ -599,6 +653,58 @@ class Engine(unittest.TestCase):
             self.assertEqual(rec["verdict"], "covers")
             self.assertEqual(cf["coverage"], meta["coverage"])
             self.assertEqual(cf["findings"], [])
+
+    def test_an_actions_review_records_the_account_that_publishes_it(self):
+        # As in review.yml: the engine gets no --submitted-by, and runner/post.py publishes its plan
+        # under the App's installation token.
+        import post
+        self.coverage = [{"id": "Functors.F1.1", "verdict": "covers"}]
+        self.author = "author-account"
+        plan_file = pathlib.Path(self.tmp.name) / "post_plan.json"
+        cf, _states, meta = self.review(marker(roadmap_sha=self.on_main), True,
+                                        "--post-plan-file", str(plan_file), submitted_by=None)
+        self.assertNotIn("reviewer", meta["coverage"][0])
+        self.assertIs(meta["coverage"][0]["independent"], False)
+        published = []
+
+        class Publisher:
+            def publish(self, body):
+                published.append(body)
+                return {"id": 11}
+
+        class Transport:
+            posts_clearing_replies = False
+
+            def current(self):
+                return True
+
+            def identity(self):
+                return post.REVIEW_BOT
+
+            def roots(self):
+                return []
+
+            def scoreboard_publisher(self):
+                return Publisher()
+
+            def body(self, path):
+                return pathlib.Path(path).read_text()
+
+        _d, _r, store = self.store
+        outbox = pathlib.Path(self.tmp.name) / "outbox"
+        plan = json.loads(plan_file.read_text())
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            status = post.execute_post("Owner/Repo", 7, plan, store / "ledger.json", str(outbox),
+                                       transport=Transport())
+        self.assertEqual(status, 0)
+        board = json.loads(re.search(r"<!--tauceti-meta:v1 (.*)-->\s*$", published[0]).group(1))
+        rec = board["coverage"][0]
+        self.assertEqual((rec["reviewer"], rec["author"], rec["independent"]),
+                         (post.REVIEW_BOT, "author-account", True))
+        ledger = json.loads((store / "ledger.json").read_text())
+        self.assertEqual(ledger["prs"]["7"]["state"]["correctness"]["coverage"], board["coverage"])
+        posts = [json.loads(f.read_text()) for f in outbox.rglob("*.json") if "posts" in f.parts]
+        self.assertEqual([r.get("publisher") for r in posts], [post.REVIEW_BOT])
 
     def test_logins_are_validated(self):
         for good in ("someone", "some-one", "app-name[bot]", "a.b_c"):

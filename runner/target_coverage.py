@@ -569,7 +569,9 @@ def apply(verdict_obj, asked):
 def records(asked, unasked, verdict_obj, res, head, submitted_by, author=None):
     """The coverage record of a correctness run, one entry per full marker: runner-verified fields
     and closed vocabularies only, so that it is safe in hidden comment metadata. `independent` says
-    whether the publishing account is known, the PR author is known, and they differ."""
+    whether the publishing account is known, the PR author is known, and they differ. The
+    publication phase sets both from its attested identity (`finalize`), so the engine's
+    `submitted_by` only stands for a record that is never published."""
     got = answers(verdict_obj, asked) if verdict_obj else {}
     reviewer, author = login(submitted_by), login(author)
     who = {k: v for k, v in (("rubric", RUBRIC), ("head_sha", head), ("run_id", res.get("run_id")),
@@ -600,6 +602,43 @@ def _base(marker):
     rec = {k: marker[k] for k in ("focus", "id", "fp", "fp_rule", "roadmap_sha") if k in marker}
     rec["fp_checked"] = False
     return rec
+
+
+def finalize(coverage, publisher, head):
+    """The coverage records with `reviewer` set to the account the publication phase is attested as
+    and `independent` recomputed from it, for each record of the published head and each without a
+    reviewer; a record of an earlier head keeps the account that published it. Unchanged when
+    `publisher` is not a login (a forge user key, or no attested identity)."""
+    publisher = login(publisher)
+    if not (publisher and isinstance(coverage, list)):
+        return coverage
+    out = []
+    for rec in coverage:
+        if isinstance(rec, dict) and (rec.get("head_sha") == head or "reviewer" not in rec):
+            author = login(rec.get("author"))
+            rec = rec | {"reviewer": publisher,
+                         "independent": bool(author and author.casefold() != publisher.casefold())}
+        out.append(rec)
+    return out
+
+
+_META_LINE = re.compile(r"<!--tauceti-meta:v1 (\{.*\})-->(\s*)$")
+
+
+def finalize_scoreboard(body, publisher, head):
+    """The scoreboard body with its metadata's coverage records finalized (`finalize`); the
+    metadata line is re-serialized as runner/render.py `meta_block` writes it."""
+    m = _META_LINE.search(body)
+    try:
+        meta = json.loads(m.group(1)) if m else None
+    except ValueError:
+        meta = None
+    if not (isinstance(meta, dict) and meta.get("kind") == "scoreboard" and meta.get("coverage")):
+        return body
+    meta["coverage"] = finalize(meta["coverage"], publisher, head)
+    line = ("<!--tauceti-meta:v1 " + json.dumps(meta, separators=(",", ":"), sort_keys=True)
+            + "-->" + m.group(2))
+    return body[:m.start()] + line
 
 
 def archive_answers(verdict_obj, asked):

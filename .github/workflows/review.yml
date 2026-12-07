@@ -326,6 +326,7 @@ jobs:
       - name: Post review (scoreboard + threads)
         # Executes the runner's post plan: upsert the in-place scoreboard and the per-rubric
         # review threads, then write the comment ids back into the store ledger (committed below).
+        # The target-coverage records name this token's identity as their publishing account.
         if: always()
         env: { GH_TOKEN: "${{ steps.comment_token.outputs.token }}" }
         run: |
