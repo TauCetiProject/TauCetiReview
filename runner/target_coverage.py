@@ -22,12 +22,18 @@ reader of the roadmap's section structure to recompute it.
 
 Preparation (`prepare`, run by the CLI before inference) writes the README and `Suggested.lean`
 of each marker's roadmap at its commit into the reviewer workspace and an index of them beside the
-PR description file (`beside`), where the engine looks for it. Flat imports only.
+PR description file (`beside`), where the engine looks for it. CI, which runs the engine without
+the CLI, runs it as `python3 runner/target_coverage.py` (`main`). Flat imports only.
 """
+import argparse
 import json
+import os
 import pathlib
 import posixpath
 import re
+import subprocess
+import sys
+import tempfile
 
 RUBRIC = "correctness"
 FILENAME = "target_sections.json"
@@ -37,6 +43,7 @@ MAX_MARKERS = 3
 MAX_SECTION = 30000
 MAX_OUTSTANDING = 10
 MAX_ITEM = 300
+GIT_TIMEOUT = 300
 
 VERDICTS = ("covers", "outstanding", "not-compared")
 ANSWERS = ("covers", "outstanding", "could-not-compare")
@@ -412,3 +419,57 @@ def archive_answers(verdict_obj, asked):
     """The reviewer's coverage answers with their text, for the run's archive record."""
     return [{"id": i, "verdict": a, "outstanding": items or None, "reason": r or None}
             for i, (a, items, r) in answers(verdict_obj, asked).items()]
+
+
+def summary(index):
+    """One line per prepared marker, for the log."""
+    return [f"target coverage: {e['id']} at {e['roadmap_sha'][:12]}: "
+            + (e.get("unavailable") or "section files read")
+            for e in (index or {}).get("sections", [])]
+
+
+def git_in(directory):
+    """`git -C directory`, stdout as text; any failure, including a timeout, raises RuntimeError."""
+    def run(*args):
+        try:
+            r = subprocess.run(["git", "-C", str(directory), *args], capture_output=True, text=True,
+                               timeout=GIT_TIMEOUT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"git {args[0]} timed out") from error
+        if r.returncode:
+            raise RuntimeError(r.stderr.strip()[-500:])
+        return r.stdout
+    return run
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Write the roadmap sections of a PR description's full "
+                                             "target markers for the correctness reviewer.")
+    ap.add_argument("--pr-desc-file", required=True,
+                    help="the description file the engine is given; the index is written beside it")
+    ap.add_argument("--workspace", required=True, help="the reviewer workspace (the engine's --tool-cwd)")
+    ap.add_argument("--roadmap-remote", required=True,
+                    help="clone URL of the roadmap repository, whose default branch is its main")
+    ap.add_argument("--author", default="", help="the PR author's login as the forge reports it")
+    a = ap.parse_args(argv)
+    desc = pathlib.Path(a.pr_desc_file)
+    body = description_body(desc.read_text()) if desc.is_file() else ""
+    if not full_markers(body):
+        print("target coverage: no full target marker", file=sys.stderr)
+        return 0
+    with tempfile.TemporaryDirectory(prefix="tauceti-roadmap-history-") as tmp:
+        clone = pathlib.Path(tmp) / "roadmap"
+        try:
+            git_in(tmp)("clone", "-q", "--filter=tree:0", "--no-checkout", "--single-branch",
+                        a.roadmap_remote, str(clone))
+        except (RuntimeError, OSError) as error:
+            print(f"target coverage: roadmap history unavailable ({type(error).__name__})",
+                  file=sys.stderr)
+        index = prepare(body, git_in(clone), desc.parent, pathlib.Path(a.workspace).resolve(),
+                        a.author or None)
+    print("\n".join(summary(index)), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

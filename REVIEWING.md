@@ -145,6 +145,12 @@ without history, or a reviewer that gave no valid answer is recorded as `not-com
 fails the review. The fingerprint is recorded as the marker states it, with `fp_checked: false`.
 Partial markers and descriptions without a marker are reviewed as before.
 
+The `review` and `shadow-review` workflows run the same preparation as a step of its own before
+the review, `python3 runner/target_coverage.py`, which clones the public roadmap's history without
+a token and writes into the reviewer workspace. The step is best-effort and the review runs
+whatever it does: a roadmap the step cannot read is recorded with reason `roadmap-unavailable`,
+and a step that fails or times out before writing its index leaves its markers `not-prepared`.
+
 Preparation transport or host failures stop before inference with status 83. Current fleet
 workers treat that as an uncharged backoff and retry through normal scheduling; the standalone
 command reports the error and exits. Invalid comparisons keep ordinary failure handling.

@@ -251,6 +251,101 @@ class CLI(unittest.TestCase):
             self.assertEqual(index["sections"][0]["unavailable"], "roadmap-unavailable")
 
 
+class Standalone(unittest.TestCase):
+    """`python3 runner/target_coverage.py`, which the review workflows run before the engine."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo, self.on_main, self.off_main = roadmap_repo(self.tmp.name)
+        self.ci = pathlib.Path(self.tmp.name) / "ci"
+        self.workspace = pathlib.Path(self.tmp.name) / "revroot"
+        self.ci.mkdir(), self.workspace.mkdir()
+        self.desc = self.ci / "pr_desc.txt"
+        self.env = patch.dict(os.environ, GIT_ENV)
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def main(self, body, remote=None, author=""):
+        self.desc.write_text(f"# A title\n\n{body}\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = tc.main(["--pr-desc-file", str(self.desc), "--workspace", str(self.workspace),
+                            "--roadmap-remote", remote or self.repo.as_uri(), "--author", author])
+        self.assertEqual(code, 0)
+        return err.getvalue()
+
+    def test_sections_land_in_the_workspace_and_the_index_beside_the_description(self):
+        log = self.main(marker(roadmap_sha=self.on_main) + marker("Functors.F1.2", roadmap_sha=self.off_main),
+                        author="author-account")
+        index = json.loads(tc.beside(self.desc).read_text())
+        self.assertEqual(index["workspace"], str(self.workspace.resolve()))
+        self.assertEqual(index["pr_author"], "author-account")
+        self.assertEqual((self.workspace / index["sections"][0]["readme"]).read_text(), README)
+        self.assertEqual(index["sections"][1]["unavailable"], "commit-not-on-main")
+        self.assertIn("Functors.F1.2 at", log)
+        asked, unasked = tc.plan(self.desc)
+        self.assertEqual([m["id"] for m, _t, _f in asked], ["Functors.F1.1"])
+        self.assertEqual([(m["id"], r) for m, r in unasked], [("Functors.F1.2", "commit-not-on-main")])
+
+    def test_an_unreachable_roadmap_is_recorded_and_does_not_fail(self):
+        log = self.main(marker(roadmap_sha=self.on_main),
+                        remote=(pathlib.Path(self.tmp.name) / "missing").as_uri())
+        self.assertIn("roadmap history unavailable", log)
+        index = json.loads(tc.beside(self.desc).read_text())
+        self.assertEqual(index["sections"][0]["unavailable"], "roadmap-unavailable")
+        self.assertEqual(tc.plan(self.desc), ([], [(tc.full_markers(marker(roadmap_sha=self.on_main))[0],
+                                                     "roadmap-unavailable")]))
+
+    def test_a_git_timeout_is_a_failure_like_any_other(self):
+        def slow(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+        with patch.object(tc.subprocess, "run", slow):
+            self.main(marker(roadmap_sha=self.on_main))
+        index = json.loads(tc.beside(self.desc).read_text())
+        self.assertEqual(index["sections"][0]["unavailable"], "roadmap-unavailable")
+
+    def test_no_full_marker_reads_nothing(self):
+        with patch.object(tc.subprocess, "run", side_effect=AssertionError("no git without a marker")):
+            self.main(marker(roadmap_sha=self.on_main, partial=True))
+            self.desc.unlink()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                tc.main(["--pr-desc-file", str(self.desc), "--workspace", str(self.workspace),
+                         "--roadmap-remote", self.repo.as_uri()])
+        self.assertFalse(tc.beside(self.desc).exists())
+
+
+class Workflows(unittest.TestCase):
+    """The review workflows prepare before the engine runs, best-effort and without a token."""
+
+    def steps(self, name):
+        text = (ROOT / ".github" / "workflows" / name).read_text()
+        return re.split(r"\n      - name: ", text)
+
+    def test_the_review_workflows_prepare_target_sections(self):
+        for name in ("review.yml", "shadow-review.yml"):
+            steps = self.steps(name)
+            titles = [s.split("\n", 1)[0] for s in steps]
+            at = [i for i, s in enumerate(steps) if "runner/target_coverage.py" in s]
+            self.assertEqual(len(at), 1, name)
+            step = steps[at[0]]
+            assembled = next(i for i, t in enumerate(titles) if t.startswith("Assemble clean reviewer workspace"))
+            reviewed = next(i for i, s in enumerate(steps) if "python3 runner/review.py" in s
+                            and "--pr-desc-file pr_desc.txt" in s)
+            self.assertLess(assembled, at[0], name)
+            self.assertLess(at[0], reviewed, name)
+            self.assertIn("continue-on-error: true", step, name)
+            self.assertIn("--pr-desc-file pr_desc.txt", step, name)
+            self.assertIn('--workspace "$REVROOT"', step, name)
+            self.assertIn('--tool-cwd "$REVROOT"', steps[reviewed], name)
+            self.assertNotIn("TOKEN", step, name)
+            self.assertNotIn("secrets.", step, name)
+            self.assertTrue(any("pr_author.txt" in s for s in steps[:at[0]]), name)
+
+
 class Engine(unittest.TestCase):
     """The engine asks only the correctness reviewer, folds its answer into the verdict, and
     records the comparison in the case file and the scoreboard's metadata."""
@@ -280,7 +375,11 @@ class Engine(unittest.TestCase):
     def review(self, body, prepare=True, *extra, submitted_by="review-account"):
         self.desc.write_text(f"# A title\n\n{body}\n")
         tc.beside(self.desc).unlink(missing_ok=True)
-        if prepare:
+        if prepare == "standalone":
+            with patch.dict(os.environ, GIT_ENV), contextlib.redirect_stderr(io.StringIO()):
+                tc.main(["--pr-desc-file", str(self.desc), "--workspace", str(self.desc.parent),
+                         "--roadmap-remote", self.repo.as_uri(), "--author", self.author or ""])
+        elif prepare:
             tc.prepare(body, git_callable(self.repo), self.desc.parent, self.desc.parent, self.author)
         self.prompts.clear()
         tb._install_stubs()
@@ -328,6 +427,14 @@ class Engine(unittest.TestCase):
                   "verdict": "outstanding", "outstanding": 1}
         self.assertEqual(cf["coverage"], [{k: v for k, v in record.items() if v is not None}])
         self.assertEqual(meta["coverage"], cf["coverage"])
+
+    def test_the_standalone_preparation_ci_runs_is_compared(self):
+        self.coverage = [{"id": "Functors.F1.1", "verdict": "covers"}]
+        self.author = "author-account"
+        cf, states, meta = self.review(marker(roadmap_sha=self.on_main), "standalone")
+        self.assertIn("Construct the functor `Phi : C ⥤ D`.", self.prompts["correctness"])
+        self.assertEqual([(c["verdict"], c["author"], c["independent"]) for c in meta["coverage"]],
+                         [("covers", "author-account", True)])
 
     def test_a_section_covered_whole_is_recorded_as_compared(self):
         self.coverage = [{"id": "Functors.F1.1", "verdict": "covers"}]

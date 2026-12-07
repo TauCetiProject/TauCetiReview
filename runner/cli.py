@@ -281,9 +281,8 @@ def prepare_target_sections(body, a, work, author=None):
                       file=sys.stderr)
             git = roadmap_git(clone)
         index = target_coverage.prepare(body, git, work, work, author)
-    for entry in (index or {}).get("sections", []):
-        print(f"target coverage: {entry['id']} at {entry['roadmap_sha'][:12]}: "
-              + (entry.get("unavailable") or "section files read"), file=sys.stderr)
+    for line in target_coverage.summary(index):
+        print(line, file=sys.stderr)
 
 
 def ci_build_status(meta, head):
