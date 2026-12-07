@@ -253,6 +253,57 @@ def main():
     finally:
         review.run_claude = original_runner
 
+    # --- J: the first review after a fix re-runs approvals from the earlier head beside the
+    # blockers, blockers first, so a late finding surfaces in this round. A `block` still halts
+    # the round before the stale approvals spend.
+    print("J. first review of a new head re-runs stale approvals with the blockers")
+    old_head = "b" * 40
+
+    def fixed_pr(store):
+        _seed(store, {
+            "correctness": {"rubric": "correctness", "provider": "claude", "model": "m",
+                            "verdict": "request_changes", "summary": "needs a fix", "findings": [],
+                            "reviewed_sha": old_head, "thread": None, "author_replies": []},
+            "reuse": {"rubric": "reuse", "provider": "claude", "model": "m",
+                      "verdict": "approve", "summary": "fine then", "findings": [],
+                      "reviewed_sha": old_head, "approved_sha": old_head, "thread": None,
+                      "author_replies": []}},
+            rounds=[{"round": 1, "mode": "commit", "ts": "2026-01-01T00:00:00Z", "cost": 1,
+                     "head_sha": old_head}])
+
+    _VERDICTS.clear(); _VERDICTS.update(correctness="request_changes", reuse="request_changes")
+    d, rd, store = _workspace(["reuse", "correctness"])
+    fixed_pr(store)
+    led = _run(store, rd, d / "diff.txt", mode="commit", rubrics=["reuse", "correctness"])
+    r = led["prs"]["1"]["rounds"][-1]
+    check("blocker first, then the stale approval", r["ran"], ["correctness", "reuse"])
+    check("the late finding is on this round", r["states"],
+          {"reuse": "blocking_request", "correctness": "blocking_request"})
+    check("a full review round", r["mode"], "commit")
+
+    _VERDICTS.clear(); _VERDICTS.update(correctness="block")
+    d, rd, store = _workspace(["reuse", "correctness"])
+    fixed_pr(store)
+    led = _run(store, rd, d / "diff.txt", mode="commit", rubrics=["reuse", "correctness"])
+    r = led["prs"]["1"]["rounds"][-1]
+    check("a block halts before the stale approval", (r["ran"], r["halted_at"]),
+          (["correctness"], "correctness"))
+    check("which stays stale", r["states"]["reuse"], "stale")
+
+    _VERDICTS.clear(); _VERDICTS.update(correctness="approve", reuse="approve")
+    d, rd, store = _workspace(["reuse", "correctness"])
+    fixed_pr(store)
+    led = _run(store, rd, d / "diff.txt", mode="commit", rubrics=["reuse", "correctness"])
+    r = led["prs"]["1"]["rounds"][-1]
+    check("a clean fix runs each rubric once", r["ran"], ["correctness", "reuse"])
+    check("and approves", r["states"], {"reuse": "green", "correctness": "green"})
+
+    # Once judged at this head, a rubric is not re-run by a later commit round there.
+    led = _run(store, rd, d / "diff.txt", mode="commit", rubrics=["reuse", "correctness"])
+    check("nothing re-runs at a judged head", led["prs"]["1"]["rounds"][-1]["ran"],
+          ["correctness", "reuse"])
+    check("no new round", len(led["prs"]["1"]["rounds"]), 2)
+
     print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failure(s)")
     return 1 if fails else 0
 

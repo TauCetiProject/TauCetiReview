@@ -9,8 +9,9 @@ workflow are changed to match it in two stages (below).
 2. **Per-rubric detail** posted as its own thread the author can reply to; **approvals are
    silent** (scoreboard only).
 3. A reply to a rubric's thread re-runs **only that rubric** (Stage 2).
-4. **Staleness**: a new commit re-runs only currently-blocking rubrics; greens approved on an
-   older commit go *stale* and are re-run in a freshness sweep before merge.
+4. **Staleness**: greens approved on an older commit go *stale*. The first review of a new commit
+   re-runs every blocking and stale rubric, so a finding a stale green would raise comes out in the
+   same round as the blockers' findings rather than one fix round later.
 5. **Cheap reactivation**: never re-derive from scratch and never resume CLI sessions. Carry a
    compact, structured **case file** + the delta (new diff or reply), instructing the reviewer
    to *audit* the prior finding, not defend it.
@@ -60,15 +61,16 @@ delta instead of re-reading the whole diff.
 Mode is derived from the trigger:
 
 - **commit** (CI passed on a new HEAD) or **manual** (`/review`):
-  1. Run all **blocking** rubrics on HEAD (manual = run *all* rubrics).
-  2. Recompute. If nothing is blocking but some are **stale**, run the **freshness sweep**:
-     re-run the stale ones on HEAD.
+  1. Run all **blocking** rubrics on HEAD, then the **stale** ones (manual = run *all*
+     rubrics). A `block` verdict halts the round; the rubrics after it wait.
+  2. Recompute. If nothing is blocking but some are still **stale** or never run (deferred by
+     a halt, or left by a reply round), run the **freshness sweep**: re-run them on HEAD.
   3. Repeat until nothing is blocking-or-stale, or the spending budget halts it.
 - **reply** (Stage 2 — a reply in a rubric's thread): run **only that rubric**, with the
   thread in context; then, if that clears the last blocker, run the freshness sweep.
 
-Greens that are already fresh are never re-run. This is the cost win over "new commit re-runs
-everything".
+Greens that are already fresh at HEAD, including approvals carried to it by an unchanged patch,
+are never re-run.
 
 ## Reactivation prompt
 

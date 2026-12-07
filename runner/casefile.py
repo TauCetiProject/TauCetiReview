@@ -74,8 +74,8 @@ def carry_forward(state_map, head_sha, digest, rubrics_version=None):
 def seed_stale_approvals(state_map, board, candidates, head_sha=None, merge_base_sha=None):
     """Seed an approval from another reviewer's scoreboard (`board`: the newest completed one on the
     PR, as {comment_id, by, head_sha, states}) into every candidate rubric this store has no verdict
-    for, so a reviewer taking over a PR shows it as ♻️ and defers re-running it while other rubrics
-    are blocking, instead of re-running every rubric from scratch. A seeded approval is always stale
+    for, so a reviewer taking over a PR shows it as ♻️ and re-checks it on this head as it would its
+    own stale approval, keeping its origin until then. A seeded approval is always stale
     (`approved_sha` is None, never any head), so it is re-run before this reviewer can post a green
     verdict: trusting the board only postpones work, and a forged board can do no more than that.
     It has no `approved_digest` (any left on a verdict-less case file is dropped), so carry_forward

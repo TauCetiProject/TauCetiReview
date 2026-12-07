@@ -956,8 +956,9 @@ def _main(cleanup, leases, phase):
     ap.add_argument("--rubrics", default="", help="comma-separated subset (default: all)")
     ap.add_argument("--codex-model", default=None, help="exact review model override")
     ap.add_argument("--mode", default="commit", choices=["commit", "manual"],
-                    help="commit (default): re-run only unresolved rubrics, carry prior approvals "
-                         "forward as ♻️ (stale) until the PR is otherwise clean, then sweep them; "
+                    help="commit (default): re-run every rubric not judged at this head, "
+                         "unresolved rubrics and ♻️ (stale) approvals from earlier heads alike, "
+                         "keeping approvals already made or carried to this head; "
                          "manual: force a full re-review of every rubric")
     # TAUCETI_REVIEW_AUTH sets the default so a session launched on an API key cannot silently fall
     # back to the subscription login; the flag still takes precedence.
@@ -1221,7 +1222,7 @@ def _main(cleanup, leases, phase):
 
     # The store (ledger of scoreboard/thread comment ids + per-rubric verdicts) is PERSISTENT and
     # lives outside the throwaway workspace, so a re-review edits the same scoreboard and threads in
-    # place instead of posting duplicates, and --mode commit can re-run only unresolved rubrics.
+    # place instead of posting duplicates, and --mode commit can skip rubrics already judged at this head.
     if a.shadow:
         # Scratch store, always: a shadow arm must never read or write production review state
         # (case files, staleness, comment ids). review.py refuses a production-looking store too.

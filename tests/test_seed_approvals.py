@@ -136,7 +136,7 @@ check("scoreboard names the origin", "stale (re-run pending) (approved in @alice
 casefile.update_case_file(sm, "a", {"verdict_obj": {"verdict": "approve"}}, "new")
 check("a fresh run drops the provenance", "imported_from" in sm["a"], False)
 
-print("engine: commit mode defers seeded approvals while a rubric blocks")
+print("engine: commit mode re-checks seeded approvals on a new head, blocker or not")
 tb._install_stubs()
 rubrics = ["correctness", "reuse"]
 
@@ -152,11 +152,14 @@ def run_seeded(mode, verdicts):
     return led["prs"]["1"]["rounds"][-1]
 
 
-r = run_seeded("commit", {"correctness": "request_changes"})
-check("only the unjudged rubric ran", r["ran"], ["correctness"])
-check("seeded approval shown stale", r["states"]["reuse"], "stale")
+r = run_seeded("commit", {"correctness": "request_changes", "reuse": "request_changes"})
+check("the seeded approval runs beside the blocker", r["ran"], ["correctness", "reuse"])
+check("so its finding comes out in the same round", r["states"]["reuse"], "blocking_request")
+r = run_seeded("commit", {"correctness": "block"})
+check("a block halts before the seeded approval", r["ran"], ["correctness"])
+check("which stays stale", r["states"]["reuse"], "stale")
 r = run_seeded("commit", {"correctness": "approve", "reuse": "approve"})
-check("sweep re-runs the seeded approval once clean", r["ran"], ["correctness", "reuse"])
+check("a clean round re-runs the seeded approval", r["ran"], ["correctness", "reuse"])
 check("all green only after the re-run", r["states"], {"correctness": "green", "reuse": "green"})
 r = run_seeded("manual", {"correctness": "request_changes"})
 check("manual mode ignores the board", r["ran"], ["correctness", "reuse"])

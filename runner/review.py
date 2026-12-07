@@ -827,7 +827,8 @@ def main():
                     help="do not post the comment (a later tokened step does); still writes ledger")
     ap.add_argument("--mode", default="commit",
                     choices=["commit", "manual", "reply", "init", "merge"],
-                    help="commit: re-run blocking rubrics then sweep stale greens; manual "
+                    help="commit: re-run every rubric not judged at this head (blockers and "
+                         "stale greens alike); manual "
                          "(/review): re-run all; reply: re-run only --reply-rubric; init: post an "
                          "in-progress scoreboard immediately (no models), before the review runs; "
                          "merge: compute the auto-merge decision from the EXISTING ledger and write "
@@ -1017,8 +1018,8 @@ def main():
         pr_state["state"] = state_map
 
     # A reviewer taking over a PR another reviewer has been reviewing has no case files for it. Seed
-    # that reviewer's approvals as stale, so this round re-runs only the blocking rubrics and sweeps
-    # the seeded ones once the PR is otherwise clean, exactly as if it had made them itself.
+    # that reviewer's approvals as stale, so this round treats them exactly as if it had made them
+    # itself: re-run before merge, and kept as approved where the board judged this same diff.
     if (a.mode in ("commit", "reply") and not a.shadow and not handoff_board and a.prior_scoreboard_json
             and pathlib.Path(a.prior_scoreboard_json).exists()):
         seeded = seed_stale_approvals(state_map, prior_board, candidates, head, a.merge_base_sha)
@@ -1144,15 +1145,21 @@ def main():
                    for r in candidates if has_new_contest(state_map.get(r))}
 
     def needs_fresh_run(r):
-        """A blocking/absent rubric that has NOT already been cleanly judged at THIS exact head — a
-        new commit to (re-)review, an errored run to retry, or a never-run rubric. A blocker already
-        judged at this head is NOT re-run on its own: re-running reproduces the same verdict with no
-        new input. This is what stops a contest at a stable head from also re-running the OTHER
-        blocking rubrics (they were already judged here); only a fresh contest re-opens a rubric."""
+        """A rubric that has NOT already been judged at THIS exact head: a blocker on an earlier
+        commit, an approval from an earlier commit (stale), an errored run to retry, or a never-run
+        rubric. So the first review of a new head runs every rubric not already green on it, and an
+        approval does not wait for the blockers to clear before it is re-checked: a finding it
+        would raise on this head comes out in the same round as theirs, not a fix round later. A
+        blocker already judged at this head is NOT re-run on its own: re-running reproduces the
+        same verdict with no new input. This is what stops a contest at a stable head from also
+        re-running the OTHER blocking rubrics (they were already judged here); only a fresh contest
+        re-opens a rubric."""
         cf = state_map.get(r)
         if r in published_states and not (cf or {}).get("verdict"):
             return False  # Already judged at this head; only a new contest reopens it.
         s = effective_state(r)
+        if s == "stale":
+            return True
         if not is_blocking(s):
             return False
         return s in ("absent", "error") or (cf or {}).get("reviewed_sha") != head
@@ -1165,9 +1172,10 @@ def main():
         queue = list(candidates)
     elif a.mode == "reply":
         queue = [a.reply_rubric] if a.reply_rubric in candidates else []
-    else:  # commit: re-run rubrics needing a fresh run (a new commit's blockers, errors, never-run),
-        # PLUS any rubric with a fresh contest — so a push-back at an unchanged head is adjudicated and
-        # answered without re-running the rubrics already judged at this head.
+    else:  # commit: re-run rubrics needing a fresh run (a new commit's blockers and stale approvals,
+        # errors, never-run), PLUS any rubric with a fresh contest — so a push-back at an unchanged
+        # head is adjudicated and answered without re-running the rubrics already judged at this head.
+        # Stale approvals queue after the rest, so a `block` halts the round before they spend.
         queue = []
         for r in candidates:
             fresh = needs_fresh_run(r)
@@ -1175,6 +1183,7 @@ def main():
                 queue.append(r)
                 if r in had_contest and not fresh:
                     contest_queued.add(r)
+        queue.sort(key=lambda r: effective_state(r) == "stale")
 
     day = today()
     spent_today = ledger["days"].get(day, 0.0)
@@ -1234,9 +1243,9 @@ def main():
             break
 
     # Phase 2: once no rubric holds an adverse verdict, run what is not yet judged on HEAD —
-    # never-run rubrics (deferred by an earlier block halt) and stale greens. A reply that
-    # clears the last blocker finalizes toward merge the same way. A fresh `block` halts this
-    # phase just like phase 1.
+    # never-run rubrics and stale greens deferred by an earlier block halt or left by reply mode.
+    # A reply that clears the last blocker finalizes toward merge the same way. A fresh `block`
+    # halts this phase just like phase 1.
     if a.mode in ("commit", "manual", "reply") and not stopped and not halted:
         while not any(is_unresolved(effective_state(r)) for r in candidates):
             todo = [r for r in candidates
