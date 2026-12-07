@@ -10,7 +10,7 @@ done. `fp` is the section's fingerprint under rule `fp_rule`, and `roadmap_sha` 
 the author worked from (TauCetiWorker, tauceti_worker/targets.py `target_markers`).
 
 For each full marker the runner reads the section as it stood at `roadmap_sha`, provided that commit
-is on the roadmap's main, and the correctness reviewer compares what the PR lands with everything
+is on the roadmap's main as fetched from its canonical remote, and the correctness reviewer compares what the PR lands with everything
 the unit's own text asks (`unit_text`): the unit the marker names owns its text up to the units
 nested in it, which the goal generator lists as items of their own, so they are not obligations of
 the marker. The reviewer answers in a `coverage` list in its verdict object; an answer that
@@ -359,36 +359,58 @@ def roadmap_paths(focus, ident):
     return paths + [f"{base}/{name}"]
 
 
-def prepare(body, git, out_dir, workspace, author=None):
+def _histories(mains):
+    """A function walking the sources of `mains` as (git, their commits or None when unreadable,
+    complete); each source is read once, and only when a walk reaches it."""
+    seen, pending = [], iter(mains)
+
+    def walk():
+        yield from list(seen)
+        for git, ref, complete in pending:
+            try:
+                commits = set(git("rev-list", ref, "--").split())
+            except (RuntimeError, OSError):
+                commits = None
+            seen.append((git, commits, complete))
+            yield seen[-1]
+    return walk
+
+
+def prepare(body, mains, out_dir, workspace, author=None):
     """Read each comparable full marker's roadmap at its commit and write the index beside the PR
-    description (`out_dir`/FILENAME). `git(*args)` runs git in a roadmap clone whose HEAD is the
-    roadmap's main and returns stdout as text, raising on failure; None when the runner has no such
-    clone (`no-roadmap-history`). Files land under `workspace`/WORKSPACE_DIR. `author` is the PR
-    author's login as the forge reports it. Returns the index, or None when the description has no
-    full marker."""
+    description (`out_dir`/FILENAME). `mains` lists where the roadmap's main, as fetched from its
+    canonical remote, can be read, best first: (git, ref, complete), where `git(*args)` runs git in
+    a repository holding that main as `ref` and returns stdout as text, raising on failure, and
+    `complete` says that every commit of main is there (a fresh fetch), not just some (a staged
+    checkout's remote-tracking ref, which can be stale or shallow). Sources are consulted lazily,
+    so a later one can make its fetch only when needed. A bare `git` callable stands for a clone of
+    main at HEAD; None for no source (`no-roadmap-history`). A marker's files are read from the
+    first source whose main has its commit; the commit is `commit-not-on-main` only when a complete
+    source lacks it. Files land under `workspace`/WORKSPACE_DIR. `author` is the PR author's login
+    as the forge reports it. Returns the index, or None when the description has no full marker."""
     found = full_markers(body)
     if not found:
         return None
     markers = [m for m in found if "problem" not in m]
     entries = []
-    history = None
+    histories = _histories([(mains, "HEAD", True)] if callable(mains) else mains or ())
     for marker in markers:
         entry = {"focus": marker["focus"], "id": marker["id"], "roadmap_sha": marker["roadmap_sha"]}
         entries.append(entry)
-        if git is None:
-            entry["unavailable"] = "no-roadmap-history"
-            continue
-        if history is None:
-            try:
-                history = set(git("rev-list", "HEAD").split())
-            except (RuntimeError, OSError):
-                history = False
-        if history is False:
-            entry["unavailable"] = "roadmap-unavailable"
-            continue
         sha = marker["roadmap_sha"]
-        if sha not in history:
-            entry["unavailable"] = "commit-not-on-main"
+        git, sources, read, complete = None, 0, False, False
+        for source, commits, whole in histories():
+            sources += 1
+            if commits is None:
+                continue
+            read, complete = True, complete or whole
+            if sha in commits:
+                git = source
+                break
+        if git is None:
+            entry["unavailable"] = ("commit-not-on-main" if complete else
+                                    "no-roadmap-history" if read or not sources else
+                                    "roadmap-unavailable")
             continue
         for rel in roadmap_paths(marker["focus"], marker["id"]):
             try:
@@ -530,7 +552,8 @@ def answers(verdict_obj, asked):
     got = {}
     entries = (verdict_obj or {}).get("coverage")
     for e in entries if isinstance(entries, list) else []:
-        if not isinstance(e, dict) or e.get("id") not in ids or e["id"] in got:
+        if not (isinstance(e, dict) and isinstance(e.get("id"), str)) or e["id"] not in ids \
+                or e["id"] in got:
             continue
         answer = e.get("verdict")
         items = e.get("outstanding")
@@ -691,8 +714,8 @@ def main(argv=None):
         except (RuntimeError, OSError) as error:
             print(f"target coverage: roadmap history unavailable ({type(error).__name__})",
                   file=sys.stderr)
-        index = prepare(body, git_in(clone), desc.parent, pathlib.Path(a.workspace).resolve(),
-                        a.author or None)
+        index = prepare(body, [(git_in(clone), "HEAD", True)], desc.parent,
+                        pathlib.Path(a.workspace).resolve(), a.author or None)
     print("\n".join(summary(index)), file=sys.stderr)
     return 0
 

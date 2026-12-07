@@ -288,51 +288,123 @@ class Prepare(unittest.TestCase):
         self.assertFalse(tc.beside(self.work / "pr_desc.txt").exists())
 
 
+CANONICAL_URL = "https://github.com/Owner/Roadmap"
+LOCAL_GIT_ENV = {**GIT_ENV, "GIT_ALLOW_PROTOCOL": "file"}
+
+
+def canonical_roadmap(tmp):
+    """The canonical roadmap as a bare repository with `main`, the unpublished-looking `side`
+    branch and an orphan `lists` branch whose `.lists-source` names the main commit it was built
+    from, beside the working repository it was pushed from."""
+    repo, on_main, off_main = roadmap_repo(tmp)
+    git(repo, "checkout", "-q", "--orphan", "lists")
+    git(repo, "rm", "-rqf", ".")
+    (repo / ".lists-source").write_text(on_main + "\n")
+    git(repo, "add", ".lists-source")
+    git(repo, "commit", "-q", "-m", "lists")
+    git(repo, "checkout", "-q", "main")
+    bare = pathlib.Path(tmp) / "Owner" / "Roadmap.git"
+    bare.parent.mkdir()
+    git(tmp, "init", "-q", "--bare", "-b", "main", str(bare))
+    git(bare, "config", "uploadpack.allowFilter", "true")
+    git(repo, "push", "-q", str(bare), "main", "side", "lists")
+    return bare, on_main, off_main
+
+
+def staged_clone(bare, dest, *args):
+    """A staged checkout cloned from the canonical roadmap, its remote named by the forge URL."""
+    subprocess.run(["git", "clone", "-q", *args, f"file://{bare}", str(dest)], env=LOCAL_GIT_ENV,
+                   check=True, capture_output=True)
+    git(dest, "remote", "set-url", "origin", CANONICAL_URL + ".git")
+    return dest
+
+
 class CLI(unittest.TestCase):
-    def test_a_staged_roadmap_without_history_is_not_compared(self):
+    """cli.prepare_target_sections with real local repositories; the canonical roadmap's forge URL
+    is served from a local bare repository, and `offline` refuses that URL as a sandbox would."""
+
+    def setUp(self):
         sys.path.insert(0, str(ROOT))
         from runner import cli
-        with tempfile.TemporaryDirectory() as tmp:
-            staged, work = pathlib.Path(tmp) / "staged", pathlib.Path(tmp) / "work"
-            staged.mkdir(), work.mkdir()
-            a = SimpleNamespace(roadmap_dir=str(staged), roadmap_repo="Owner/Roadmap")
-            with patch.object(cli, "run", side_effect=AssertionError("no git without history")), \
-                    contextlib.redirect_stderr(io.StringIO()):
-                cli.prepare_target_sections(marker(roadmap_sha="c" * 40), a, work)
-            index = json.loads(tc.beside(work / "pr_desc.txt").read_text())
-            self.assertEqual(index["sections"][0]["unavailable"], "no-roadmap-history")
+        self.cli = cli
+        self.tmp = tempfile.TemporaryDirectory()
+        self.bare, self.on_main, self.off_main = canonical_roadmap(self.tmp.name)
+        self.work = pathlib.Path(self.tmp.name) / "work"
+        self.work.mkdir()
+        self.calls = []
 
-    def test_a_staged_git_checkout_is_read_locally(self):
-        sys.path.insert(0, str(ROOT))
-        from runner import cli
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, on_main, _off = roadmap_repo(tmp)
-            work = pathlib.Path(tmp) / "work"
-            work.mkdir()
-            a = SimpleNamespace(roadmap_dir=str(repo), roadmap_repo="Owner/Roadmap")
-            calls = []
+    def tearDown(self):
+        self.tmp.cleanup()
 
-            def run(cmd, **kw):
-                calls.append(cmd)
-                return SimpleNamespace(stdout=git_callable(repo)(*cmd[3:]))
-            with patch.object(cli, "run", run), contextlib.redirect_stderr(io.StringIO()):
-                cli.prepare_target_sections(marker(roadmap_sha=on_main), a, work, "author-account")
-            self.assertTrue(all(c[:3] == ["git", "-C", str(repo.resolve())] for c in calls), calls)
-            index = json.loads(tc.beside(work / "pr_desc.txt").read_text())
-            self.assertIn("readme", index["sections"][0])
-            self.assertEqual(tc.pr_author(work / "pr_desc.txt"), "author-account")
+    def run_git(self, offline):
+        def run(cmd, **kw):
+            self.calls.append(cmd)
+            if any(c.startswith(CANONICAL_URL) for c in cmd):
+                if offline:
+                    raise RuntimeError("could not resolve host")
+                cmd = [f"file://{self.bare}" if c.startswith(CANONICAL_URL) else c for c in cmd]
+            r = subprocess.run(cmd, env=LOCAL_GIT_ENV, capture_output=True, text=True)
+            if r.returncode:
+                raise RuntimeError(r.stderr)
+            return SimpleNamespace(stdout=r.stdout)
+        return run
+
+    def prepared(self, sha, staged="", offline=False, author=None):
+        a = SimpleNamespace(roadmap_dir=str(staged), roadmap_repo="Owner/Roadmap")
+        with patch.object(self.cli, "run", self.run_git(offline)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.cli.prepare_target_sections(marker(roadmap_sha=sha), a, self.work, author)
+        return json.loads(tc.beside(self.work / "pr_desc.txt").read_text())["sections"][0]
+
+    def clones(self):
+        return [c for c in self.calls if c[1] == "clone"]
+
+    def test_the_canonical_main_is_cloned_without_a_staged_roadmap(self):
+        entry = self.prepared(self.on_main)
+        self.assertEqual((self.work / entry["readme"]).read_text(), README)
+        self.assertEqual(len(self.clones()), 1)
+
+    def test_a_staged_checkout_is_read_locally_by_its_fetched_main(self):
+        staged = staged_clone(self.bare, pathlib.Path(self.tmp.name) / "staged")
+        entry = self.prepared(self.on_main, staged, offline=True, author="author-account")
+        self.assertEqual((self.work / entry["readme"]).read_text(), README)
+        self.assertEqual(self.clones(), [])
+        self.assertTrue(all(c[:3] == ["git", "-C", str(staged.resolve())] for c in self.calls))
+        self.assertEqual(tc.pr_author(self.work / "pr_desc.txt"), "author-account")
+
+    def test_a_side_branch_checked_out_in_a_staged_checkout_is_not_main(self):
+        staged = staged_clone(self.bare, pathlib.Path(self.tmp.name) / "staged", "--branch", "side")
+        unread = {"focus": "Functors", "id": "Functors.F1.1", "roadmap_sha": self.off_main}
+        self.assertEqual(self.prepared(self.off_main, staged),
+                         unread | {"unavailable": "commit-not-on-main"})
+        self.assertEqual(len(self.clones()), 1)
+        self.assertEqual(self.prepared(self.off_main, staged, offline=True),
+                         unread | {"unavailable": "no-roadmap-history"})
+        no_remote = pathlib.Path(self.tmp.name) / "roadmap-repo"
+        git(no_remote, "checkout", "-q", "side")
+        self.assertEqual(self.prepared(self.off_main, no_remote),
+                         unread | {"unavailable": "commit-not-on-main"})
+        self.assertFalse((self.work / "target-roadmap").exists())
+
+    def test_a_staged_lists_snapshot_reads_the_published_commit_from_the_canonical_main(self):
+        staged = staged_clone(self.bare, pathlib.Path(self.tmp.name) / "staged",
+                              "--depth", "1", "--single-branch", "--branch", "lists")
+        sha = (staged / ".lists-source").read_text().strip()
+        entry = self.prepared(sha, staged)
+        self.assertEqual((self.work / entry["readme"]).read_text(), README)
+        self.assertEqual(len(self.clones()), 1)
+        self.assertEqual(self.prepared(sha, staged, offline=True)["unavailable"],
+                         "roadmap-unavailable")
+
+    def test_a_staged_roadmap_without_history_offline_is_not_compared(self):
+        staged = pathlib.Path(self.tmp.name) / "staged"
+        staged.mkdir()
+        self.assertEqual(self.prepared(self.on_main, staged, offline=True)["unavailable"],
+                         "roadmap-unavailable")
 
     def test_a_failed_clone_is_recorded_not_raised(self):
-        sys.path.insert(0, str(ROOT))
-        from runner import cli
-        with tempfile.TemporaryDirectory() as tmp:
-            work = pathlib.Path(tmp)
-            a = SimpleNamespace(roadmap_dir="", roadmap_repo="Owner/Roadmap")
-            with patch.object(cli, "run", side_effect=RuntimeError("could not resolve host")), \
-                    contextlib.redirect_stderr(io.StringIO()):
-                cli.prepare_target_sections(marker(roadmap_sha="c" * 40), a, work)
-            index = json.loads(tc.beside(work / "pr_desc.txt").read_text())
-            self.assertEqual(index["sections"][0]["unavailable"], "roadmap-unavailable")
+        self.assertEqual(self.prepared(self.on_main, offline=True)["unavailable"],
+                         "roadmap-unavailable")
 
 
 class Standalone(unittest.TestCase):
@@ -605,7 +677,8 @@ class Engine(unittest.TestCase):
             (marker(roadmap_sha=self.on_main), True, [{"id": "Functors.F1.1", "verdict": "could-not-compare",
                                                        "reason": "the section cites a missing file"}],
              "reviewer-could-not-compare"),
-        ]
+        ] + [(marker(roadmap_sha=self.on_main), True, [{"id": bad, "verdict": "covers"}], "no-answer")
+             for bad in (["Functors.F1.1"], {"id": "Functors.F1.1"}, 7)]
         for body, prepare, coverage, reason in cases:
             self.coverage, self.store = coverage, None
             cf, states, meta = self.review(body, prepare)

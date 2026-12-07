@@ -130,9 +130,15 @@ Add `--post` to publish. Useful flags:
 
 A PR description whose target marker (`tauceti-target:v1`) has no `"partial":true` claims the PR
 completes a roadmap section. For each such marker that records its `roadmap_sha`, preparation reads
-the roadmap's README and `Suggested.lean` at that commit, provided the commit is on the roadmap's
-main, from a commits-only clone of the roadmap (or from `--roadmap-dir` when that is a Git checkout
-whose history has the commit), and puts them in the workspace under `target-roadmap/`. The
+the roadmap's README and `Suggested.lean` at that commit, provided the commit is on the canonical
+roadmap's main, and puts them in the workspace under `target-roadmap/`. Membership is decided only
+by that main, never by the branch a staged checkout has checked out: when `--roadmap-dir` is a Git
+checkout with a remote whose URL names `--roadmap-repo`, the commit and files are read locally if
+that remote's last-fetched `main` has the commit; otherwise (no such remote, a stale or shallow
+fetch, a checkout of another branch such as a lists snapshot, or no `--roadmap-dir`) they are read
+from a commits-only clone of the canonical roadmap's default branch. A commit absent from that
+clone is `commit-not-on-main`. When the clone cannot be made, the marker is recorded with reason
+`no-roadmap-history` if a staged main was read but lacks the commit, else `roadmap-unavailable`. The
 correctness reviewer is given the unit's own text as its obligation and asked whether the PR covers
 all of it; an answer that something is outstanding becomes a finding that the marker should be
 partial. The own text is bounded as the goal generator bounds a unit (TauCetiRoadmap's
@@ -152,14 +158,14 @@ per full marker: the marker's fields, the head, run, model and publishing accoun
 the review, the PR's author as the forge reports it (`author`), `independent` (true only when both
 logins are known and differ, ignoring case), and `verdict` `covers`, `outstanding` (with a count) or
 `not-compared` (with a `reason`). `independent` is recorded only; it changes no verdict. A marker
-without a recorded commit, a commit not on main, a section the runner cannot find, a staged roadmap
-without history, or a reviewer that gave no valid answer is recorded as `not-compared`; it never
+without a recorded commit, a commit not on main, a section the runner cannot find, a roadmap whose
+main cannot be read, or a reviewer that gave no valid answer is recorded as `not-compared`; it never
 fails the review. The fingerprint is recorded as the marker states it, with `fp_checked: false`.
 Partial markers and descriptions without a marker are reviewed as before.
 
 The `review` and `shadow-review` workflows run the same preparation as a step of its own before
-the review, `python3 runner/target_coverage.py`, which clones the public roadmap's history without
-a token and writes into the reviewer workspace. The step is best-effort and the review runs
+the review, `python3 runner/target_coverage.py`, which clones the public roadmap's default branch
+without a token, as the canonical main a marker's commit must be on, and writes into the reviewer workspace. The step is best-effort and the review runs
 whatever it does: a roadmap the step cannot read is recorded with reason `roadmap-unavailable`,
 and a step that fails or times out before writing its index leaves its markers `not-prepared`.
 The review step is given no publishing identity. `reviewer` and `independent` are set when the
