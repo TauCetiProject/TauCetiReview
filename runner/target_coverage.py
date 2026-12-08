@@ -628,16 +628,17 @@ def _base(marker):
 
 
 def finalize(coverage, publisher, head):
-    """The coverage records with `reviewer` set to the account the publication phase is attested as
-    and `independent` recomputed from it, for each record of the published head and each without a
-    reviewer; a record of an earlier head keeps the account that published it. Unchanged when
-    `publisher` is not a login (a forge user key, or no attested identity)."""
+    """The coverage records of the published head with `reviewer` set to the account the
+    publication phase is attested as and `independent` recomputed from it. A record of an earlier
+    head is unchanged: it keeps the account that published it, or none, since this identity says
+    nothing about who made that judgment. Unchanged when `publisher` is not a login (a forge user
+    key, or no attested identity)."""
     publisher = login(publisher)
     if not (publisher and isinstance(coverage, list)):
         return coverage
     out = []
     for rec in coverage:
-        if isinstance(rec, dict) and (rec.get("head_sha") == head or "reviewer" not in rec):
+        if isinstance(rec, dict) and rec.get("head_sha") == head:
             author = login(rec.get("author"))
             rec = rec | {"reviewer": publisher,
                          "independent": bool(author and author.casefold() != publisher.casefold())}

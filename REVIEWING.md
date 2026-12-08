@@ -170,10 +170,11 @@ whatever it does: a roadmap the step cannot read is recorded with reason `roadma
 and a step that fails or times out before writing its index leaves its markers `not-prepared`.
 The review step is given no publishing identity. `reviewer` and `independent` are set when the
 records are published: `runner/post.py`, in the trusted phase, writes the identity its token is
-attested as into the coverage records of the scoreboard it posts and of the case files it persists,
-and names it as `publisher` in its archive record; the same happens for a CLI review. The archive
-records written by the review step keep the engine's value. A shadow review publishes nothing, so
-its records name no reviewer and record `independent: false`.
+attested as into the coverage records of the published head in the scoreboard it posts and in the
+case files it persists, and names it as `publisher` in its archive record; the same happens for a
+CLI review. A record of an earlier head keeps the reviewer it was published with, or none. The
+archive records written by the review step keep the engine's value. A shadow review publishes
+nothing, so its records name no reviewer and record `independent: false`.
 
 Preparation transport or host failures stop before inference with status 83. Current fleet
 workers treat that as an uncharged backoff and retry through normal scheduling; the standalone

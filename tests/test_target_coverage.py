@@ -576,11 +576,13 @@ class Finalize(unittest.TestCase):
 
     def test_the_attested_account_becomes_the_reviewer(self):
         old = self.record(head_sha="b" * 40, reviewer="earlier-account", independent=True)
-        got = tc.finalize([self.record(), self.record(author="Review-Bot[bot]"), old,
-                           self.record(head_sha="b" * 40)], "review-bot[bot]", HEAD)
+        unattributed = self.record(head_sha="b" * 40)
+        got = tc.finalize([self.record(), self.record(author="Review-Bot[bot]"), old, unattributed],
+                          "review-bot[bot]", HEAD)
         self.assertEqual([(r.get("reviewer"), r["independent"]) for r in got],
                          [("review-bot[bot]", True), ("review-bot[bot]", False),
-                          ("earlier-account", True), ("review-bot[bot]", True)])
+                          ("earlier-account", True), (None, False)])
+        self.assertEqual(got[3], unattributed)
 
     def test_an_identity_that_is_no_login_changes_nothing(self):
         recs = [self.record()]
