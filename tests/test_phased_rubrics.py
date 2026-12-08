@@ -414,7 +414,7 @@ class PhasedClauses(unittest.TestCase):
         block = reviewers.phased_clause_block([clause])
         prompts, fake = {}, tb._fake_runner
 
-        def capture(prompt, cwd, model, env):
+        def capture(prompt, cwd, model, env, effort=None):
             prompts[re.search(r"ANGLE:(\S+)", prompt).group(1)] = str(prompt)
             return fake(prompt, cwd, model, env)
 
@@ -431,7 +431,7 @@ class PhasedClauses(unittest.TestCase):
         rubric, _ = CLAUSE
         prompts, fake = {}, tb._fake_runner
 
-        def capture(prompt, cwd, model, env):
+        def capture(prompt, cwd, model, env, effort=None):
             prompts[re.search(r"ANGLE:(\S+)", prompt).group(1)] = str(prompt)
             return fake(prompt, cwd, model, env)
 

@@ -33,7 +33,7 @@ def scenario(states=None, *, board_changes=None, replies=None, local=None, mode=
     tb._VERDICTS.clear(); tb._VERDICTS.update(verdicts or {})
     calls = []
 
-    def run(prompt, cwd, model, env):
+    def run(prompt, cwd, model, env, effort=None):
         calls.append(prompt)
         return tb._fake_runner(prompt, cwd, model, env)
 

@@ -990,6 +990,11 @@ def _main(cleanup, leases, phase):
                          "overrides TAUCETI_REVIEW_AGY_MODEL)")
     ap.add_argument("--kiro-model", default="gpt-5.6-sol",
                     help="exact Kiro model (default: gpt-5.6-sol; e.g. claude-opus-5)")
+    for name, who in (("claude", "direct-Claude and sonnet reviewers"), ("codex", "codex reviewer"),
+                      ("kiro", "Kiro reviewer")):
+        ap.add_argument(f"--{name}-effort", default=None, metavar="LEVEL",
+                        help=f"reasoning effort of the {who}, e.g. high. "
+                             "Unset: keep the selected engine's default")
     ap.add_argument("--no-mathlib", action="store_true",
                     help="skip fetching the pinned Mathlib source (faster; reuse checks weaker)")
     ap.add_argument("--roadmap-dir", default="",
@@ -1083,6 +1088,11 @@ def _main(cleanup, leases, phase):
     # truthy, so normalise here rather than letting it reach the engine and fail as an
     # unpriced model only after workspace setup and the Mathlib fetch.
     a.claude_model = (a.claude_model or "").strip() or None
+
+    efforts = {f"--{name}-effort": getattr(a, f"{name}_effort") for name in ("claude", "codex", "kiro")}
+    for flag, level in efforts.items():
+        if level is not None and not re.fullmatch(r"[a-z]{1,16}", level):
+            die(f"{flag} needs one lowercase word such as 'high', not {level!r}")
 
     if a.recover_only:
         if not a.store or not a.workdir:
@@ -1409,6 +1419,9 @@ def _main(cleanup, leases, phase):
         cmd += ["--claude-model", a.claude_model]
     if a.codex_model:
         cmd += ["--codex-model", a.codex_model]
+    for flag, level in efforts.items():
+        if level:
+            cmd += [flag, level]
     if a.rubrics:
         cmd += ["--rubrics", a.rubrics]
     print("\n=== running review (this calls claude/codex per rubric; takes a few minutes) ===\n",

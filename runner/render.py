@@ -101,10 +101,23 @@ def run_meta(res):
     return {k: val for k, val in
             (("id", res.get("run_id")), ("rubric", res.get("rubric")),
              ("provider", res.get("provider")), ("model", res.get("model")),
+             ("effort", res.get("effort")),
              ("verdict", v.get("verdict") or "error"), ("error_kind", res.get("error_kind")),
              ("secs", res.get("duration_s")),
              ("tok", tok or None), ("usd", res.get("cost_usd")),
              ("est", res.get("cost_estimated") or None)) if val is not None}
+
+
+
+def judge_label(cf):
+    """Who judged a rubric, as markdown: `provider/model`, then the reasoning effort the runner
+    launched it with. A case file written before effort was recorded, or by a reviewer whose CLI
+    takes none, shows the model alone."""
+    cf = cf or {}
+    if not cf.get("provider"):
+        return "`—`"
+    label = f"`{cf['provider']}/{cf.get('model')}`"
+    return f"{label} ({cf['effort']} effort)" if cf.get("effort") else label
 
 
 
@@ -114,8 +127,8 @@ def render_thread(cf, prov=None):
     emoji = {"block": "⛔", "request_changes": "🟡", "error": "⚠️"}
     v = cf.get("verdict", "error")
     lines = [f"<!--tauceti-rubric:{cf['rubric']}-->",
-             f"### {emoji.get(v, '•')} {cf['rubric']} — {v}  "
-             f"`{cf.get('provider')}/{cf.get('model')}`", "", sanitize(cf.get("summary", "")), ""]
+             f"### {emoji.get(v, '•')} {cf['rubric']} — {v}  {judge_label(cf)}",
+             "", sanitize(cf.get("summary", "")), ""]
     for f in (cf.get("findings") or []):
         loc = sanitize((f.get("file") or "") + (f":{f['line']}" if f.get("line") else ""), 300)
         lines.append(f"- {('`' + loc + '` — ') if loc else ''}{sanitize(f.get('issue', ''))}"
@@ -125,7 +138,7 @@ def render_thread(cf, prov=None):
     lines.append("\nReply in this thread to contest a finding; that re-runs **only** this rubric and "
                  "posts an answer here. (To fix it, just push a commit — that re-reviews on its own. "
                  "To contest again after an answer, post a NEW reply rather than editing an old one.)")
-    sub = [f"`{cf.get('provider')}/{cf.get('model')}`"]
+    sub = [judge_label(cf)]
     if cf.get("duration_s"):
         sub.append(f"{cf['duration_s']:.0f}s")
     u = usage_totals(cf.get("provider"), cf.get("usage"))
@@ -157,7 +170,6 @@ def render_contest_reply(cf, head_sha, prov=None, answered_id=None):
     contest twice (and a later reply, with a higher id, is answered as a fresh contest)."""
     rubric = cf.get("rubric", "")
     aid = answered_id if answered_id is not None else newest_reply_id(cf)
-    judge = f"{cf.get('provider')}/{cf.get('model')}" if cf.get("provider") else "—"
     if state_of(cf, head_sha) == "green":
         verdict = f"this clears the finding ✅ — approved on `{head_sha[:7]}`."
     else:
@@ -165,7 +177,7 @@ def render_contest_reply(cf, head_sha, prov=None, answered_id=None):
         verdict = f"the finding stands — {why}"
     return (f"<!--tauceti-reply:{rubric}:through:{aid}-->\n"
             f"**Re: your reply on `{rubric}` —** re-reviewed on `{head_sha[:7]}`; {verdict}\n\n"
-            f"<sub>`{judge}` · addresses your replies through comment {aid}.</sub>")
+            f"<sub>{judge_label(cf)} · addresses your replies through comment {aid}.</sub>")
 
 
 
@@ -197,7 +209,6 @@ def render_scoreboard(candidates, state_map, head_sha, overall, budget_note, cos
     for r in candidates:
         cf = state_map.get(r) or {}
         s = states[r]
-        judge = f"{cf.get('provider')}/{cf.get('model')}" if cf.get("provider") else "—"
         summ = sanitize(cf.get("summary") or "").replace("\n", " ").replace("|", "\\|")
         if not cf.get("verdict") and published_board:
             summ = "Retained from the published review of this head."
@@ -210,7 +221,7 @@ def render_scoreboard(candidates, state_map, head_sha, overall, budget_note, cos
             by = f"@{src['by']}'s" if src.get("by") else "another"
             at = f" of `{src['head_sha'][:7]}`" if src.get("head_sha") else ""
             state += f" (approved in {by} review{at})"
-        lines.append(f"| {icon[s]} | {name} | {state} | `{judge}` | {summ} |")
+        lines.append(f"| {icon[s]} | {name} | {state} | {judge_label(cf)} | {summ} |")
     note = "♻️ = approved on an earlier commit, re-run before merge."
     lines += ["", f"{note}{(' ' + budget_note) if budget_note else ''}"]
     sub = []

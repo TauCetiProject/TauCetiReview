@@ -7,9 +7,9 @@ from contextlib import closing, contextmanager
 from urllib.parse import quote
 
 if __package__:
-    from .pricing import OPENROUTER_MODELS, rates
+    from .pricing import KIRO_EFFORT, OPENROUTER_MODELS, rates
 else:
-    from pricing import OPENROUTER_MODELS, rates
+    from pricing import KIRO_EFFORT, OPENROUTER_MODELS, rates
 
 
 # A pi reviewer's tools: read + grep + ls only — never bash/edit/write. This keeps the review
@@ -155,6 +155,16 @@ def exact_agy_model(model):
         raise ValueError(f"Antigravity needs an exact model id, not Auto: {model!r}")
     reject_retired_opus(model)
     return model
+
+
+def exact_effort(effort):
+    """Return a reasoning-effort level as one lowercase word, or reject the dispatch. Which words
+    exist is each CLI's own vocabulary; the shape is checked here because the level is printed in
+    public comment bodies."""
+    effort = (effort or "").strip()
+    if not re.fullmatch(r"[a-z]{1,16}", effort):
+        raise ValueError(f"reasoning effort must be one lowercase word such as 'high', not {effort!r}")
+    return effort
 
 
 def reject_retired_opus(model):
@@ -741,7 +751,7 @@ def _strict_mcp_args():
     return ["--strict-mcp-config"]
 
 
-def run_claude(prompt, cwd, model, env):
+def run_claude(prompt, cwd, model, env, effort=None):
     """One Claude rubric review. With the two-turn transport, a session whose only reply is the
     acknowledgement never received or never answered the rubric: the CLI dropped the second turn,
     stopped or was killed after the first, or the acknowledgement request failed and the CLI merged
@@ -754,7 +764,7 @@ def run_claude(prompt, cwd, model, env):
     verdict, and both runs' cost and usage are kept; `tool_trace_meta.transport_fallback` records
     it and stderr says so. A failed run is left to the round's ordinary retry."""
     transport = claude_transport()
-    first = _run_claude_once(prompt, cwd, model, env, transport)
+    first = _run_claude_once(prompt, cwd, model, env, transport, effort)
     if not (transport == "two-turn" and _acknowledgement_reply(first, getattr(prompt, "marker", None))):
         return first
     first.update(text="", tool_trace_meta={**(first.get("tool_trace_meta") or {}), "acknowledgement_text": "dropped"})
@@ -762,7 +772,7 @@ def run_claude(prompt, cwd, model, env):
         return first
     print("claude: the session ended at the acknowledgement; repeating this rubric as a single turn",
           file=sys.stderr)
-    second = _run_claude_once(prompt, cwd, model, env, "single-turn")
+    second = _run_claude_once(prompt, cwd, model, env, "single-turn", effort)
     costs = [c for c in (first.get("cost_usd"), second.get("cost_usd")) if _valid_cost(c)]
     second.update(cost_usd=round(sum(costs), 6) if costs else second.get("cost_usd"),
                   usage=_sum_usage(first.get("usage"), second.get("usage")) if first.get("usage") else second.get("usage"),
@@ -791,7 +801,7 @@ def _acknowledgement_reply(out, marker=None):
             and not meta.get("calls_in_final_turn") and marker not in text)
 
 
-def _run_claude_once(prompt, cwd, model, env, transport):
+def _run_claude_once(prompt, cwd, model, env, transport, effort=None):
     acknowledged = transport == "two-turn" and bool(getattr(prompt, "shared", "") and getattr(prompt, "rubric", ""))
     # --disable-slash-commands drops skills entirely; read-only tools only. With the clean HOME in
     # reviewer_env this keeps the review independent of the runner's personal claude config. Stream
@@ -802,6 +812,7 @@ def _run_claude_once(prompt, cwd, model, env, transport):
     # tolerant — a malformed line is counted and skipped, and a stream with no result event falls
     # through to the same parse_error path a malformed json document took.
     r = sh(["claude", "-p", "--output-format", "stream-json", "--verbose", "--model", model,
+            *(["--effort", effort] if effort else []),
             "--disable-slash-commands",
             # --tools RESTRICTS the built-in set; --allowedTools only grants permission within
             # whatever set exists. With --allowedTools alone the reviewer still had Bash, and used
@@ -929,7 +940,7 @@ def codex_shell_environment_args(env):
     return args
 
 
-def run_codex(prompt, cwd, model, env):
+def run_codex(prompt, cwd, model, env, effort=None):
     # Authenticate into this invocation's isolated CODEX_HOME so the credential is not shared.
     # In subscription mode there is no key (and no isolated home): use the inherited codex login.
     if env.get("OPENAI_API_KEY"):
@@ -939,6 +950,7 @@ def run_codex(prompt, cwd, model, env):
     # OS argument-size limit before codex starts.
     cmd = (["codex", "exec", "--json", "-s", "read-only", "--skip-git-repo-check"]
            + codex_shell_environment_args(env)
+           + (["-c", "model_reasoning_effort=" + json.dumps(effort)] if effort else [])
            + (["-m", model] if model else []) + ["-"])
     r = sh(cmd, cwd=cwd, env=env, stdin_text=prompt)
     out = {"returncode": r.returncode, "raw_stderr": r.stderr[-3000:]}
@@ -1357,7 +1369,7 @@ def run_agy(prompt, cwd, model, env):
     return out
 
 
-def run_kiro(prompt, cwd, model, env):
+def run_kiro(prompt, cwd, model, env, effort=None):
     """Run one exact Kiro model with read-only filesystem tools.
 
     The complete review prompt is supplied on stdin, which Kiro documents as
@@ -1374,7 +1386,7 @@ def run_kiro(prompt, cwd, model, env):
         "--model",
         model,
         "--effort",
-        "high",
+        effort or KIRO_EFFORT,
         "Follow the complete review instructions and context supplied on standard input.",
     ]
     r = sh(cmd, cwd=cwd, env=env, stdin_text=prompt)

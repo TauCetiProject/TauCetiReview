@@ -23,13 +23,13 @@ from dataclasses import dataclass, field
 from ledger import Ledger
 from handoff import (DEFAULT_RUBRICS, can_reuse_completed_review, clauses_for,
                      has_unhandled_contest, rubrics_for, thread_action_rubrics)
-from pricing import AGY_MODEL, CLAUDE_MODEL, CODEX_FALLBACK_MODEL, CODEX_MODEL, KIRO_MODEL, OPENROUTER_MODELS, PRICES_SHA, SONNET_MODEL, sum_usage, warn_unpriced
+from pricing import AGY_MODEL, CLAUDE_EFFORT, CLAUDE_MODEL, CODEX_EFFORT, CODEX_FALLBACK_MODEL, CODEX_MODEL, KIRO_EFFORT, KIRO_MODEL, OPENROUTER_MODELS, PRICES_SHA, SONNET_MODEL, sum_usage, warn_unpriced
 # Re-exported for merge_from_scoreboard (changed_paths/decide_merge/DEFAULT_RUBRICS) and the price
 # tests, which read these as review.X — kept importable here though review.py no longer uses them.
 from pricing import PRICES, _PRICE_WINDOWS, dispatch_models  # noqa: F401
 from verdict import extract_verdict, has_new_contest, is_blocking, is_unresolved, newest_reply_id, overall_label, posts_review_thread, state_of, today
 from merge import changed_paths, decide_merge, read_paths
-from reviewers import configured_claude_access, build_prompt, ci_status_block, phased_clause_block, cleanup_rev_home, codex_model_unavailable, exact_agy_model, exact_kiro_model, reject_retired_opus, reviewer_env, run_agy, run_claude, run_codex, run_kiro, run_pi, sweep_rev_homes
+from reviewers import configured_claude_access, build_prompt, ci_status_block, phased_clause_block, cleanup_rev_home, codex_model_unavailable, exact_agy_model, exact_effort, exact_kiro_model, reject_retired_opus, reviewer_env, run_agy, run_claude, run_codex, run_kiro, run_pi, sweep_rev_homes
 from casefile import (build_reactivation_block, carry_forward, normalize_finding_path, patch_digest,
                       pick_anchor, seed_stale_approvals, update_case_file)
 from render import meta_block, render_contest_reply, render_scoreboard, render_thread, rubrics_fingerprint, thread_meta
@@ -403,6 +403,7 @@ class RunContext:
     spent_today: float
     pr_state: dict = field(default_factory=dict)  # PR-level publication write-ahead marker
     codex_model_explicit: bool = False   # --codex-model was passed → honor the pin, skip auto-fallback
+    efforts: dict = field(default_factory=dict)  # provider -> reasoning effort passed to its CLI
     quality_pass_context: str = ""       # reports from the PR's comments, for quality-pass only
     ran: list = field(default_factory=list)
     run_results: list = field(default_factory=list)
@@ -494,6 +495,7 @@ def run_rubric(ctx, rubric):
     provider = (cf_prev.get("provider") if cf_prev and cf_prev.get("provider") in providers
                 else random.choice(providers))
     fn, model = runners[provider]
+    effort = ctx.efforts.get(provider)
     started_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     attempts, t0 = [], time.monotonic()
 
@@ -501,7 +503,7 @@ def run_rubric(ctx, rubric):
         t = time.monotonic()
         env, rev_home = reviewer_env(provider, keys, subscription)
         try:
-            r = fn(prompt, a.tool_cwd, model, env)
+            r = fn(prompt, a.tool_cwd, model, env, **({"effort": effort} if effort else {}))
         finally:
             cleanup_rev_home(rev_home)   # throwaway HOME, one per attempt — don't accumulate
         # Keep each attempt's execution facts: the retry path returns only the last result, but the
@@ -561,7 +563,7 @@ def run_rubric(ctx, rubric):
     rid = hashlib.sha256("|".join(
         [a.repo, str(a.pr), head, rubric, model, rubrics_version, started_at]
     ).encode()).hexdigest()[:6]
-    res.update(provider=provider, model=model, rubric=rubric,
+    res.update(provider=provider, model=model, effort=effort, rubric=rubric,
                run_id=(f"r-{started_at.translate(str.maketrans('', '', '-:'))}"
                        f"-{a.pr}-{rubric}-{rid}"),
                started_at=started_at, duration_s=round(time.monotonic() - t0, 1),
@@ -601,7 +603,7 @@ def run_rubric(ctx, rubric):
             "cli_sha": prov.get("cli_sha"), "cli_dirty": prov.get("cli_dirty"),
             "rubrics_drift": prov.get("rubrics_drift"),
             "rubrics_published": prov.get("rubrics_published"),
-            "provider": provider, "model": model, "mode": a.mode, "auth": a.auth,
+            "provider": provider, "model": model, "effort": effort, "mode": a.mode, "auth": a.auth,
             "ci": bool(os.environ.get("GITHUB_ACTIONS")) or None,
             "prompt_sha256": res["prompt_sha256"],
             "diff_sha256": prov.get("diff_sha256"),
@@ -802,6 +804,12 @@ def main():
                     help=f"exact Kiro reviewer model (default: {KIRO_MODEL}); Kiro is explicit-only")
     ap.add_argument("--agy-model", default=AGY_MODEL,
                     help=f"exact Antigravity reviewer model (default: {AGY_MODEL}); agy is explicit-only")
+    ap.add_argument("--claude-effort", default=CLAUDE_EFFORT,
+                    help=f"reasoning effort of the direct-Claude and sonnet reviewers (default: {CLAUDE_EFFORT})")
+    ap.add_argument("--codex-effort", default=CODEX_EFFORT,
+                    help=f"reasoning effort of the codex reviewer (default: {CODEX_EFFORT})")
+    ap.add_argument("--kiro-effort", default=KIRO_EFFORT,
+                    help=f"reasoning effort of the Kiro reviewer (default: {KIRO_EFFORT})")
     ap.add_argument("--providers", default="claude,codex",
                     help="comma-separated reviewers to draw from: claude, codex, and any "
                          "Antigravity agy (explicit-only), Kiro (explicit-only), and any OpenRouter model in OPENROUTER_MODELS "
@@ -855,6 +863,8 @@ def main():
         a.kiro_model = exact_kiro_model(a.kiro_model)
         a.agy_model = exact_agy_model(a.agy_model)
         reject_retired_opus(a.claude_model)
+        a.claude_effort, a.codex_effort, a.kiro_effort = (
+            exact_effort(e) for e in (a.claude_effort, a.codex_effort, a.kiro_effort))
     except ValueError as e:
         sys.exit(str(e))
 
@@ -1187,6 +1197,8 @@ def main():
                # sonnet is the same claude CLI runner pinned to Sonnet — a cheaper claude-family
                # A/B arm, selected explicitly (never auto-drawn) via --reviewer sonnet.
                "sonnet": (run_claude, SONNET_MODEL)}
+    efforts = {"claude": a.claude_effort, "sonnet": a.claude_effort, "codex": a.codex_effort,
+               "kiro": a.kiro_effort}
     # Every OpenRouter model is the same run_pi runner, differing only by model id.
     for name, mid in OPENROUTER_MODELS.items():
         runners[name] = (run_pi, mid)
@@ -1206,7 +1218,7 @@ def main():
     stopped, halted = None, None
     ctx = RunContext(a=a, state_map=state_map, pr_state=pr_state,
                      reply_text=reply_text, base_context=base_context,
-                     head=head, providers=providers, runners=runners, keys=keys,
+                     head=head, providers=providers, runners=runners, efforts=efforts, keys=keys,
                      subscription=subscription, rubrics_version=rubrics_version, round_num=round_num,
                      prov=prov, diff_full=diff_full, outdir=outdir, day=day, ledger=led,
                      spent_today=spent_today, codex_model_explicit=a.codex_model is not None,

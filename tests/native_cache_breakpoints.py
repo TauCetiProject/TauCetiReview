@@ -120,6 +120,7 @@ def main():
     binary = args.claude.resolve(strict=True)
     sys.path.insert(0, str(args.review_root / "runner"))
     os.environ["TAUCETI_REVIEW_CLAUDE_TRANSPORT"] = args.transport
+    import pricing
     import reviewers
 
     counts, roles, user_roles, errors = [], [], [], []
@@ -249,7 +250,8 @@ def main():
                         env.pop("ANTHROPIC_API_KEY", None)
                         env["CLAUDE_CODE_OAUTH_TOKEN"] = "sk-ant-oat01-local-test-only"
                     prompt = reviewers.ReviewPrompt(shared, f"RUBRIC_SENTINEL {rubric}: read fixture.txt and review this angle.")
-                    results.append(reviewers.run_claude(prompt, str(root), "claude-opus-5-5", env))
+                    results.append(reviewers.run_claude(prompt, str(root), "claude-opus-5-5", env,
+                                                        effort=pricing.CLAUDE_EFFORT))
                 finally:
                     reviewers.cleanup_rev_home(home)
         finally:
@@ -293,7 +295,6 @@ def main():
             # Each answered request reports 2,000 input and 10 output tokens, so a run's cost must
             # cover every request it made, the acknowledgement included: total_cost_usd is the
             # session's running total, not the last turn's. Refused requests are not billed.
-            import pricing
             pin, pout = pricing.rates("claude-opus-5-5")[:2]
             per_request = (2000 * pin + 10 * pout) / 1e6
             require(all(abs((cost or 0) - n * per_request) <= 0.01 * n * per_request + 1e-9

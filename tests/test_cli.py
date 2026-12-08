@@ -57,6 +57,7 @@ def test_claude_model_reaches_engine_and_flag_overrides_worker_environment():
         ("", ["--claude-model", "  claude-fable-5-1  "], "claude-fable-5-1"),
         ("", ["--claude-model", "claude-fable-5-1"], "claude-fable-5-1"),
         ("claude-fable-5-1", ["--claude-model", "claude-opus-5"], "claude-opus-5"),
+        ("", ["--claude-effort", "medium", "--codex-effort", "xhigh"], None),
     ]
     for env_model, flags, expected in cases:
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
@@ -90,6 +91,9 @@ def test_claude_model_reaches_engine_and_flag_overrides_worker_environment():
             assert ("--require-claude-config-file" in cmd) == ("--require-claude-config-file" in flags), cmd
             actual = cmd[cmd.index("--claude-model") + 1] if "--claude-model" in cmd else None
             assert actual == expected, (env_model, flags, cmd)
+            for flag in ("--claude-effort", "--codex-effort", "--kiro-effort"):
+                asked = flags[flags.index(flag) + 1] if flag in flags else None
+                assert (cmd[cmd.index(flag) + 1] if flag in cmd else None) == asked, (flags, cmd)
 
 
 
@@ -130,7 +134,7 @@ def test_fable_review_preserves_exact_model_and_reported_cost():
     model = "claude-fable-5-1"
     seen = []
 
-    def fake_claude(prompt, cwd, requested_model, env):
+    def fake_claude(prompt, cwd, requested_model, env, effort=None):
         seen.append(requested_model)
         return billing._fake_runner(prompt, cwd, requested_model, env)
 
