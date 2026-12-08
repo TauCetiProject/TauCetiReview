@@ -40,7 +40,7 @@ import time
 import urllib.parse
 import uuid
 
-from tauceti_tools.forge import ForgeError, RepositoryRef
+from tauceti_tools.forge import GITHUB, ForgeError, RepositoryRef
 from tauceti_tools.review_source import GitHubReviewSource, source_for
 
 try:
@@ -261,18 +261,24 @@ def roadmap_git(directory):
 
 def staged_main(staged, repo):
     """The ref of the canonical roadmap's main in a staged roadmap checkout: `main` of a remote
-    whose URL names `repo`, as last fetched; None when the checkout has none."""
+    every URL of which names `repo` on GitHub (`RepositoryRef.matches_remote`), as last fetched;
+    None when the checkout has none."""
     git = roadmap_git(staged)
     try:
-        remotes = git("config", "--get-regexp", r"^remote\..*\.url$").splitlines()
-    except (RuntimeError, OSError):
+        canonical = RepositoryRef(GITHUB, repo)
+        names = git("remote").split()
+    except (ValueError, RuntimeError, OSError):
         return None
-    for line in remotes:
-        name, _, url = line.partition(" ")
-        url = url.strip().rstrip("/").casefold().removesuffix(".git")
-        if not any(url.endswith(sep + repo.casefold()) for sep in "/:"):
+    for name in names:
+        try:
+            # get-url applies `insteadOf`, so this is the URL a fetch used. An SSH host alias can
+            # name any server, so it does not identify the canonical repository.
+            urls = git("remote", "get-url", "--all", name).splitlines()
+        except (RuntimeError, OSError):
             continue
-        ref = f"refs/remotes/{name[len('remote.'):-len('.url')]}/main"
+        if not urls or not all(canonical.matches_remote(url) for url in urls):
+            continue
+        ref = f"refs/remotes/{name}/main"
         try:
             git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
             return ref
