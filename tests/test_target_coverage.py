@@ -386,6 +386,49 @@ class CLI(unittest.TestCase):
                          unread | {"unavailable": "commit-not-on-main"})
         self.assertFalse((self.work / "target-roadmap").exists())
 
+    def test_every_spelling_of_the_canonical_remote_is_read_locally(self):
+        staged = staged_clone(self.bare, pathlib.Path(self.tmp.name) / "staged")
+        for url in [CANONICAL_URL, CANONICAL_URL + "/", CANONICAL_URL + ".git/",
+                    "https://GitHub.com/owner/roadmap.git",
+                    "https://token@github.com:443/Owner/Roadmap",
+                    "ssh://git@github.com/Owner/Roadmap.git",
+                    "ssh://git@GITHUB.COM:22/Owner/Roadmap/",
+                    "git@github.com:Owner/Roadmap.git", "git@github.com:owner/roadmap"]:
+            with self.subTest(url=url):
+                git(staged, "remote", "set-url", "origin", url)
+                self.calls.clear()
+                entry = self.prepared(self.on_main, staged, offline=True)
+                self.assertEqual((self.work / entry["readme"]).read_text(), README)
+                self.assertEqual(self.clones(), [])
+
+    def test_a_namesake_on_another_origin_is_not_the_canonical_main(self):
+        staged = staged_clone(self.bare, pathlib.Path(self.tmp.name) / "staged")
+        git(staged, "commit", "-q", "--allow-empty", "-m", "mirror only")
+        mirror_only = git(staged, "rev-parse", "HEAD").strip()
+        git(staged, "update-ref", "refs/remotes/origin/main", mirror_only)
+        elsewhere = pathlib.Path(self.tmp.name) / "elsewhere" / "Owner" / "Roadmap"
+        unread = {"focus": "Functors", "id": "Functors.F1.1", "roadmap_sha": mirror_only}
+        for url, rewrite in [("https://forge.example/Owner/Roadmap.git", None),
+                             ("git@forge.example:Owner/Roadmap.git", None),
+                             ("git@github-alias:Owner/Roadmap.git", None),
+                             (str(elsewhere), None), (f"file://{elsewhere}", None),
+                             ("http://github.com/Owner/Roadmap", None),
+                             (CANONICAL_URL, f"url.{elsewhere.parents[1]}/.insteadOf")]:
+            with self.subTest(url=url, rewrite=rewrite):
+                git(staged, "remote", "set-url", "origin", url)
+                if rewrite:
+                    git(staged, "config", rewrite, "https://github.com/")
+                self.calls.clear()
+                self.assertEqual(self.prepared(mirror_only, staged),
+                                 unread | {"unavailable": "commit-not-on-main"})
+                self.assertEqual(len(self.clones()), 1)
+                self.assertEqual(self.prepared(mirror_only, staged, offline=True)["unavailable"],
+                                 "roadmap-unavailable")
+                self.calls.clear()
+                entry = self.prepared(self.on_main, staged)
+                self.assertEqual((self.work / entry["readme"]).read_text(), README)
+                self.assertEqual(len(self.clones()), 1)
+
     def test_a_staged_lists_snapshot_reads_the_published_commit_from_the_canonical_main(self):
         staged = staged_clone(self.bare, pathlib.Path(self.tmp.name) / "staged",
                               "--depth", "1", "--single-branch", "--branch", "lists")
