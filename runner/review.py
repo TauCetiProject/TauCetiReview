@@ -403,7 +403,7 @@ class RunContext:
     spent_today: float
     pr_state: dict = field(default_factory=dict)  # PR-level publication write-ahead marker
     codex_model_explicit: bool = False   # --codex-model was passed → honor the pin, skip auto-fallback
-    efforts: dict = field(default_factory=dict)  # provider -> reasoning effort passed to its CLI
+    efforts: dict = field(default_factory=dict)  # provider -> reasoning effort requested of its CLI
     quality_pass_context: str = ""       # reports from the PR's comments, for quality-pass only
     ran: list = field(default_factory=list)
     run_results: list = field(default_factory=list)
@@ -454,6 +454,15 @@ def phased_clauses_checked(a, rubric):
                 if path and path.is_file() else None)
         details["roadmap-report"] = roadmap_reports.summary(body)
     return clauses, details
+
+
+def judge_fields(provider, model, effort):
+    """Who judged a run, as its result, case file and archive record keep it. The effort is the
+    level the runner asked the CLI for, not one it applied: a CLI may send a lower level than asked
+    without saying so. Claude Code 2.1.332 sends `high` for claude-sonnet-4-6 launched with
+    `--effort xhigh`, and its stream-json output names no level, so the level it applied is not
+    known here; the effort is kept, and shown, as requested."""
+    return {"provider": provider, "model": model, "requested_effort": effort}
 
 
 def run_rubric(ctx, rubric):
@@ -563,7 +572,7 @@ def run_rubric(ctx, rubric):
     rid = hashlib.sha256("|".join(
         [a.repo, str(a.pr), head, rubric, model, rubrics_version, started_at]
     ).encode()).hexdigest()[:6]
-    res.update(provider=provider, model=model, effort=effort, rubric=rubric,
+    res.update(**judge_fields(provider, model, effort), rubric=rubric,
                run_id=(f"r-{started_at.translate(str.maketrans('', '', '-:'))}"
                        f"-{a.pr}-{rubric}-{rid}"),
                started_at=started_at, duration_s=round(time.monotonic() - t0, 1),
@@ -603,7 +612,7 @@ def run_rubric(ctx, rubric):
             "cli_sha": prov.get("cli_sha"), "cli_dirty": prov.get("cli_dirty"),
             "rubrics_drift": prov.get("rubrics_drift"),
             "rubrics_published": prov.get("rubrics_published"),
-            "provider": provider, "model": model, "effort": effort, "mode": a.mode, "auth": a.auth,
+            **judge_fields(provider, model, effort), "mode": a.mode, "auth": a.auth,
             "ci": bool(os.environ.get("GITHUB_ACTIONS")) or None,
             "prompt_sha256": res["prompt_sha256"],
             "diff_sha256": prov.get("diff_sha256"),

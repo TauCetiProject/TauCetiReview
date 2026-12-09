@@ -18,6 +18,7 @@ import http.server
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -114,6 +115,9 @@ def main():
     parser.add_argument("--acknowledgement", choices=("obey", "prose", "tool", "fail"), default="obey",
                         help="how the fake API answers the READY request: as asked, with extra prose, with a "
                              "tool call, or with a non-retryable error")
+    parser.add_argument("--model", default="claude-opus-5-5", help="the exact model the reviewer is launched with")
+    parser.add_argument("--effort", default=None,
+                        help="the --effort the reviewer is launched with (default: pricing.CLAUDE_EFFORT)")
     args = parser.parse_args()
     if args.timeout <= 0 or args.tool_turns < 1 or args.rubrics < 1:
         parser.error("--timeout must be positive and --tool-turns and --rubrics at least 1")
@@ -122,8 +126,10 @@ def main():
     os.environ["TAUCETI_REVIEW_CLAUDE_TRANSPORT"] = args.transport
     import pricing
     import reviewers
+    # An unchanged checkout from before efforts (--expect-limit-error) has neither the default nor the argument.
+    effort = args.effort or getattr(pricing, "CLAUDE_EFFORT", None)
 
-    counts, roles, user_roles, errors = [], [], [], []
+    counts, roles, user_roles, errors, sent_effort = [], [], [], [], []
     cache, rubric_of, cached, state, billed, accepted = PromptCache(), [], [], {"rubric": 0, "tool_turns": 0}, [], []
     with tempfile.TemporaryDirectory(prefix="review-native-cache-") as temporary:
         root = pathlib.Path(temporary)
@@ -160,6 +166,8 @@ def main():
                 count = breakpoints(body)
                 counts.append(count)
                 rubric_of.append(state["rubric"])
+                # The level the CLI actually sent, which is not always the one it was launched with.
+                sent_effort.append((body.get("output_config") or {}).get("effort"))
                 messages = body.get("messages", [])
                 # A model that does as the shared turn asks: acknowledge it, then review.
                 acknowledging = (not any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
@@ -250,8 +258,8 @@ def main():
                         env.pop("ANTHROPIC_API_KEY", None)
                         env["CLAUDE_CODE_OAUTH_TOKEN"] = "sk-ant-oat01-local-test-only"
                     prompt = reviewers.ReviewPrompt(shared, f"RUBRIC_SENTINEL {rubric}: read fixture.txt and review this angle.")
-                    results.append(reviewers.run_claude(prompt, str(root), "claude-opus-5-5", env,
-                                                        effort=pricing.CLAUDE_EFFORT))
+                    results.append(reviewers.run_claude(prompt, str(root), args.model, env,
+                                                        **({"effort": effort} if effort else {})))
                 finally:
                     reviewers.cleanup_rev_home(home)
         finally:
@@ -263,7 +271,10 @@ def main():
                        "cache_write_chars": sum(w for (_, w, _), k in zip(cached, rubric_of) if k == rubric),
                        "first_request_reads_pr": next(c for (_, _, c), k in zip(cached, rubric_of) if k == rubric)}
                       for rubric in range(args.rubrics)]
+        sent_per_rubric = [{e for e, k in zip(sent_effort, rubric_of) if k == rubric} for rubric in range(args.rubrics)]
         report = {"cli": version, "resolved_cli": str(binary), "auth_mode": args.auth_mode, "fork_cache_pin": args.fork_cache_pin,
+                  "model": args.model, "requested_effort": effort,
+                  "sent_effort": [sorted(sent, key=str) for sent in sent_per_rubric],
                   "breakpoints_per_request": counts, "rejected_counts": errors,
                   "pr_absent_from_system": bool(roles) and all(roles),
                   "pr_present_in_user": bool(user_roles) and all(user_roles),
@@ -295,10 +306,27 @@ def main():
             # Each answered request reports 2,000 input and 10 output tokens, so a run's cost must
             # cover every request it made, the acknowledgement included: total_cost_usd is the
             # session's running total, not the last turn's. Refused requests are not billed.
-            pin, pout = pricing.rates("claude-opus-5-5")[:2]
+            pin, pout = pricing.rates(args.model)[:2]
             per_request = (2000 * pin + 10 * pout) / 1e6
             require(all(abs((cost or 0) - n * per_request) <= 0.01 * n * per_request + 1e-9
                         for cost, n in zip(report["cost_usd"], report["billed_requests"])), report)
+            # What the scoreboard says about each run: the case file built from its result with the
+            # fields review.run_rubric adds, rendered by judge_label. Claude Code may send a lower level
+            # than it was launched with, and its output does not say so (2.1.332 sends `high` for
+            # claude-sonnet-4-6 launched at `xhigh`: claude_release_check.sh's sonnet-xhigh run). So the
+            # label shows the level as requested, and may state a level as applied only if every
+            # request of the run carried exactly that level.
+            import casefile
+            import render
+            import review
+            provider = "sonnet" if args.model == pricing.SONNET_MODEL else "claude"
+            for result, sent in zip(results, sent_per_rubric):
+                cf = casefile.update_case_file({}, "fixture", {**result, **review.judge_fields(provider, args.model, effort),
+                                                               "verdict_obj": {"verdict": "approve"}}, "0" * 40)
+                label = render.judge_label(cf)
+                applied = re.findall(r"\((\w+) effort\)", label)
+                require(all({level} == sent for level in applied) and f"(requested {effort} effort)" in label,
+                        {"label": label, "sent_effort": sorted(sent, key=str)})
             shares = [row["first_request_reads_pr"] for row in per_rubric[1:]]
             if args.transport == "single-turn":
                 # The switch back really is the old transport: nothing past the system prompt is shared.

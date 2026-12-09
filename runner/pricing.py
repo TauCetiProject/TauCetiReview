@@ -23,8 +23,10 @@ KIRO_MODEL = "gpt-5.6-sol"
 AGY_MODEL = "gemini-pro-orchestrator-neon"
 
 # Reasoning effort each of these reviewers is launched with. Passed on every run, so a verdict
-# does not move with a CLI release's own default and the scoreboard can name the level. Antigravity
-# model ids carry their tier and `pi` exposes none, so those reviewers have no entry.
+# does not move with a CLI release's own default and the scoreboard can name the level asked for.
+# It is a request: a CLI may apply a lower level when the model lacks this one, without saying so,
+# so it is recorded and shown as requested. Antigravity model ids carry their tier and `pi`
+# exposes none, so those reviewers have no entry.
 CLAUDE_EFFORT = "high"
 CODEX_EFFORT = "high"
 KIRO_EFFORT = "high"

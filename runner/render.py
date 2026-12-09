@@ -101,7 +101,7 @@ def run_meta(res):
     return {k: val for k, val in
             (("id", res.get("run_id")), ("rubric", res.get("rubric")),
              ("provider", res.get("provider")), ("model", res.get("model")),
-             ("effort", res.get("effort")),
+             ("requested_effort", res.get("requested_effort")),
              ("verdict", v.get("verdict") or "error"), ("error_kind", res.get("error_kind")),
              ("secs", res.get("duration_s")),
              ("tok", tok or None), ("usd", res.get("cost_usd")),
@@ -111,13 +111,15 @@ def run_meta(res):
 
 def judge_label(cf):
     """Who judged a rubric, as markdown: `provider/model`, then the reasoning effort the runner
-    launched it with. A case file written before effort was recorded, or by a reviewer whose CLI
-    takes none, shows the model alone."""
+    asked its CLI for, labelled as requested because it is not always the level applied
+    (review.judge_fields). A case file written before the request was recorded, or by a reviewer
+    whose CLI takes none, shows the model alone."""
     cf = cf or {}
     if not cf.get("provider"):
         return "`—`"
     label = f"`{cf['provider']}/{cf.get('model')}`"
-    return f"{label} ({cf['effort']} effort)" if cf.get("effort") else label
+    level = cf.get("requested_effort")
+    return f"{label} (requested {level} effort)" if level else label
 
 
 

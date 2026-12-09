@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Each reviewer CLI is launched at a stated reasoning effort, and the published comments name it."""
+"""Each reviewer CLI is launched at a stated reasoning effort, and the published comments name it as
+requested: the CLI may apply a lower level and does not say so."""
 
 import argparse
 import json
@@ -70,9 +71,9 @@ def test_effort_is_one_lowercase_word():
         raise AssertionError(f"accepted {bad!r}")
 
 
-def run_rubric(efforts):
+def run_rubric(efforts, provider="claude", model="claude-opus-5-5"):
     """One rubric through the engine with a stub reviewer; returns (kwargs the reviewer got, the
-    run result, the rubric's case file)."""
+    run result, the rubric's case file, its archive record)."""
     got = []
 
     def reviewer(prompt, cwd, model, env, **kwargs):
@@ -88,13 +89,14 @@ def run_rubric(efforts):
     review.build_reactivation_block = lambda *a, **k: ""
     review.extract_verdict = lambda text, marker: {"verdict": "approve", "summary": "fine"}
     review.newest_reply_id = lambda *a, **k: None
+    archive_dir = pathlib.Path(tempfile.mkdtemp())
     a = argparse.Namespace(mode="commit", reply_rubric=None, rubrics_dir="/tmp", tool_cwd="/tmp",
-                           code_path="code", repo="r", pr=1, archive_dir=None, dry_run=True, arm="production",
-                           auth="subscription", submitted_by=None, base_sha=None, merge_base_sha=None,
-                           rubrics_repo="rr", rubrics_sha=None, rubrics_sha_approx=None)
+                           code_path="code", repo="r", pr=1, archive_dir=str(archive_dir), dry_run=False,
+                           arm="production", auth="subscription", submitted_by=None, base_sha=None,
+                           merge_base_sha=None, rubrics_repo="rr", rubrics_sha=None, rubrics_sha_approx=None)
     ledger = types.SimpleNamespace(set_spent=lambda *a, **k: None, persist=lambda: None)
     ctx = review.RunContext(a=a, state_map={}, reply_text="", base_context="", head=HEAD,
-                            providers=["claude"], runners={"claude": (reviewer, "claude-opus-5-5")},
+                            providers=[provider], runners={provider: (reviewer, model)},
                             keys={}, subscription=True, rubrics_version="v1", round_num=1,
                             prov={"round": 1}, diff_full="", outdir=pathlib.Path(tempfile.mkdtemp()),
                             day="2026-12-08", ledger=ledger, spent_today=0.0, efforts=efforts)
@@ -103,51 +105,68 @@ def run_rubric(efforts):
     finally:
         for n, v in saved.items():
             setattr(review, n, v)
-    return got[0], ctx.run_results[0], ctx.state_map["correctness"]
+    [record] = [json.loads(f.read_text()) for f in archive_dir.glob("records/runs/1/*.json")]
+    return got[0], ctx.run_results[0], ctx.state_map["correctness"], record
 
 
-def test_a_run_records_the_effort_it_was_launched_at():
-    kwargs, res, cf = run_rubric({"claude": "high"})
+def test_a_run_records_the_effort_it_requested():
+    kwargs, res, cf, record = run_rubric({"claude": "high"})
     assert kwargs == {"effort": "high"}
-    assert res["effort"] == "high" and cf["effort"] == "high"
-    assert render.run_meta(res)["effort"] == "high"
+    assert res["requested_effort"] == cf["requested_effort"] == record["requested_effort"] == "high"
+    # Nothing records the level as applied: the CLI does not say which level it sent.
+    assert not any("effort" in d for d in (res, cf, record)), (res, cf, record)
+    meta = render.run_meta(res)
+    assert meta["requested_effort"] == "high" and "effort" not in meta
 
 
 def test_a_reviewer_with_no_effort_is_called_as_before():
-    kwargs, res, cf = run_rubric({})
+    kwargs, res, cf, record = run_rubric({})
     assert kwargs == {}
-    assert res["effort"] is None and cf["effort"] is None
-    assert "effort" not in render.run_meta(res)
+    assert res["requested_effort"] is None and cf["requested_effort"] is None
+    assert "requested_effort" not in record and "requested_effort" not in render.run_meta(res)
+    assert render.judge_label(cf) == "`claude/claude-opus-5-5`"
 
 
-def test_scoreboard_names_the_effort_beside_the_model():
+def test_sonnet_at_xhigh_is_shown_as_requested():
+    # Claude Code 2.1.332 takes `--effort xhigh` for claude-sonnet-4-6 and sends `high`, saying nothing
+    # (tests/claude_release_check.sh's sonnet-xhigh run sees it at the API). So the label may only say
+    # what was asked for.
+    kwargs, res, cf, record = run_rubric({"sonnet": "xhigh"}, provider="sonnet", model=pricing.SONNET_MODEL)
+    assert kwargs == {"effort": "xhigh"}
+    assert render.judge_label(cf) == f"`sonnet/{pricing.SONNET_MODEL}` (requested xhigh effort)"
+
+
+def test_scoreboard_names_the_requested_effort_beside_the_model():
     judged = {"verdict": "approve", "approved_sha": HEAD, "summary": "fine"}
-    state = {"reuse": {**judged, "provider": "claude", "model": "claude-opus-5-5", "effort": "high"},
-             "naming": {**judged, "provider": "agy", "model": "gemini-pro-orchestrator-neon", "effort": None},
+    state = {"reuse": {**judged, "provider": "claude", "model": "claude-opus-5-5", "requested_effort": "high"},
+             "naming": {**judged, "provider": "agy", "model": "gemini-pro-orchestrator-neon",
+                        "requested_effort": None},
              # A case file from before effort was recorded.
              "scope": {**judged, "provider": "codex", "model": "gpt-6.1-sol"}}
-    runs = [{"rubric": "reuse", "provider": "claude", "model": "claude-opus-5-5", "effort": "high",
+    runs = [{"rubric": "reuse", "provider": "claude", "model": "claude-opus-5-5", "requested_effort": "high",
              "verdict_obj": {"verdict": "approve"}}]
     body = render.render_scoreboard(["reuse", "naming", "scope", "placement"], state, HEAD, "approved", "",
                                     prov={"repo": "r", "pr": 1}, runs=runs)
     row = {ln.split("|")[2].strip(): ln.split("|")[4].strip() for ln in body.splitlines()
            if ln.startswith("| ") and "| rubric |" not in ln}
-    assert row == {"reuse": "`claude/claude-opus-5-5` (high effort)",
+    assert row == {"reuse": "`claude/claude-opus-5-5` (requested high effort)",
                    "naming": "`agy/gemini-pro-orchestrator-neon`",
                    "scope": "`codex/gpt-6.1-sol`",
                    "placement": "`—`"}, row
-    assert json.loads(META_RE.findall(body)[-1])["runs"][0]["effort"] == "high"
+    run = json.loads(META_RE.findall(body)[-1])["runs"][0]
+    assert run["requested_effort"] == "high" and "effort" not in run
 
 
-def test_thread_and_contest_reply_name_the_effort():
-    cf = {"rubric": "reuse", "provider": "codex", "model": "gpt-6.1-sol", "effort": "high",
+def test_thread_and_contest_reply_name_the_requested_effort():
+    cf = {"rubric": "reuse", "provider": "codex", "model": "gpt-6.1-sol", "requested_effort": "high",
           "verdict": "request_changes", "summary": "duplicate", "reviewed_sha": HEAD}
     thread = render.render_thread(cf)
-    assert "### 🟡 reuse — request_changes  `codex/gpt-6.1-sol` (high effort)" in thread
-    assert "<sub>`codex/gpt-6.1-sol` (high effort) · " in thread
-    assert json.loads(META_RE.findall(thread)[-1])["runs"][0]["effort"] == "high"
+    assert "### 🟡 reuse — request_changes  `codex/gpt-6.1-sol` (requested high effort)" in thread
+    assert "<sub>`codex/gpt-6.1-sol` (requested high effort) · " in thread
+    assert json.loads(META_RE.findall(thread)[-1])["runs"][0]["requested_effort"] == "high"
     reply = render.render_contest_reply(cf, HEAD, answered_id=7)
-    assert "<sub>`codex/gpt-6.1-sol` (high effort) · addresses your replies through comment 7.</sub>" in reply
+    assert ("<sub>`codex/gpt-6.1-sol` (requested high effort) · addresses your replies through comment 7.</sub>"
+            in reply)
 
 
 if __name__ == "__main__":
