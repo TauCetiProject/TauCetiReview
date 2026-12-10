@@ -29,7 +29,7 @@ from pricing import AGY_MODEL, CLAUDE_MODEL, CODEX_FALLBACK_MODEL, CODEX_MODEL, 
 from pricing import PRICES, _PRICE_WINDOWS, dispatch_models  # noqa: F401
 from verdict import extract_verdict, has_new_contest, is_blocking, is_unresolved, newest_reply_id, overall_label, posts_review_thread, state_of, today
 from merge import changed_paths, decide_merge, read_paths
-from reviewers import configured_claude_access, build_prompt, ci_status_block, phased_clause_block, cleanup_rev_home, codex_model_unavailable, exact_agy_model, exact_kiro_model, reject_retired_opus, reviewer_env, run_agy, run_claude, run_codex, run_kiro, run_pi, sweep_rev_homes
+from reviewers import RUBRIC_CONTEXT, configured_claude_access, build_prompt, ci_status_block, phased_clause_block, cleanup_rev_home, codex_model_unavailable, exact_agy_model, exact_kiro_model, reject_retired_opus, reviewer_env, run_agy, run_claude, run_codex, run_kiro, run_pi, sweep_rev_homes
 from casefile import (build_reactivation_block, carry_forward, normalize_finding_path, patch_digest,
                       pick_anchor, seed_stale_approvals, update_case_file)
 from render import meta_block, render_contest_reply, render_scoreboard, render_thread, rubrics_fingerprint, thread_meta
@@ -404,6 +404,9 @@ class RunContext:
     pr_state: dict = field(default_factory=dict)  # PR-level publication write-ahead marker
     codex_model_explicit: bool = False   # --codex-model was passed → honor the pin, skip auto-fallback
     quality_pass_context: str = ""       # reports from the PR's comments, for quality-pass only
+    # Per-rubric context appended after the rubric text (reviewers.RUBRIC_CONTEXT): the open-PR block
+    # for reuse. A rubric absent here gets the shared context only.
+    rubric_context: dict = field(default_factory=dict)
     ran: list = field(default_factory=list)
     run_results: list = field(default_factory=list)
     # Consecutive provider-down ATTEMPTS per provider, and the kind each was last down for. Keyed by
@@ -455,6 +458,19 @@ def phased_clauses_checked(a, rubric):
     return clauses, details
 
 
+def load_rubric_context(open_prs_file):
+    """Per-rubric extra context from the trusted caller's files (reviewers.RUBRIC_CONTEXT). The
+    open-PR list is best-effort: a missing or malformed file gives no block, never a failed run."""
+    prs = []
+    if open_prs_file:
+        try:
+            prs = json.loads(pathlib.Path(open_prs_file).read_text()).get("prs") or []
+            prs = [e for e in prs if isinstance(e, dict) and isinstance(e.get("number"), int)]
+        except (OSError, ValueError, AttributeError):
+            prs = []
+    return {r: fn(prs) for r, fn in RUBRIC_CONTEXT.items()}
+
+
 def run_rubric(ctx, rubric):
     """Review one rubric: build the prompt, dispatch the (pinned or drawn) reviewer with one retry,
     parse the verdict from behind the one-time marker, archive + persist, and fold into the case
@@ -486,7 +502,7 @@ def run_rubric(ctx, rubric):
         reblock = ctx.quality_pass_context + reblock
     # base_context is the same for every rubric of the round, so its prompt prefix can be cached;
     # the phased-in clauses and the reactivation block are per-rubric and go after the rubric text.
-    clauses = phased_clause_block(*phased_clauses_checked(a, rubric))
+    clauses = phased_clause_block(*phased_clauses_checked(a, rubric)) + ctx.rubric_context.get(rubric, "")
     prompt = build_prompt(pathlib.Path(a.rubrics_dir), rubric, base_context, marker, clauses + reblock)
     # Pin the provider to whoever first reviewed this rubric, so a follow-up audits its own
     # prior finding (and an author can't shop for a softer model); else roll at random over
@@ -719,6 +735,10 @@ def main():
     ap.add_argument("--pr-desc-file", default="",
                     help="file with the PR title+body; included in the reviewer context as the "
                          "author's stated intent (untrusted, like the diff)")
+    ap.add_argument("--open-prs-file", default="",
+                    help="JSON from runner/open_prs.py: the other open PRs changing this PR's files "
+                         "or Lean directories. Shown to the reuse rubric only, so a duplicate of a "
+                         "concurrent PR is caught; missing or unreadable means no block")
     ap.add_argument("--store", required=True, help="checkout of the reviews branch (ledger + logs)")
     ap.add_argument("--daily-budget", type=float, default=5.0)
     ap.add_argument("--max-call-cost", type=float, default=1.0,
@@ -1212,7 +1232,8 @@ def main():
                      spent_today=spent_today, codex_model_explicit=a.codex_model is not None,
                      quality_pass_context=quality_pass_comments.prompt_block(
                          quality_pass_comments.read(quality_pass_comments.beside(a.pr_desc_file))
-                         if a.pr_desc_file else None))
+                         if a.pr_desc_file else None),
+                     rubric_context=load_rubric_context(a.open_prs_file))
 
     # The case files as they stood before any rubric ran, for withhold_crashed_round to roll back.
     before_round = copy.deepcopy(state_map)

@@ -187,6 +187,8 @@ class CLITests(unittest.TestCase):
                     return REAL_RUN(cmd, **kwargs)
                 if name == 'pr_diff.py':
                     events.append('diff'); return types.SimpleNamespace(returncode=0)
+                if name == 'open_prs.py':   # best-effort open-PR list; writes nothing here
+                    return types.SimpleNamespace(returncode=0)
                 raise AssertionError(('unexpected subprocess', cmd))
 
             argv = ['tauceti-review', '1', '--repo', REPO, '--reviewer', 'claude', '--no-archive',
