@@ -209,6 +209,11 @@ class CLITests(unittest.TestCase):
             stack.enter_context(patch.object(cli, 'issue_comments', called('board', facts)))
             stack.enter_context(patch.object(cli, 'merge_base_sha', called('compare', 'b' * 40)))
             stack.enter_context(patch.object(cli, 'prepare_review_source', called('source', None)))
+            # --post verifies the exact head's build before coordination; these tests drive the
+            # handoff/diff paths, not the CI lookup, so supply a verified record.
+            stack.enter_context(patch.object(cli, 'verify_exact_head_ci', return_value={
+                'head_sha': HEAD, 'state': 'success', 'verified_at': '2026-12-06T00:00:00Z',
+                'completed_at': '2026-12-06T00:00:00Z', 'identity': 'test-build'}))
             stack.enter_context(patch.object(cli, 'gh_json', called('pr-context', {})))
             stack.enter_context(patch.object(cli, 'rubrics_repo_sha', called('rubrics-sha', ('c' * 40, False))))
             stack.enter_context(patch.object(cli, 'rubrics_publication', called('rubrics-publication', (False, True))))
