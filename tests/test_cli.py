@@ -112,6 +112,7 @@ def test_unresolved_merge_base_stops_before_the_diff_or_review():
         sub = stack.enter_context(patch.object(cli.subprocess, "run"))
         replies = stack.enter_context(patch.object(cli, "fetch_thread_replies", return_value=None))
         comments = stack.enter_context(patch.object(cli, "issue_comments", return_value=None))
+        stack.enter_context(patch.object(cli, "prior_board_signers", return_value=frozenset({"reviewer"})))
         stack.enter_context(patch.object(cli, "resolve_repo_dir",
                                          return_value=pathlib.Path(cli.__file__).resolve().parent.parent))
         stack.enter_context(patch.object(cli, "pr_ref_oids", return_value=("a" * 40, "b" * 40)))
