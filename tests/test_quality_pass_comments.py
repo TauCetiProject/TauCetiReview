@@ -236,7 +236,7 @@ class Engine(unittest.TestCase):
         tb._VERDICTS.clear()
         seen = {}
 
-        def capture(prompt, cwd, model, env):
+        def capture(prompt, cwd, model, env, effort=None):
             text = str(prompt)
             seen[tb.re.search(r"ANGLE:(\S+)", text).group(1)] = text
             return tb._fake_runner(prompt, cwd, model, env)
