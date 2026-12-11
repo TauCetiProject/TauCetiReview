@@ -157,7 +157,11 @@ correctness case file and the scoreboard's hidden metadata carry a `coverage` li
 per full marker: the marker's fields, the head, run, model and publishing account (`reviewer`) of
 the review, the PR's author as the forge reports it (`author`), `independent` (true only when both
 logins are known and differ, ignoring case), and `verdict` `covers`, `outstanding` (with a count) or
-`not-compared` (with a `reason`). `independent` is recorded only; it changes no verdict. A marker
+`not-compared` (with a `reason`). The reviewer answers each compared marker by a key the runner
+gives it (`T1`, `T2`, ...), since two markers can name the same id under different foci. Only the
+first three full markers are reviewed; those past them share one `too-many-markers` record giving
+their number, and a focus or id longer than 100 characters is not read as a marker, so the record
+stays small enough to publish. `independent` is recorded only; it changes no verdict. A marker
 without a recorded commit, a commit not on main, a section the runner cannot find, a roadmap whose
 main cannot be read, or a reviewer that gave no valid answer is recorded as `not-compared`; it never
 fails the review. The fingerprint is recorded as the marker states it, with `fp_checked: false`.

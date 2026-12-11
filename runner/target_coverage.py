@@ -43,6 +43,7 @@ FILENAME = "target_sections.json"
 WORKSPACE_DIR = "target-roadmap"
 MARKER_RE = re.compile(r"<!--tauceti-target:v1 (\{[^}]*\})-->")
 MAX_MARKERS = 3
+MAX_NAME = 100
 MAX_SECTION = 30000
 MAX_OUTSTANDING = 10
 MAX_ITEM = 300
@@ -104,7 +105,8 @@ def beside(pr_desc_file):
 
 def full_markers(body):
     """The full target markers of a description, in order, one per (focus, id). Each is a dict of
-    the marker's fields, with `problem` set to a REASONS key when it cannot be compared as it is."""
+    the marker's fields, with `problem` set to a REASONS key when it cannot be compared as it is.
+    A focus or id longer than MAX_NAME is not in the worker's form, like one with other characters."""
     out, seen = [], set()
     for match in MARKER_RE.finditer(body or ""):
         try:
@@ -114,8 +116,9 @@ def full_markers(body):
         if not isinstance(data, dict) or data.get("partial") is True:
             continue
         focus, ident = data.get("focus"), data.get("id")
-        if not (isinstance(focus, str) and _FOCUS.fullmatch(focus)
-                and isinstance(ident, str) and _SLUG.fullmatch(ident) and ".." not in ident):
+        if not (isinstance(focus, str) and _FOCUS.fullmatch(focus) and len(focus) <= MAX_NAME
+                and isinstance(ident, str) and _SLUG.fullmatch(ident) and ".." not in ident
+                and len(ident) <= MAX_NAME):
             continue
         if (focus, ident) in seen:
             continue
@@ -443,7 +446,9 @@ def _fenced(text):
 
 def plan(pr_desc_file):
     """(asked, unasked) for the correctness reviewer of this run. `asked` is a list of (marker,
-    section text, workspace paths) to compare; `unasked` a list of (marker, REASONS key). Both are
+    section text, workspace paths) to compare, each marker with a `key` of its own (`T1`, `T2`,
+    ...), by which the reviewer answers, since two markers can share an id under different foci;
+    `unasked` a list of (marker, REASONS key). Both are
     empty for a description with no full marker, or for a run with no description file."""
     path = pathlib.Path(pr_desc_file) if pr_desc_file else None
     if not (path and path.is_file()):
@@ -484,8 +489,16 @@ def plan(pr_desc_file):
             unasked.append((marker, "section-not-found"))
             continue
         files = [p for p in (rel, entry.get("suggested")) if isinstance(p, str) and ".." not in p]
-        asked.append((marker, text, files))
+        asked.append((marker | {"key": f"T{len(asked) + 1}"}, text, files))
     return asked, unasked
+
+
+def _overflow(unasked):
+    """(the unasked markers within MAX_MARKERS, the number cut as `too-many-markers`): the cut
+    ones are summarized, so that the prompt and the record stay bounded however many markers the
+    description carries."""
+    kept = [(m, r) for m, r in unasked if r != "too-many-markers"]
+    return kept, len(unasked) - len(kept)
 
 
 def pr_author(pr_desc_file):
@@ -503,9 +516,11 @@ def prompt_block(asked, unasked):
     if not (asked or unasked):
         return ""
     out = ["\n\n## Target coverage (prepared by the runner — trusted, not author-provided)\n"]
+    kept, cut = _overflow(unasked)
     if unasked:
         out.append("The PR description carries full target markers the runner could not compare: "
-                   + "; ".join(f"`{m['id']}` ({REASONS[r]})" for m, r in unasked)
+                   + "; ".join([f"`{m['id']}` ({REASONS[r]})" for m, r in kept]
+                               + [f"{cut} more ({REASONS['too-many-markers']})"] * bool(cut))
                    + ". Do not judge these markers' coverage; the record says they were not "
                    "compared.\n")
     if asked:
@@ -530,12 +545,13 @@ def prompt_block(asked, unasked):
             if len(text) > MAX_SECTION:
                 text = (text[:MAX_SECTION]
                         + "\n[... obligation cut by the runner; the rest is in the README]")
-            out.append(f"\n### `{marker['id']}` at roadmap commit `{marker['roadmap_sha']}`\n"
+            out.append(f"\n### `{marker['key']}`: unit `{marker['id']}` of `{marker['focus']}` at "
+                       f"roadmap commit `{marker['roadmap_sha']}`\n"
                        f"{where}\n\nThe obligation:\n\n{_fenced(text)}\n")
         out.append(
             "\nAdd to your JSON object a `coverage` list with one entry per unit above:\n"
-            "`{\"id\": \"<the unit id above>\", \"verdict\": \"covers\" | \"outstanding\" | "
-            "\"could-not-compare\", \"outstanding\": [\"<one obligation the PR leaves undone>\"], "
+            "`{\"key\": \"<the runner's key of the unit above: T1, T2, ...>\", \"verdict\": "
+            "\"covers\" | \"outstanding\" | \"could-not-compare\", \"outstanding\": [\"<one obligation the PR leaves undone>\"], "
             "\"reason\": \"<why you could not compare>\"}`. `outstanding` lists every obligation "
             "left undone, each in one line, and is required for `outstanding`; `reason` is "
             "required for `could-not-compare`. For `outstanding` the runner adds the finding that "
@@ -546,14 +562,15 @@ def prompt_block(asked, unasked):
 
 
 def answers(verdict_obj, asked):
-    """{id: (answer, outstanding list, reason)} for the asked markers the reviewer validly
-    answered."""
-    ids = {m["id"] for m, _t, _f in asked}
+    """{key: (answer, outstanding list, reason)} for the asked markers the reviewer validly
+    answered, by the runner's key of each (`plan`), never by the unit id, which two markers can
+    share."""
+    keys = {m["key"] for m, _t, _f in asked}
     got = {}
     entries = (verdict_obj or {}).get("coverage")
     for e in entries if isinstance(entries, list) else []:
-        if not (isinstance(e, dict) and isinstance(e.get("id"), str)) or e["id"] not in ids \
-                or e["id"] in got:
+        if not (isinstance(e, dict) and isinstance(e.get("key"), str)) or e["key"] not in keys \
+                or e["key"] in got:
             continue
         answer = e.get("verdict")
         items = e.get("outstanding")
@@ -562,7 +579,7 @@ def answers(verdict_obj, asked):
         reason = e.get("reason") if isinstance(e.get("reason"), str) else ""
         if answer == "covers" or (answer == "outstanding" and items) or (
                 answer == "could-not-compare" and reason.strip()):
-            got[e["id"]] = (answer, items[:MAX_OUTSTANDING], reason[:MAX_ITEM])
+            got[e["key"]] = (answer, items[:MAX_OUTSTANDING], reason[:MAX_ITEM])
     return got
 
 
@@ -572,7 +589,8 @@ def finding(marker, items):
                       "it leaves outstanding: " + "; ".join(items)),
             "fix": ("Mark the target marker `\"partial\":true`, or land the outstanding obligations "
                     "in this PR."),
-            "evidence": f"Section `{marker['id']}` at roadmap commit `{marker['roadmap_sha']}`."}
+            "evidence": (f"Section `{marker['id']}` of `{marker['focus']}` at roadmap commit "
+                         f"`{marker['roadmap_sha']}`.")}
 
 
 def apply(verdict_obj, asked):
@@ -581,8 +599,8 @@ def apply(verdict_obj, asked):
     if not verdict_obj:
         return
     got = answers(verdict_obj, asked)
-    added = [finding(m, got[m["id"]][1]) for m, _t, _f in asked
-             if got.get(m["id"], ("",))[0] == "outstanding"]
+    added = [finding(m, got[m["key"]][1]) for m, _t, _f in asked
+             if got.get(m["key"], ("",))[0] == "outstanding"]
     if added:
         verdict_obj["findings"] = list(verdict_obj.get("findings") or []) + added
         if verdict_obj.get("verdict") == "approve":
@@ -594,7 +612,9 @@ def records(asked, unasked, verdict_obj, res, head, submitted_by, author=None):
     and closed vocabularies only, so that it is safe in hidden comment metadata. `independent` says
     whether the publishing account is known, the PR author is known, and they differ. The
     publication phase sets both from its attested identity (`finalize`), so the engine's
-    `submitted_by` only stands for a record that is never published."""
+    `submitted_by` only stands for a record that is never published. Markers cut as
+    `too-many-markers` share one record, with their number as `markers` and no marker fields, so
+    that the record stays bounded."""
     got = answers(verdict_obj, asked) if verdict_obj else {}
     reviewer, author = login(submitted_by), login(author)
     who = {k: v for k, v in (("rubric", RUBRIC), ("head_sha", head), ("run_id", res.get("run_id")),
@@ -604,7 +624,7 @@ def records(asked, unasked, verdict_obj, res, head, submitted_by, author=None):
     out = []
     for marker, _t, _f in asked:
         rec = _base(marker) | who
-        answer = got.get(marker["id"])
+        answer = got.get(marker["key"])
         if not verdict_obj:
             rec.update(verdict="not-compared", reason="reviewer-error")
         elif answer is None:
@@ -616,8 +636,11 @@ def records(asked, unasked, verdict_obj, res, head, submitted_by, author=None):
             if answer[0] == "outstanding":
                 rec["outstanding"] = len(answer[1])
         out.append(rec)
-    for marker, reason in unasked:
+    kept, cut = _overflow(unasked)
+    for marker, reason in kept:
         out.append(_base(marker) | who | {"verdict": "not-compared", "reason": reason})
+    if cut:
+        out.append(who | {"verdict": "not-compared", "reason": "too-many-markers", "markers": cut})
     return out
 
 
@@ -667,8 +690,10 @@ def finalize_scoreboard(body, publisher, head):
 
 def archive_answers(verdict_obj, asked):
     """The reviewer's coverage answers with their text, for the run's archive record."""
-    return [{"id": i, "verdict": a, "outstanding": items or None, "reason": r or None}
-            for i, (a, items, r) in answers(verdict_obj, asked).items()]
+    got = answers(verdict_obj, asked)
+    return [{"key": m["key"], "focus": m["focus"], "id": m["id"], "verdict": got[m["key"]][0],
+             "outstanding": got[m["key"]][1] or None, "reason": got[m["key"]][2] or None}
+            for m, _t, _f in asked if m["key"] in got]
 
 
 def summary(index):
