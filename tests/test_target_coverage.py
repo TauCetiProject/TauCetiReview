@@ -132,6 +132,8 @@ class Markers(unittest.TestCase):
         sha = "c" * 40
         self.assertEqual(tc.full_markers(marker("../x", roadmap_sha=sha)), [])
         self.assertEqual(tc.full_markers(marker(focus="a b", roadmap_sha=sha)), [])
+        for long in ({"ident": "F." + "1" * tc.MAX_NAME}, {"focus": "F" * (tc.MAX_NAME + 1)}):
+            self.assertEqual(tc.full_markers(marker(roadmap_sha=sha, **long)), [], long)
         body = "".join(marker(f"Functors.F1.{n}", roadmap_sha=sha) for n in range(5))
         found = tc.full_markers(body + marker("Functors.F1.0", roadmap_sha=sha))
         self.assertEqual([m.get("problem") for m in found], [None] * 3 + ["too-many-markers"] * 2)
@@ -507,7 +509,7 @@ class Engine(unittest.TestCase):
         return pr["state"]["correctness"], pr["rounds"][-1]["states"], meta
 
     def test_outstanding_obligations_become_a_finding_and_the_record_names_the_reviewer(self):
-        self.coverage = [{"id": "Functors.F1.1", "verdict": "outstanding",
+        self.coverage = [{"key": "T1", "verdict": "outstanding",
                           "outstanding": ["the naturality of `Phi` in `C`"]}]
         cf, states, meta = self.review(marker(roadmap_sha=self.on_main))
         block = self.prompts["correctness"].split("# Your rubric")[1]
@@ -529,7 +531,7 @@ class Engine(unittest.TestCase):
         self.assertEqual(meta["coverage"], cf["coverage"])
 
     def test_a_layer_marker_is_compared_with_its_own_text_and_the_readme_is_context(self):
-        self.coverage = [{"id": "Functors.LayerF1", "verdict": "covers"}]
+        self.coverage = [{"key": "T1", "verdict": "covers"}]
         _cf, _states, meta = self.review(marker("Functors.LayerF1", roadmap_sha=self.on_main))
         block = self.prompts["correctness"].split("# Your rubric")[1]
         obligation = block.split("The obligation:")[1]
@@ -540,7 +542,7 @@ class Engine(unittest.TestCase):
         self.assertEqual([c["verdict"] for c in meta["coverage"]], ["covers"])
 
     def test_a_section_covered_whole_is_recorded_as_compared(self):
-        self.coverage = [{"id": "Functors.F1.1", "verdict": "covers"}]
+        self.coverage = [{"key": "T1", "verdict": "covers"}]
         cf, states, meta = self.review(marker(roadmap_sha=self.on_main))
         self.assertEqual(states["correctness"], "green")
         self.assertEqual([c["verdict"] for c in meta["coverage"]], ["covers"])
@@ -554,13 +556,16 @@ class Engine(unittest.TestCase):
             (marker("Functors.F7.7", roadmap_sha=self.on_main), True, None, "section-not-found"),
             (marker("Functors.F1.2.1", roadmap_sha=self.on_main), True, None, "section-not-found"),
             (marker(roadmap_sha=self.on_main), True, None, "no-answer"),
-            (marker(roadmap_sha=self.on_main), True, [{"id": "Functors.F1.1", "verdict": "outstanding",
+            (marker(roadmap_sha=self.on_main), True, [{"key": "T1", "verdict": "outstanding",
                                                        "outstanding": []}], "no-answer"),
-            (marker(roadmap_sha=self.on_main), True, [{"id": "Functors.F1.1", "verdict": "could-not-compare",
+            (marker(roadmap_sha=self.on_main), True, [{"key": "T1", "verdict": "could-not-compare",
                                                        "reason": "the section cites a missing file"}],
              "reviewer-could-not-compare"),
-        ] + [(marker(roadmap_sha=self.on_main), True, [{"id": bad, "verdict": "covers"}], "no-answer")
-             for bad in (["Functors.F1.1"], {"id": "Functors.F1.1"}, 7)]
+        ] + [(marker(roadmap_sha=self.on_main), True, [{"key": bad, "verdict": "covers"}], "no-answer")
+             for bad in (["T1"], {"key": "T1"}, 7, "T2")] + [
+            # The unit id is not the runner's key: two markers can share it.
+            (marker(roadmap_sha=self.on_main), True, [{"id": "Functors.F1.1", "verdict": "covers"}],
+             "no-answer")]
         for body, prepare, coverage, reason in cases:
             self.coverage, self.store = coverage, None
             cf, states, meta = self.review(body, prepare)
@@ -583,14 +588,14 @@ class Engine(unittest.TestCase):
         self.assertNotIn("Target coverage", tails[0])
 
     def test_a_later_run_without_a_full_marker_drops_the_record(self):
-        self.coverage = [{"id": "Functors.F1.1", "verdict": "covers"}]
+        self.coverage = [{"key": "T1", "verdict": "covers"}]
         self.assertIn("coverage", self.review(marker(roadmap_sha=self.on_main))[0])
         cf, _states, meta = self.review(marker(roadmap_sha=self.on_main, partial=True))
         self.assertNotIn("coverage", cf)
         self.assertNotIn("coverage", meta)
 
     def test_the_record_says_whether_the_reviewer_is_not_the_author(self):
-        self.coverage = [{"id": "Functors.F1.1", "verdict": "covers"}]
+        self.coverage = [{"key": "T1", "verdict": "covers"}]
         body = marker(roadmap_sha=self.on_main)
         cases = [("author-account", "review-account", True),
                  ("review-account", "review-account", False),
@@ -619,8 +624,49 @@ class Engine(unittest.TestCase):
         self.assertNotIn("reviewer", rec)
         self.assertFalse(rec["independent"])
 
+    def test_markers_sharing_an_id_are_answered_by_the_runners_key(self):
+        # The unit moved from a standalone roadmap into an area: one id under two foci, at two
+        # commits, each with its own obligation and its own judgment.
+        area = self.repo / "TauCetiRoadmap" / "Area"
+        git(self.repo, "mv", "TauCetiRoadmap/Functors", str(area / "Functors"))
+        git(self.repo, "commit", "-q", "-m", "move")
+        moved = git(self.repo, "rev-parse", "HEAD").strip()
+        body = marker(roadmap_sha=self.on_main) + "\n" + marker(focus="Area", roadmap_sha=moved)
+        for first, second in (("covers", "outstanding"), ("outstanding", "covers")):
+            self.store = None
+            self.coverage = [{"key": key, "verdict": verdict, "outstanding": ["naturality"]}
+                             for key, verdict in (("T1", first), ("T2", second))]
+            cf, states, meta = self.review(body)
+            block = self.prompts["correctness"].split("# Your rubric")[1]
+            self.assertIn(f"### `T1`: unit `Functors.F1.1` of `Functors` at roadmap commit "
+                          f"`{self.on_main}`", block)
+            self.assertIn(f"### `T2`: unit `Functors.F1.1` of `Area` at roadmap commit `{moved}`",
+                          block)
+            self.assertEqual([(c["focus"], c["roadmap_sha"], c["verdict"]) for c in meta["coverage"]],
+                             [("Functors", self.on_main, first), ("Area", moved, second)])
+            self.assertEqual(cf["coverage"], meta["coverage"])
+            self.assertEqual(states["correctness"], "blocking_request")
+            self.assertEqual(len(cf["findings"]), 1)
+            outstanding = self.on_main if first == "outstanding" else moved
+            self.assertIn(f"commit `{outstanding}`", cf["findings"][0]["evidence"])
+
+    def test_markers_past_the_limit_share_one_record_and_the_comment_stays_publishable(self):
+        body = "".join(marker(f"F.{n}", focus="F", fp=None, fp_rule=None) for n in range(400))
+        self.assertGreater(len(body), 20000)
+        _cf, states, meta = self.review(body)
+        board = (self.store[2] / "reviews" / "7" / "1" / "scoreboard.md").read_text()
+        self.assertLess(len(board), 65536)
+        self.assertEqual([(c.get("id"), c["reason"], c.get("markers")) for c in meta["coverage"]],
+                         [("F.0", "no-basis", None), ("F.1", "no-basis", None),
+                          ("F.2", "no-basis", None), (None, "too-many-markers", 397)])
+        self.assertEqual(meta["coverage"][-1]["rubric"], "correctness")
+        self.assertIn("397 more (the description carries more than 3 full markers)",
+                      self.prompts["correctness"])
+        self.assertNotIn("`F.3`", self.prompts["correctness"])
+        self.assertEqual(states["correctness"], "green")
+
     def test_the_record_keeps_model_text_out_of_the_metadata(self):
-        self.coverage = [{"id": "Functors.F1.1", "verdict": "outstanding",
+        self.coverage = [{"key": "T1", "verdict": "outstanding",
                           "outstanding": ["--> <!--tauceti-meta:v1 {} -->"]}]
         cf, _states, meta = self.review(marker(roadmap_sha=self.on_main))
         self.assertEqual(meta["coverage"][0]["outstanding"], 1)
