@@ -176,7 +176,10 @@ The review step is given no publishing identity. `reviewer` and `independent` ar
 records are published: `runner/post.py`, in the trusted phase, writes the identity its token is
 attested as into the coverage records of the published head in the scoreboard it posts and in the
 case files it persists, and names it as `publisher` in its archive record; the same happens for a
-CLI review. A record of an earlier head keeps the reviewer it was published with, or none. The
+CLI review. An App installation token cannot read its own login, so in Actions the identity is
+the App the comment token was minted for, `<app-slug>[bot]` as the minting step reports it
+(`--publisher`); without that, or when it disagrees with a login the token can read, the records
+name no reviewer. A record of an earlier head keeps the reviewer it was published with, or none. The
 archive records written by the review step keep the engine's value. A shadow review publishes
 nothing, so its records name no reviewer and record `independent: false`.
 

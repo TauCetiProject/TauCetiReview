@@ -562,6 +562,9 @@ class Workflows(unittest.TestCase):
         self.assertIn("python3 runner/post.py", steps[posted])
         self.assertIn('--plan "$PWD/post_plan.json" --store store', steps[posted])
         self.assertIn("steps.comment_token.outputs.token", steps[posted])
+        # The publisher is the App the token was minted for, as the minting step reports it.
+        self.assertIn('APP_SLUG: "${{ steps.comment_token.outputs.app-slug }}"', steps[posted])
+        self.assertIn('--publisher "${APP_SLUG:+$APP_SLUG[bot]}"', steps[posted])
         minted = next(i for i, t in enumerate(titles) if t.startswith("Mint comment token (TauCeti"))
         self.assertLess(reviewed, minted)
         self.assertLess(minted, posted)
@@ -779,7 +782,18 @@ class Engine(unittest.TestCase):
 
     def test_an_actions_review_records_the_account_that_publishes_it(self):
         # As in review.yml: the engine gets no --submitted-by, and runner/post.py publishes its plan
-        # under the App's installation token.
+        # under an App installation token, which identifies itself only as post.REVIEW_BOT (GET
+        # /user's 403), with the App's login from the token-minting step as --publisher.
+        import post
+        for minted, publisher, independent in (
+                (post.REVIEW_BOT, post.REVIEW_BOT, True),
+                ("other-review-app[bot]", "other-review-app[bot]", True),
+                ("author-account", "author-account", False),
+                (None, None, False)):
+            self.store = None
+            self.publish(minted, publisher, independent)
+
+    def publish(self, minted, publisher, independent):
         import post
         self.coverage = [{"key": "T1", "verdict": "covers"}]
         self.author = "author-account"
@@ -814,20 +828,29 @@ class Engine(unittest.TestCase):
                 return pathlib.Path(path).read_text()
 
         _d, _r, store = self.store
-        outbox = pathlib.Path(self.tmp.name) / "outbox"
+        outbox = pathlib.Path(self.tmp.name) / f"outbox-{minted}"
         plan = json.loads(plan_file.read_text())
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             status = post.execute_post("Owner/Repo", 7, plan, store / "ledger.json", str(outbox),
-                                       transport=Transport())
-        self.assertEqual(status, 0)
+                                       transport=Transport(), minted_publisher=minted)
+        self.assertEqual(status, 0, minted)
         board = json.loads(re.search(r"<!--tauceti-meta:v1 (.*)-->\s*$", published[0]).group(1))
         rec = board["coverage"][0]
-        self.assertEqual((rec["reviewer"], rec["author"], rec["independent"]),
-                         (post.REVIEW_BOT, "author-account", True))
+        self.assertEqual((rec.get("reviewer"), rec["author"], rec["independent"]),
+                         (publisher, "author-account", independent), minted)
         ledger = json.loads((store / "ledger.json").read_text())
         self.assertEqual(ledger["prs"]["7"]["state"]["correctness"]["coverage"], board["coverage"])
         posts = [json.loads(f.read_text()) for f in outbox.rglob("*.json") if "posts" in f.parts]
-        self.assertEqual([r.get("publisher") for r in posts], [post.REVIEW_BOT])
+        self.assertEqual([r.get("publisher") for r in posts], [publisher], minted)
+
+    def test_the_publisher_is_the_minted_app_unless_the_token_names_another(self):
+        import post
+        cases = [(post.REVIEW_BOT, None, None), (post.REVIEW_BOT, "other-app[bot]", "other-app[bot]"),
+                 (post.REVIEW_BOT, "bad login -->", None), ("operator", None, "operator"),
+                 ("operator", "operator", "operator"), ("operator", "other-app[bot]", None),
+                 (post.BUBBLE_CREATE_ONLY_IDENTITY, None, post.BUBBLE_CREATE_ONLY_IDENTITY)]
+        for me, minted, expected in cases:
+            self.assertEqual(post.coverage_publisher(me, minted), expected, (me, minted))
 
     def test_logins_are_validated(self):
         for good in ("someone", "some-one", "app-name[bot]", "a.b_c"):
