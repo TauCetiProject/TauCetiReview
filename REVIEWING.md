@@ -128,6 +128,45 @@ Add `--post` to publish. Useful flags:
    `approve` (this anti-forgery channel is kept even though you are trusted).
 5. Prints the scoreboard + threads, and with `--post`, publishes them via `gh` as you.
 
+A PR description whose target marker (`tauceti-target:v1`) has no `"partial":true` claims the PR
+completes a roadmap section. For each such marker that records its `roadmap_sha`, preparation reads
+the roadmap's README and `Suggested.lean` at that commit, provided the commit is on the canonical
+roadmap's main, and puts them in the workspace under `target-roadmap/`. Membership is decided only
+by that main, never by the branch a staged checkout has checked out: when `--roadmap-dir` is a Git
+checkout with a remote whose URL names `--roadmap-repo`, the commit and files are read locally if
+that remote's last-fetched `main` has the commit; otherwise (no such remote, a stale or shallow
+fetch, a checkout of another branch such as a lists snapshot, or no `--roadmap-dir`) they are read
+from a commits-only clone of the canonical roadmap's default branch. A commit absent from that
+clone is `commit-not-on-main`. When the clone cannot be made, the marker is recorded with reason
+`no-roadmap-history` if a staged main was read but lacks the commit, else `roadmap-unavailable`. The
+correctness reviewer is given the unit's own text as its obligation and asked whether the PR covers
+all of it; an answer that something is outstanding becomes a finding that the marker should be
+partial. The own text is bounded as the goal generator bounds a unit (TauCetiRoadmap's
+`gen_umbrella.py` `Roadmap.units`, the text its fingerprint hashes): a heading that starts with the
+id it defines runs to the next heading of its level or a higher one, a bold label that starts with
+an id inside such a unit runs to the next heading or label of its level, and each unit owns only
+the lines no unit nested in it owns. A layer's obligation is therefore its introduction, its
+`*Needs:*` lines and its `Dependencies` subsection, never its sections or nested layers, which are
+items of their own and may be excluded from a goal. Each nested unit is replaced by a line naming
+it; the README and `Suggested.lean` stay in the workspace as context. A bold label or labelled
+paragraph (`2.2.3. Prove ...`) that is no unit of a heading is located as the generator finds it
+through a citation. A unit the generator names otherwise (an item of a numbered list, an id in a
+parenthesis, a heading that opens with a range of ids, a repeated heading named by its place) is
+not located, and its marker is recorded as `not-compared` with reason `section-not-found`. The
+correctness case file and the scoreboard's hidden metadata carry a `coverage` list with one record
+per full marker: the marker's fields, the head, run, model and publishing account (`reviewer`) of
+the review, the PR's author as the forge reports it (`author`), `independent` (true only when both
+logins are known and differ, ignoring case), and `verdict` `covers`, `outstanding` (with a count) or
+`not-compared` (with a `reason`). The reviewer answers each compared marker by a key the runner
+gives it (`T1`, `T2`, ...), since two markers can name the same id under different foci. Only the
+first three full markers are reviewed; those past them share one `too-many-markers` record giving
+their number, and a focus or id longer than 100 characters is not read as a marker, so the record
+stays small enough to publish. `independent` is recorded only; it changes no verdict. A marker
+without a recorded commit, a commit not on main, a section the runner cannot find, a roadmap whose
+main cannot be read, or a reviewer that gave no valid answer is recorded as `not-compared`; it never
+fails the review. The fingerprint is recorded as the marker states it, with `fp_checked: false`.
+Partial markers and descriptions without a marker are reviewed as before.
+
 Preparation transport or host failures stop before inference with status 83. Current fleet
 workers treat that as an uncharged backoff and retry through normal scheduling; the standalone
 command reports the error and exits. Invalid comparisons keep ordinary failure handling.

@@ -47,6 +47,17 @@ cannot edit the description and links the comment where it posted the report on 
 `roadmap-reports` collecting issue excuses the description's marker, not the claim; a report
 only pasted into a reply never reaches the roadmap's authors and excuses nothing.
 
+## Target coverage
+
+A target marker without `"partial":true` claims the PR completes its roadmap unit. Where the
+runner's target-coverage block gives such a unit's obligation, compare what the PR lands, with what
+`main` already has, against everything that obligation requires, and answer in the `coverage` list
+that block specifies. The obligation is the unit's own text, without the sections and layers nested
+in it, which are items of their own; the roadmap files the block names are context, never further
+obligations. Something left outstanding means the marker should be partial; the runner
+turns that answer into the finding. Where the block says a marker could not be compared, do not
+judge its coverage.
+
 ## Missing prerequisites
 
 If the PR needs something that does not exist and fakes it (assumes it, bundles it as a
@@ -55,7 +66,7 @@ first, as its own work.
 
 ## Verdict
 
-- `block` on any such fault, except the roadmap report above. When blocking on uncertainty, name
+- `block` on any such fault, except the roadmap report and target coverage above. When blocking on uncertainty, name
   the specific statement, the suspected mismatch, and the test or source that failed to resolve
   it.
 - `approve` only once you have tried to break every new statement and definition and failed.
