@@ -157,6 +157,9 @@ jobs:
           gh pr view "$PR" --repo ${{ github.repository }} --json title,body \
             --jq '"# " + .title + "\n\n" + (.body // "")' > pr_desc.txt
           echo "pr_desc bytes: $(wc -c < pr_desc.txt)"
+          # The author's login, for the target-coverage record; preparation validates it.
+          gh pr view "$PR" --repo ${{ github.repository }} --json author -q .author.login \
+            > pr_author.txt || : > pr_author.txt
           # The quality-pass reports posted in the PR's comments (untrusted, like the body),
           # beside pr_desc.txt where the engine looks for them; only the quality-pass rubric reads them.
           # Only quality-pass reads them, so a failed fetch must not stop the other rubrics: warn,
@@ -254,6 +257,17 @@ jobs:
           cp pr_desc.txt "$REVROOT/pr_desc.txt"
           echo "REVROOT=$REVROOT" >> "$GITHUB_ENV"
 
+      - name: Prepare target sections (roadmap at each full marker's commit; public, no token)
+        # Writes target_sections.json beside pr_desc.txt and the section files into the workspace.
+        # Best-effort: whatever is not written, the engine records as not compared.
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          ROADMAP_REPO: ${{ env.TAUCETI_ROADMAP_REPO || 'TauCetiProject/TauCetiRoadmap' }}
+        run: |
+          python3 runner/target_coverage.py --pr-desc-file pr_desc.txt --workspace "$REVROOT" \
+            --roadmap-remote "$GITHUB_SERVER_URL/$ROADMAP_REPO" --author "$(cat pr_author.txt)"
+
       - name: Stage provider keys to files (separate step; keys never enter the run-review env)
         env:
           ANTHROPIC_API_KEY: "${{ secrets.ANTHROPIC_API_KEY }}"
@@ -312,12 +326,17 @@ jobs:
       - name: Post review (scoreboard + threads)
         # Executes the runner's post plan: upsert the in-place scoreboard and the per-rubric
         # review threads, then write the comment ids back into the store ledger (committed below).
+        # The target-coverage records name the App this token was minted for (its slug, from the
+        # minting step) as their publishing account, or no publisher when it is not reported.
         if: always()
-        env: { GH_TOKEN: "${{ steps.comment_token.outputs.token }}" }
+        env:
+          GH_TOKEN: "${{ steps.comment_token.outputs.token }}"
+          APP_SLUG: "${{ steps.comment_token.outputs.app-slug }}"
         run: |
           if [ -s post_plan.json ]; then
             python3 runner/post.py --repo ${{ github.repository }} --pr "$PR" \
-              --plan "$PWD/post_plan.json" --store store --archive-dir store/outbox
+              --plan "$PWD/post_plan.json" --store store --archive-dir store/outbox \
+              --publisher "${APP_SLUG:+$APP_SLUG[bot]}"
           else
             echo "no post plan (runner did not run); nothing to post"
           fi

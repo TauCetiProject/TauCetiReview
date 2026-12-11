@@ -46,7 +46,7 @@ def source_record(source):
 
 
 def cleanup_inputs(work):
-    for name in ('code', 'mathlib', 'dependencies', 'roadmap', 'review', 'rubric-source'):
+    for name in ('code', 'mathlib', 'dependencies', 'roadmap', 'target-roadmap', 'review', 'rubric-source'):
         shutil.rmtree(pathlib.Path(work) / name, ignore_errors=True)
 
 

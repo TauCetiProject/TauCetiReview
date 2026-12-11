@@ -40,16 +40,16 @@ import time
 import urllib.parse
 import uuid
 
-from tauceti_tools.forge import ForgeError, RepositoryRef
+from tauceti_tools.forge import GITHUB, ForgeError, RepositoryRef
 from tauceti_tools.review_source import GitHubReviewSource, source_for
 
 try:
     from . import pr_diff as repository_diff
-    from . import quality_pass_comments, source_cache, source_tree, publication
+    from . import quality_pass_comments, source_cache, source_tree, publication, target_coverage
     from .admission_policy import comment_id, with_phased_rubrics
 except ImportError:
     import pr_diff as repository_diff
-    import quality_pass_comments, source_cache, source_tree, publication
+    import quality_pass_comments, source_cache, source_tree, publication, target_coverage
     from admission_policy import comment_id, with_phased_rubrics
 
 # review.py's abort status when the provider itself is unusable. Duplicated rather than imported:
@@ -252,6 +252,71 @@ def write_quality_pass_comments(repo, pr, pr_desc_file):
     quality_pass_comments.write(quality_pass_comments.beside(pr_desc_file), edited, found)
     if found:
         print(f"quality-pass: {len(found)} report(s) found in the PR's comments", file=sys.stderr)
+
+
+def roadmap_git(directory):
+    """git in a roadmap clone, through the preparation transport; stdout as text."""
+    return lambda *args: run(["git", "-C", str(directory), *args], quiet=True, preparation=True).stdout
+
+
+def staged_main(staged, repo):
+    """The ref of the canonical roadmap's main in a staged roadmap checkout: `main` of a remote
+    every URL of which names `repo` on GitHub (`RepositoryRef.matches_remote`), as last fetched;
+    None when the checkout has none."""
+    git = roadmap_git(staged)
+    try:
+        canonical = RepositoryRef(GITHUB, repo)
+        names = git("remote").split()
+    except (ValueError, RuntimeError, OSError):
+        return None
+    for name in names:
+        try:
+            # get-url applies `insteadOf`, so this is the URL a fetch used. An SSH host alias can
+            # name any server, so it does not identify the canonical repository.
+            urls = git("remote", "get-url", "--all", name).splitlines()
+        except (RuntimeError, OSError):
+            continue
+        if not urls or not all(canonical.matches_remote(url) for url in urls):
+            continue
+        ref = f"refs/remotes/{name}/main"
+        try:
+            git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+            return ref
+        except (RuntimeError, OSError):
+            continue
+    return None
+
+
+def roadmap_mains(a, tmp):
+    """Where target_coverage.prepare reads the roadmap's main, best first: the main a staged Git
+    checkout last fetched from the canonical roadmap, then a commits-only clone of the canonical
+    roadmap's default branch, cloned only when a marker's commit is not in the former."""
+    staged = pathlib.Path(a.roadmap_dir).resolve() if a.roadmap_dir else None
+    ref = staged_main(staged, a.roadmap_repo) if staged and (staged / ".git").exists() else None
+    if ref:
+        yield roadmap_git(staged), ref, False
+    clone = pathlib.Path(tmp) / "roadmap"
+    try:
+        run(["git", "clone", "-q", "--filter=tree:0", "--no-checkout", "--single-branch",
+             f"https://github.com/{a.roadmap_repo}", str(clone)], preparation=True)
+    except (RuntimeError, OSError) as error:
+        print(f"target coverage: roadmap history unavailable ({type(error).__name__})",
+              file=sys.stderr)
+    yield roadmap_git(clone), "HEAD", True
+
+
+def prepare_target_sections(body, a, work, author=None):
+    """For a description with a full target marker, write each marker's roadmap files at its commit
+    into the workspace and their index beside the PR description (runner/target_coverage.py). A
+    commit counts as on the roadmap's main only by the canonical roadmap's main (`roadmap_mains`),
+    never by what a staged checkout has at HEAD. Nothing here fails the review: what cannot be read
+    is recorded as not compared, with the reason."""
+    if not target_coverage.full_markers(body):
+        return
+    with tempfile.TemporaryDirectory(prefix="tauceti-roadmap-history-") as tmp:
+        index = target_coverage.prepare(body, roadmap_mains(a, tmp), work, work, author)
+    for line in target_coverage.summary(index):
+        print(line, file=sys.stderr)
 
 
 def ci_build_status(meta, head):
@@ -1323,7 +1388,7 @@ def _main(cleanup, leases, phase):
         if not a.keep and not a.workdir:
             shutil.rmtree(work, ignore_errors=True)
         return 0
-    meta = gh_json(a.repo, a.pr, "title,body")
+    meta = gh_json(a.repo, a.pr, "title,body,author")
     (work / "pr_desc.txt").write_text(
         f"# {meta.get('title','')}\n\n{meta.get('body','') or ''}\n")
     if quality_pass_applies(a):
@@ -1338,6 +1403,8 @@ def _main(cleanup, leases, phase):
             run(["git", "clone", "-q", "--depth", "1", f"https://github.com/{a.roadmap_repo}",
                  str(work / "roadmap")], preparation=True)
         shutil.rmtree(work / "roadmap" / ".git", ignore_errors=True)
+    with preparation_step("target sections"):
+        prepare_target_sections(meta.get("body") or "", a, work, (meta.get("author") or {}).get("login"))
 
     mathlib_args = []
     if not a.no_mathlib and a.mathlib_dir:   # pre-staged Mathlib source; copy into the workspace

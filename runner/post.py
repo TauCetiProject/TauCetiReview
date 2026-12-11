@@ -30,11 +30,12 @@ import argparse, collections, contextlib, datetime, hashlib, json, os, pathlib, 
 from tauceti_tools.forge import ForgeError, Incomplete
 
 try:
-    from . import archive
+    from . import archive, target_coverage
     from .ledger import atomic_write_json
     from .publication_transport import GitHubPublication, PublicationSuperseded, transport_for
 except ImportError:
     import archive
+    import target_coverage
     from ledger import atomic_write_json
     from publication_transport import GitHubPublication, PublicationSuperseded, transport_for
 
@@ -667,7 +668,7 @@ def report_writes(writes):
 
 
 def archive_outcome(archive_dir, repo, pr, plan, sb_id, scoreboard_ok, posted_threads, failures,
-                    writes=None):
+                    writes=None, publisher=None):
     """Archive only confirmed remote ids, including partial/failed publication attempts."""
     if writes is not None:
         report_writes(writes)
@@ -680,23 +681,56 @@ def archive_outcome(archive_dir, repo, pr, plan, sb_id, scoreboard_ok, posted_th
            "scoreboard_comment_id": sb_id if scoreboard_ok else None,
            "scoreboard_body_sha256": hashlib.sha256(sb_body.encode()).hexdigest(),
            "threads": posted_threads or None, "failures": failures or None,
-           "writes": {k: v for k, v in sorted((writes or {}).items()) if v} or None}
+           "writes": {k: v for k, v in sorted((writes or {}).items()) if v} or None,
+           "publisher": target_coverage.login(publisher)}
     try:
         archive.archive_post(archive_dir, {k: v for k, v in rec.items() if v is not None})
     except Exception as e:
         print(f"WARNING: post archive write failed: {e}", file=sys.stderr)
 
 
-def execute_post(repo, pr, plan, ledger_path, archive_dir="", transport=None, expected_publisher=None):
+def coverage_publisher(me, minted=None):
+    """The account the target-coverage records and the post archive name as the publisher. `me` is
+    the transport's identity. For an installation token that is REVIEW_BOT, inferred from GET
+    /user's 403, which cannot tell one App from another; it stands only as `minted`, the login of
+    the App that the trusted token-minting step reports (`<app-slug>[bot]`). None, leaving the
+    publisher unverified, when no identity is established or the two disagree."""
+    minted = target_coverage.login(minted)
+    if me == REVIEW_BOT:
+        return minted
+    return me if minted in (None, me) else None
+
+
+def finalize_coverage(plan, pr_state, me):
+    """Name this phase's attested identity as the publishing account of the target-coverage
+    records, in the scoreboard about to be published and in the case files persisted with it. The
+    review step that wrote them holds no token and is not told who will publish."""
+    head = plan.get("head_sha", "")
+    path = pathlib.Path(plan["scoreboard_body"])
+    body = path.read_text()
+    final = target_coverage.finalize_scoreboard(body, me, head)
+    if final != body:
+        path.write_text(final)
+    for cf in pr_state.get("state", {}).values():
+        if isinstance(cf, dict) and cf.get("coverage"):
+            cf["coverage"] = target_coverage.finalize(cf["coverage"], me, head)
+
+
+def execute_post(repo, pr, plan, ledger_path, archive_dir="", transport=None, expected_publisher=None,
+                 minted_publisher=None):
     if plan.get("review_changed") is False:
         return 0
     transport = transport or transport_for(repo, int(pr), plan.get("head_sha", ""), plan, sys.modules[__name__])
     with getattr(transport, 'publication_scope', contextlib.nullcontext)():
-        return _execute_post(repo, pr, plan, ledger_path, archive_dir, transport, expected_publisher)
+        return _execute_post(repo, pr, plan, ledger_path, archive_dir, transport, expected_publisher,
+                             minted_publisher)
 
 
-def _execute_post(repo, pr, plan, ledger_path, archive_dir="", transport=None, expected_publisher=None):
-    """Execute one trusted plan. Return a process-style status code (0 success, 1 incomplete)."""
+def _execute_post(repo, pr, plan, ledger_path, archive_dir="", transport=None, expected_publisher=None,
+                  minted_publisher=None):
+    """Execute one trusted plan. Return a process-style status code (0 success, 1 incomplete).
+    `minted_publisher` is the login of the App the token was minted for, when the caller knows it
+    (`coverage_publisher`)."""
     if plan.get("review_changed") is False:
         return 0
     head = plan.get("head_sha", "")
@@ -723,6 +757,8 @@ def _execute_post(repo, pr, plan, ledger_path, archive_dir="", transport=None, e
         return 86
     if getattr(transport, 'publication_superseded', lambda body: False)(plan["scoreboard_body"]):
         return 87  # Before discovery or edits of another run's required roots.
+    publisher = coverage_publisher(me, minted_publisher)
+    finalize_coverage(plan, pr_state, publisher)
 
     # Phase 1: every genuine blocker root is required. Remote discovery is itself required because
     # it proves ownership before PATCH and makes a POST-crash retry idempotent.
@@ -761,7 +797,7 @@ def _execute_post(repo, pr, plan, ledger_path, archive_dir="", transport=None, e
 
     required_failed = any(t["rubric"] not in posted_threads for t in required)
     if required_failed:
-        archive_outcome(archive_dir, repo, pr, plan, None, False, posted_threads, failures, writes)
+        archive_outcome(archive_dir, repo, pr, plan, None, False, posted_threads, failures, writes, publisher)
         print(f"post.py: withheld scoreboard; {len(required)} required thread(s), "
               f"{len(failures)} failure(s); confirmed ids saved.")
         return 1
@@ -781,7 +817,7 @@ def _execute_post(repo, pr, plan, ledger_path, archive_dir="", transport=None, e
         return 87
     atomic_write_json(ledger_path, ledger)
     if not scoreboard_ok:
-        archive_outcome(archive_dir, repo, pr, plan, sb_id, False, posted_threads, failures, writes)
+        archive_outcome(archive_dir, repo, pr, plan, sb_id, False, posted_threads, failures, writes, publisher)
         print(f"post.py: scoreboard failed after {len(required)} required thread(s); "
               f"{len(failures)} failure(s); publication remains pending.")
         return 1
@@ -870,7 +906,7 @@ def _execute_post(repo, pr, plan, ledger_path, archive_dir="", transport=None, e
             thread.pop("superseded", None)
 
     atomic_write_json(ledger_path, ledger)
-    archive_outcome(archive_dir, repo, pr, plan, sb_id, True, posted_threads, failures, writes)
+    archive_outcome(archive_dir, repo, pr, plan, sb_id, True, posted_threads, failures, writes, publisher)
     print(f"post.py: scoreboard id={pr_state.get('scoreboard_comment_id')}; "
           f"{len(actions)} thread action(s); {len(failures)} failure(s); ledger updated.")
     return 0
@@ -885,6 +921,9 @@ def main():
     ap.add_argument("--archive-dir", default="",
                     help="outbox directory: record which comment ids actually landed "
                          "(records/posts/) for the durable archive")
+    ap.add_argument("--publisher", default="",
+                    help="login of the App the token was minted for (`<app-slug>[bot]`), as the "
+                         "token-minting step reports it; names the coverage records' publisher")
     a = ap.parse_args()
     if not (os.environ.get("GH_TOKEN") or os.environ.get("TAUCETI_SOURCE_BINDING")):
         print("post.py: GH_TOKEN not set", file=sys.stderr)
@@ -892,7 +931,7 @@ def main():
     plan = json.loads(pathlib.Path(a.plan).read_text())
     try:
         status = execute_post(a.repo, a.pr, plan, pathlib.Path(a.store) / "ledger.json",
-                              a.archive_dir)
+                              a.archive_dir, minted_publisher=a.publisher or None)
     except (ForgeError, OSError, subprocess.TimeoutExpired) as error:
         print(f'post.py: plan retained at {a.plan}; source unavailable ({type(error).__name__})', file=sys.stderr)
         status = 85
