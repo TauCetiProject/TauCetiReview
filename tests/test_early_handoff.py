@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'runner'))
+os.environ.setdefault('TAUCETI_SCOREBOARD_SIGNERS', 'reviewer')
 cli = importlib.import_module('runner.cli' if os.environ.get('TEST_INSTALLED_CLI') else 'cli')
 import handoff
 from casefile import carry_forward
@@ -132,7 +133,8 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(self.probe(value=b), 'unchanged')
         self.assertTrue(handoff.can_reuse_completed_review(b, HEAD, handoff.DEFAULT_RUBRICS, {}, {}))
         import merge_from_scoreboard
-        comment = {'body': '<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 ' + json.dumps(b) + '-->'}
+        comment = {'body': '<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 ' + json.dumps(b) + '-->',
+                   'author': 'reviewer'}
         selected = merge_from_scoreboard.latest_current_scoreboard([comment], HEAD)
         self.assertEqual(selected[1]['states'], b['states'])
 
@@ -146,7 +148,7 @@ class CLITests(unittest.TestCase):
                 (store / 'ledger.json').write_text(ledger_text)
             value = board() if value is None else value
             meta = '<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 ' + json.dumps(value) + '-->'
-            facts = [{'id': 7, 'body': meta}]
+            facts = [{'id': 7, 'body': meta, 'user': {'login': 'reviewer'}}]
             events = []
             selected = ROOT
             if old_engine:
