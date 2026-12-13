@@ -185,7 +185,7 @@ def test_handoff():
         os.environ.pop('TAUCETI_SCOREBOARD_SIGNERS', None)
         with patch.object(cli.scoreboard_signers, 'resolve', return_value=frozenset({'reviewer'})) as listed:
             assert cli.prior_board_signers('TauCetiProject/TauCeti') == {'reviewer'}
-        listed.assert_called_once_with('@TauCetiProject/reviewers')
+        listed.assert_called_once_with(cli.scoreboard_signers.DEFAULT)
         with patch.object(cli.scoreboard_signers, 'resolve', side_effect=RuntimeError('no team')), \
                 contextlib.redirect_stderr(io.StringIO()) as said:
             assert cli.prior_board_signers('TauCetiProject/TauCeti') is None
@@ -194,7 +194,7 @@ def test_handoff():
         with patch.object(cli, 'review_source', return_value=native), \
                 patch.object(cli.scoreboard_signers, 'resolve_forgejo', return_value=frozenset({'r'})) as forgejo:
             assert cli.prior_board_signers('TauCetiProject/TauCeti') == {'r'}
-        forgejo.assert_called_once_with(native.api, '@TauCetiProject/reviewers')
+        forgejo.assert_called_once_with(native.api, cli.scoreboard_signers.DEFAULT)
     print('PASS: completed handoffs spend/write nothing; contests retain unaffected decisions and original findings; repairs and blind work continue')
 
 

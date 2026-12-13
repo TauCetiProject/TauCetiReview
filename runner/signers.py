@@ -2,10 +2,10 @@
 
 TAUCETI_SCOREBOARD_SIGNERS is `@org/team-slug`, naming an organization team whose members are the
 signers; a comma-separated list of logins; or `*`, which counts every account's board. Unset or
-empty, Tau Ceti uses `@TauCetiProject/reviewers` and any other project `*`. On GitHub the review
-Apps (APP_SIGNERS) sign under every setting: an App cannot be a team member. A failed or empty
-listing raises rather than returning a smaller set, because the gate reads "no signed scoreboard"
-as unsafe and withdraws queued approvals.
+empty, Tau Ceti uses DEFAULT (`@TauCetiProject/reviewers` from a set instant) and any other
+project `*`. On GitHub the review Apps (APP_SIGNERS) sign under every setting: an App cannot be a
+team member. A failed or empty listing raises rather than returning a smaller set, because the gate
+reads "no signed scoreboard" as unsafe and withdraws queued approvals.
 
 A team or a login list may end in ` since <instant>`, an ISO-8601 timestamp with its offset, as in
 `@org/team since 2026-12-15T00:00:00Z`: the rule begins then, and a board last edited before that
@@ -30,7 +30,8 @@ except ImportError:  # the engine's flat sibling imports, with runner/ on sys.pa
     import api_budget
     from admission_policy import ANYONE, APP_SIGNERS, SINCE, instant
 
-DEFAULT = "@TauCetiProject/reviewers"
+# Tau Ceti's rule began at this instant: the boards that stood then keep the PRs they approved.
+DEFAULT = "@TauCetiProject/reviewers since 2026-12-15T17:00:00Z"
 TEAM_RE = re.compile(r"@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)")
 LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[bot\])?")
 SINCE_RE = re.compile(r"(.*\S)\s+since\s+(\S+)")

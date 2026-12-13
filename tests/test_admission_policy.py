@@ -354,6 +354,7 @@ class SignerTests(unittest.TestCase):
                     self.assertIs(signers.names_team(repository), team)
 
     def test_the_cli_takes_its_default_signers_from_the_repository_it_judges(self):
+        signers = self.signers_module()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "gh").write_text("#!/bin/sh\necho \"asked $*\" >&2\nexit 1\n")
@@ -374,7 +375,8 @@ class SignerTests(unittest.TestCase):
                          "--comments-file", "comments.json", "--paths-file", "paths.z",
                          "--rubrics", "correctness", "--ci-build", "SUCCESS", "--scope", "SUCCESS"],
                         cwd=root, env=env, capture_output=True, text=True)
-                    if lists:
+                    # Tau Ceti's default lists its team only once its `since` instant has passed.
+                    if lists and not signers.pending(signers.DEFAULT):
                         self.assertNotEqual(result.returncode, 0, result.stdout)
                         self.assertIn("orgs/TauCetiProject/teams/reviewers/members", result.stderr)
                     else:
