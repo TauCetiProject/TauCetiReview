@@ -28,11 +28,14 @@ rubric last started), with the pinned Claude Code release, and when more than on
 runs. See [`rubrics/README.md`](rubrics/README.md) for the list and
 which angles can block.
 
-## Reviewing it yourself
+## Reviewing as a member of the reviewers team
 
 Tau Ceti has a metered-API CI review workflow, but production review generation is currently
-disabled there to conserve that budget. Reviews instead come from the trusted operator-run worker
-and from ad hoc command-line runs. A trusted contributor can run the same engine on their **own
+disabled there to conserve that budget. Reviews instead come from the operator-run workers and from
+command-line runs by members of `@TauCetiProject/reviewers`. Only a scoreboard posted by a member of
+that team, or by one of the two review Apps, counts toward merging; anyone else's is ignored (see
+[SECURITY.md](SECURITY.md)). Membership is by invitation from the maintainers, so a contributor
+outside the team should not post reviews. A member runs the same engine on their **own
 Claude / Codex / Kiro subscription** with the `tauceti-review` CLI — no API bill. See
 [REVIEWING.md](REVIEWING.md):
 
@@ -42,8 +45,10 @@ uvx --from git+https://github.com/TauCetiProject/TauCetiReview tauceti-review 42
   --reviewer kiro --kiro-model gpt-5.6-sol
 ```
 
-With `--post`, the scoreboard comment is the live review verdict: Tau Ceti's auto-merge workflows
-read the newest marked comment and require it to name the current head. Uploading the detailed run
+With `--post`, a member's scoreboard comment is the live review verdict: the merge gate reads the
+newest marked comment posted by a signer and requires it to name the current head. Without `--post`
+the run prints its findings and posts nothing; anyone may use that as private feedback on their own
+PR, and it has no effect on merging. Uploading the detailed run
 records to TauCetiData is separate archival for analytics and provenance; it does not determine
 whether a posted review counts.
 

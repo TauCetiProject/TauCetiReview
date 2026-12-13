@@ -42,8 +42,9 @@ def test_reviewer_env_agy_copies_minimal_login_state():
     with tempfile.TemporaryDirectory() as real_home, tempfile.TemporaryDirectory() as base_dir:
         src = pathlib.Path(real_home) / ".gemini" / "antigravity-cli"
         src.mkdir(parents=True)
+        (src / "antigravity-oauth-token").write_text('{"token":{"access_token":"x"}}')
         (src / "installation_id").write_text("inst-123")
-        (src / "jetski_state.pbtxt").write_text("oauth_state")
+        (src / "jetski_state.pbtxt").write_text("post_onboarding {}")
         (src / "jetbox_summaries_proto.pb").write_bytes(b"proto-bytes")
         (src / "conversations").mkdir()
         (src / "conversations" / "secret.json").write_text("do-not-copy")
@@ -63,8 +64,10 @@ def test_reviewer_env_agy_copies_minimal_login_state():
             try:
                 copied_dir = pathlib.Path(rev_env["HOME"]) / ".gemini" / "antigravity-cli"
                 assert copied_dir.exists()
+                assert (copied_dir / "antigravity-oauth-token").is_file()
+                assert (copied_dir / "antigravity-oauth-token").stat().st_mode & 0o777 == 0o600
                 assert (copied_dir / "installation_id").read_text() == "inst-123"
-                assert (copied_dir / "jetski_state.pbtxt").read_text() == "oauth_state"
+                assert (copied_dir / "jetski_state.pbtxt").read_text() == "post_onboarding {}"
                 assert not (copied_dir / "jetbox_summaries_proto.pb").exists()
                 assert (copied_dir / "jetski_state.pbtxt").stat().st_mode & 0o777 == 0o600
                 assert rev_env.get("TAUCETI_AGY_DISABLE_INNER_SANDBOX") == "1"
@@ -110,6 +113,34 @@ def test_reviewer_env_agy_fails_closed_when_login_file_absent():
             else:
                 raise AssertionError("expected ValueError when no file-based agy login is present")
             assert list(pathlib.Path(base_dir).iterdir()) == []
+
+
+def test_reviewer_env_agy_rejects_jetski_state_without_oauth_token():
+    with tempfile.TemporaryDirectory() as real_home, tempfile.TemporaryDirectory() as base_dir:
+        src = pathlib.Path(real_home) / ".gemini" / "antigravity-cli"
+        src.mkdir(parents=True)
+        (src / "installation_id").write_text("inst-123")
+        (src / "jetski_state.pbtxt").write_text("post_onboarding {}")
+        for plat, expect_keychain_hint in (("darwin", True), ("linux", False)):
+            with patch.dict(
+                os.environ,
+                {"PATH": os.environ.get("PATH", ""), "TAUCETI_AGY_HOME": real_home},
+                clear=True,
+            ), patch.object(reviewers, "REV_HOME_BASE", base_dir), patch.object(
+                reviewers.sys, "platform", plat
+            ):
+                try:
+                    reviewers.reviewer_env("agy", {}, subscription=True)
+                except ValueError as e:
+                    msg = str(e)
+                    assert "no file-based Antigravity login found" in msg
+                    assert "antigravity-oauth-token" in msg
+                    assert ("Keychain" in msg) is expect_keychain_hint
+                else:
+                    raise AssertionError(
+                        f"expected ValueError on {plat} when only jetski_state.pbtxt is present"
+                    )
+                assert list(pathlib.Path(base_dir).iterdir()) == []
 
 
 def test_reviewer_env_agy_forwards_loopback_oauth_proxy_only_in_container():
