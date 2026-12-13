@@ -13,6 +13,7 @@ import time
 import types
 from unittest.mock import patch
 
+os.environ.setdefault('TAUCETI_SCOREBOARD_SIGNERS', 'reviewer')  # no team listing over the network
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / 'runner'))
 import cli
 import pr_diff

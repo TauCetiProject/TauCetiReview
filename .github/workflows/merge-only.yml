@@ -132,23 +132,38 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -euo pipefail
-          # The merge gate's verdict source is the PR's review COMMENTS: every reviewer (the worker,
-          # or anyone running tauceti-review with no repo write) posts one carrying a tauceti-meta:v1
-          # block with head_sha + a full per-rubric `states` map. No access bar: a contributor's review
-          # counts via their posted comment. The hard boundary a forged scoreboard cannot bypass remains
-          # the build + scope + bump-guard checks below.
-          # Fetch ALL comments: an external reviewer can't edit the worker's scoreboard comment, so
-          # they post their OWN — which on a busy PR could be past page 1. The newest completed
-          # current-head scoreboard could therefore be past page 1.
+          # The merge gate's verdict source is the PR's review COMMENTS: each reviewer posts one
+          # carrying a tauceti-meta:v1 block with head_sha + a full per-rubric `states` map. Only a
+          # signer's board counts (runner/signers.py), so the author login is part of each row.
+          # Fetch ALL comments: each signer posts their OWN board, which on a busy PR could be past
+          # page 1.
           # `--paginate` with a non-array --jq
           # emits one JSON object per line (JSONL), concatenated across pages (a bare --paginate would
           # concatenate per-page arrays into invalid JSON; --slurp can't combine with --jq).
           gh api --paginate "repos/${{ github.repository }}/issues/$PR/comments" \
-            --jq '.[] | {body, updated_at, created_at}' > comments.json
+            --jq '.[] | {body, updated_at, created_at, author: .user.login}' > comments.json
           echo "fetched $(wc -l < comments.json) comment(s) for #$PR"
 
+      - name: Does the signer setting name a team?
+        id: signers
+        run: python3 runner/signers.py "${{ github.repository }}" >> "$GITHUB_OUTPUT"
+
+      # A login list or `*` needs no listing, and an App without the permission could not mint this.
+      - name: Mint signer-listing token (organization Members read)
+        id: signers_token
+        if: steps.signers.outputs.team == 'true'
+        uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2.2.1; v1 ignores permission-* inputs
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ env.TAUCETI_CONTENT_NAME || 'TauCeti' }}
+          permission-members: read
+
       - name: Compute queue decision from the review comments (no dispatch, no spend)
-        env: { GH_TOKEN: "${{ github.token }}" }
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAUCETI_SIGNERS_TOKEN: ${{ steps.signers_token.outputs.token }}
         run: |
           set -euo pipefail
           # Review-safe iff the newest completed current-head scoreboard has every required rubric

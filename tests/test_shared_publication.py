@@ -289,7 +289,8 @@ class SharedPublication(unittest.TestCase):
             # A same-second tie still selects the new board (the larger comment id).
             new['updated_at'] = legacy['updated_at']
             for rows in (boards, boards[::-1]):
-                comment, _ = admission_policy.latest_current_scoreboard(rows, HEAD)
+                comment, _ = admission_policy.latest_current_scoreboard(
+                    rows, HEAD, {admission_policy.comment_author(row) for row in rows})
                 assert comment['id'] == new['id']
                 assert survey_facts.scoreboard(rows)['round'] == 2
             # The next round edits the new board in place and still leaves the legacy one alone.
