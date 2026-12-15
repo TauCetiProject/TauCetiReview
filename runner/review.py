@@ -950,7 +950,14 @@ def main():
             # --rubrics-sha is on GitHub (set by runner/cli.py). None (omitted) when unchecked.
             "rubrics_drift": {"1": True, "0": False}.get(os.environ.get("TAUCETI_RUBRICS_DRIFT", "")),
             "rubrics_published": {"1": True, "0": False}.get(
-                os.environ.get("TAUCETI_RUBRICS_PUBLISHED", ""))}
+                os.environ.get("TAUCETI_RUBRICS_PUBLISHED", "")),
+            # The exact-head CI record the driving CLI verified before spending review quota
+            # (runner/cli.py --post). Absent for dry runs and older/pinned CLIs, so a missing
+            # field means "not checked here", never "green".
+            "ci_build": os.environ.get("TAUCETI_CI_BUILD") or None,
+            "ci_completed_at": os.environ.get("TAUCETI_CI_COMPLETED_AT") or None,
+            "ci_verified_at": os.environ.get("TAUCETI_CI_VERIFIED_AT") or None,
+            "ci_identity": os.environ.get("TAUCETI_CI_IDENTITY") or None}
     pr_state = ledger["prs"].setdefault(str(a.pr), {})
     pr_state.setdefault("rounds", [])
     pr_state.setdefault("state", {})            # per-rubric case files (= scoreboard/staleness)
