@@ -27,7 +27,7 @@ before reading any PR; neither admits nor withdraws on a guess.
 
 A project sets `signers` under `[review]` in its `tauceti.toml`, which reaches both
 workflows as `TAUCETI_SCOREBOARD_SIGNERS` with the rest of the project configuration.
-Unset or empty, Tau Ceti uses `@TauCetiProject/reviewers since 2026-12-15T17:00:00Z`
+Unset or empty, Tau Ceti uses `@TauCetiProject/reviewers since 2026-12-17T17:00:00Z`
 (the `since` clause is described below) and every other project counts every account's
 board. Set it to `@org/team`, to a comma-separated login list (no team to list, so no
 Members permission), or to `*` to count every board explicitly. The two review Apps
