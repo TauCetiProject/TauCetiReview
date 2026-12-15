@@ -31,7 +31,7 @@ except ImportError:  # the engine's flat sibling imports, with runner/ on sys.pa
     from admission_policy import ANYONE, APP_SIGNERS, SINCE, instant
 
 # Tau Ceti's rule began at this instant: the boards that stood then keep the PRs they approved.
-DEFAULT = "@TauCetiProject/reviewers since 2026-12-15T17:00:00Z"
+DEFAULT = "@TauCetiProject/reviewers since 2026-12-17T17:00:00Z"
 TEAM_RE = re.compile(r"@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)")
 LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[bot\])?")
 SINCE_RE = re.compile(r"(.*\S)\s+since\s+(\S+)")

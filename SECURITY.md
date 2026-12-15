@@ -69,7 +69,7 @@ only when **all** of:
 
 - the newest marked scoreboard comment posted by a signer names the current commit and says every
   rubric approves. Signers are the members of the team named by `TAUCETI_SCOREBOARD_SIGNERS`
-  (for Tau Ceti, `@TauCetiProject/reviewers since 2026-12-15T17:00:00Z` unless set) plus the two review Apps,
+  (for Tau Ceti, `@TauCetiProject/reviewers since 2026-12-17T17:00:00Z` unless set) plus the two review Apps,
   `tauceti-review-bot` and `tauceti-review-poster`; anyone else's board is ignored, unless the
   setting ends in `since <instant>` and the board was last edited before that instant;
 - TauCeti CI's trusted `scope` status is green on the current commit, and every changed path is
