@@ -22,11 +22,23 @@ CTX = "This is PR #1.\n## Diff\n```diff\n+theorem foo : True := trivial\n```"
 #   silent-first  never answers the first turn until the second arrives
 #   exit-first    answers the first turn and exits without reading more
 #   hang          answers nothing
+#   eof-first     prints nothing until its stdin closes, then answers every turn
+#   no-read       never reads its stdin
+#   bad-bytes     starts with an undecodable byte and more than a pipe buffer of output
 FAKE = r'''
-import json, os, select, sys
+import json, os, select, sys, time
 mode = sys.argv[1]
 def emit(event):
     sys.stdout.write(json.dumps(event) + "\n"); sys.stdout.flush()
+if mode == "eof-first":
+    lines = sys.stdin.readlines()
+    for n, line in enumerate(lines, 1):
+        emit({"type": "result", "result": json.dumps({"turn": n, "queued": False})})
+    sys.exit(0)
+if mode == "no-read":
+    time.sleep(60); sys.exit(0)
+if mode == "bad-bytes":
+    sys.stdout.flush(); sys.stdout.buffer.write(b"\xff\n" + b"x" * 200000 + b"\n"); sys.stdout.buffer.flush()
 emit({"type": "system", "subtype": "init"})
 if mode == "hang":
     sys.stdin.readline(); select.select([], [], [], 60); sys.exit(0)
@@ -105,6 +117,33 @@ def test_the_overall_timeout_kills_the_session():
     else:
         raise AssertionError("a hung session must time out")
     assert time.monotonic() - start < 20
+
+
+def test_a_session_silent_until_its_stdin_closes_still_gets_the_rubric():
+    start = time.monotonic()
+    r = reviewers._sh_paced(_fake("eof-first"), None, dict(os.environ), reviewers.claude_input(_prompt()),
+                            start_wait_s=0.5)
+    assert time.monotonic() - start < 20
+    assert [g["turn"] for g in _results(r.stdout)] == [1, 2] and r.returncode == 0
+
+
+def test_the_overall_timeout_holds_while_stdin_is_blocked():
+    # A CLI that never reads its stdin: the first turn's write blocks on a full pipe.
+    p = reviewers.build_prompt(RUBRICS, "naming", CTX + "\n+x\n" * 200000, "MARKER")
+    start = time.monotonic()
+    try:
+        reviewers._sh_paced(_fake("no-read"), None, dict(os.environ), reviewers.claude_input(p), timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        raise AssertionError("a blocked session must time out")
+    assert time.monotonic() - start < 10
+
+
+def test_an_undecodable_byte_does_not_stop_the_readers():
+    r = reviewers._sh_paced(_fake("bad-bytes"), None, dict(os.environ), reviewers.claude_input(_prompt()),
+                            timeout=60)
+    assert [g["turn"] for g in _results(r.stdout)] == [1, 2] and "\ufffd" in r.stdout
 
 
 def test_a_large_first_turn_is_paced_too():

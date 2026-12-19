@@ -416,8 +416,9 @@ The engine writes the rubric turn only after the acknowledgement turn's `result`
 event is on the CLI's stdout, and then closes stdin. Written together, both turns
 were queued before the first was answered, and on loaded hosts Claude Code
 sometimes ended the session after the acknowledgement. The wait is bounded: five
-minutes after the CLI's first output line, the rubric turn is sent anyway (time
-spent waiting for local admission, before the CLI starts, does not count).
+minutes after the CLI's first output line, or fifteen minutes from the start if
+there is none (longer than the Worker's ten-minute admission hold), the rubric turn
+is sent anyway.
 
 The transport relies on Claude Code answering each stdin turn as a request of its
 own, which is CLI behaviour, not a documented contract. So:

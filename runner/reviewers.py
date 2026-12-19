@@ -81,6 +81,9 @@ def sh(cmd, cwd=None, env=None, stdin_text=None, pace_turns=False):
 # before the CLI starts and prints nothing, does not count). Past it the turn is sent anyway, which
 # is what every turn got before pacing.
 _PACED_TURN_WAIT_S = 300.0
+# The same before the first output line, for a session that never prints until its stdin closes.
+# Longer than the Worker shim's admission hold (ten minutes), after which the shim exits anyway.
+_PACED_START_WAIT_S = 900.0
 
 
 def _is_result_event(line):
@@ -93,24 +96,29 @@ def _is_result_event(line):
     return isinstance(event, dict) and event.get("type") == "result"
 
 
-def _sh_paced(cmd, cwd, env, stdin_text, wait_s=None, timeout=None):
+def _sh_paced(cmd, cwd, env, stdin_text, wait_s=None, start_wait_s=None, timeout=None):
     """Run a stream-json session whose stdin is one user turn per line, sending each turn after
     the first only once the previous turn's `result` event is on stdout, then closing stdin.
 
     Written all at once, the turns are queued in the CLI before the first one is answered, and
     whether it then answers the second turn as a turn of its own is a race inside the CLI: on
     loaded hosts the session sometimes ends after the first reply. Pacing takes that race away.
-    The wait for a result is bounded by `wait_s` from the first output line; past it, or if
-    stdout ends first, the remaining turns are sent (or dropped, at end of stream) as before.
-    Same return shape as `sh`. `timeout` bounds the whole run, as subprocess.run's does."""
+    The wait for a result is bounded by `wait_s` from the first output line (`start_wait_s` from
+    the start while there is none); past it the remaining turns are sent, as before pacing. If
+    stdout ends first they are dropped. Same return shape as `sh`; `timeout` bounds the whole run
+    and raises subprocess.TimeoutExpired, as subprocess.run's does."""
     wait_s = _PACED_TURN_WAIT_S if wait_s is None else wait_s
-    deadline = None if timeout is None else time.monotonic() + timeout
+    start_wait_s = _PACED_START_WAIT_S if start_wait_s is None else start_wait_s
+    started = time.monotonic()
+    deadline = None if timeout is None else started + timeout
     # Split on newlines only: str.splitlines also splits on characters JSON leaves unescaped.
     turns = [line + "\n" for line in stdin_text.split("\n")[:-1]] + [stdin_text.rpartition("\n")[2]]
     turns = [turn for turn in turns if turn]
-    proc = subprocess.Popen(cmd, cwd=cwd, env=env, text=True, stdin=subprocess.PIPE,
+    # errors="replace": a stray undecodable byte must not stop a reader and leave the CLI blocked
+    # on a full pipe; the result events this reads are JSON, so ASCII-safe.
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, text=True, errors="replace", stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    out, err = [], []
+    out, err, failures = [], [], []
     state = {"results": 0, "first_output": None, "eof": False}
     changed = threading.Condition()
 
@@ -124,15 +132,18 @@ def _sh_paced(cmd, cwd, env, stdin_text, wait_s=None, timeout=None):
                         state["first_output"] = time.monotonic()
                     state["results"] += result
                     changed.notify_all()
+        except BaseException as e:  # noqa: BLE001 - surfaced to the caller below
+            failures.append(e)
         finally:
             with changed:
                 state["eof"] = True
                 changed.notify_all()
 
-    readers = [threading.Thread(target=read_stdout, daemon=True),
-               threading.Thread(target=lambda: err.extend(proc.stderr), daemon=True)]
-    for reader in readers:
-        reader.start()
+    def read_stderr():
+        try:
+            err.extend(proc.stderr)
+        except BaseException as e:  # noqa: BLE001 - surfaced to the caller below
+            failures.append(e)
 
     def wait_for_result(count):
         """Whether to send the next turn: True once `count` results are in or the wait ran out,
@@ -140,46 +151,53 @@ def _sh_paced(cmd, cwd, env, stdin_text, wait_s=None, timeout=None):
         with changed:
             while state["results"] < count and not state["eof"]:
                 now = time.monotonic()
-                if deadline is not None and now >= deadline:
+                limit = (started + start_wait_s if state["first_output"] is None
+                         else state["first_output"] + wait_s)
+                if now >= limit:
                     return True
-                limit = None if state["first_output"] is None else state["first_output"] + wait_s
-                if limit is not None and now >= limit:
-                    return True
-                remaining = [t - now for t in (limit, deadline) if t is not None]
-                # Before the first output there is no bound but the overall timeout; poll anyway so
-                # the first output's arrival starts the bound.
-                changed.wait(min(remaining) if remaining else None)
+                changed.wait(limit - now)
             return state["results"] >= count
 
-    try:
+    def write_turns():
         try:
             for index, turn in enumerate(turns):
                 if index and not wait_for_result(index):
                     break
                 proc.stdin.write(turn)
                 proc.stdin.flush()
-        except (BrokenPipeError, OSError):
-            pass  # The CLI exited or closed its stdin: its output says what happened.
+        except (BrokenPipeError, OSError, ValueError):
+            pass  # The CLI exited or closed its stdin (or was killed): its output says what happened.
         finally:
             try:
                 proc.stdin.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
+
+    threads = [threading.Thread(target=f, daemon=True) for f in (read_stdout, read_stderr, write_turns)]
+    for thread in threads:
+        thread.start()
+
+    def remaining():
+        return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+    try:
         try:
-            proc.wait(None if deadline is None else max(0.0, deadline - time.monotonic()))
+            proc.wait(remaining())
+            for thread in threads[:2]:
+                thread.join(remaining())
+            if any(thread.is_alive() for thread in threads[:2]):
+                raise subprocess.TimeoutExpired(cmd, timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-            for reader in readers:
-                reader.join()
             raise subprocess.TimeoutExpired(cmd, timeout, output="".join(out), stderr="".join(err))
-        for reader in readers:
-            reader.join()
     except BaseException:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
         raise
+    if failures:
+        raise failures[0]
     return subprocess.CompletedProcess(cmd, proc.returncode, "".join(out), "".join(err))
 
 
