@@ -22,6 +22,15 @@ KIRO_MODEL = "gpt-5.6-sol"
 # Antigravity (agy) is an explicit-only subscription reviewer. Pin its default exact model id.
 AGY_MODEL = "gemini-pro-orchestrator-neon"
 
+# Reasoning effort each of these reviewers is launched with. Passed on every run, so a verdict
+# does not move with a CLI release's own default and the scoreboard can name the level asked for.
+# It is a request: a CLI may apply a lower level when the model lacks this one, without saying so,
+# so it is recorded and shown as requested. Antigravity model ids carry their tier and `pi`
+# exposes none, so those reviewers have no entry.
+CLAUDE_EFFORT = "high"
+CODEX_EFFORT = "high"
+KIRO_EFFORT = "high"
+
 # OpenRouter models driven through the `pi` agent (badlogic/pi-mono): a third reviewer
 # family alongside claude/codex, selectable as --providers/--reviewer deepseek|minimax.
 # Pay-per-token, so they run only when explicitly named — never auto-drawn. Add a row here
