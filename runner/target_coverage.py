@@ -25,12 +25,18 @@ layer's introduction, the `Suggested.lean` signatures the unit names).
 
 Preparation (`prepare`, run by the CLI before inference) writes the README and `Suggested.lean`
 of each marker's roadmap at its commit into the reviewer workspace and an index of them beside the
-PR description file (`beside`), where the engine looks for it. Flat imports only.
+PR description file (`beside`), where the engine looks for it. CI, which runs the engine without
+the CLI, runs it as `python3 runner/target_coverage.py` (`main`). Flat imports only.
 """
+import argparse
 import json
+import os
 import pathlib
 import posixpath
 import re
+import subprocess
+import sys
+import tempfile
 
 RUBRIC = "correctness"
 FILENAME = "target_sections.json"
@@ -41,6 +47,7 @@ MAX_NAME = 100
 MAX_SECTION = 30000
 MAX_OUTSTANDING = 10
 MAX_ITEM = 300
+GIT_TIMEOUT = 300
 
 VERDICTS = ("covers", "outstanding", "not-compared")
 ANSWERS = ("covers", "outstanding", "could-not-compare")
@@ -603,9 +610,11 @@ def apply(verdict_obj, asked):
 def records(asked, unasked, verdict_obj, res, head, submitted_by, author=None):
     """The coverage record of a correctness run, one entry per full marker: runner-verified fields
     and closed vocabularies only, so that it is safe in hidden comment metadata. `independent` says
-    whether the publishing account is known, the PR author is known, and they differ. Markers cut
-    as `too-many-markers` share one record, with their number as `markers` and no marker fields,
-    so that the record stays bounded."""
+    whether the publishing account is known, the PR author is known, and they differ. The
+    publication phase sets both from its attested identity (`finalize`), so the engine's
+    `submitted_by` only stands for a record that is never published. Markers cut as
+    `too-many-markers` share one record, with their number as `markers` and no marker fields, so
+    that the record stays bounded."""
     got = answers(verdict_obj, asked) if verdict_obj else {}
     reviewer, author = login(submitted_by), login(author)
     who = {k: v for k, v in (("rubric", RUBRIC), ("head_sha", head), ("run_id", res.get("run_id")),
@@ -641,9 +650,101 @@ def _base(marker):
     return rec
 
 
+def finalize(coverage, publisher, head):
+    """The coverage records of the published head with `reviewer` set to the account the
+    publication phase is attested as and `independent` recomputed from it. A record of an earlier
+    head is unchanged: it keeps the account that published it, or none, since this identity says
+    nothing about who made that judgment. Unchanged when `publisher` is not a login (a forge user
+    key, or no attested identity)."""
+    publisher = login(publisher)
+    if not (publisher and isinstance(coverage, list)):
+        return coverage
+    out = []
+    for rec in coverage:
+        if isinstance(rec, dict) and rec.get("head_sha") == head:
+            author = login(rec.get("author"))
+            rec = rec | {"reviewer": publisher,
+                         "independent": bool(author and author.casefold() != publisher.casefold())}
+        out.append(rec)
+    return out
+
+
+_META_LINE = re.compile(r"<!--tauceti-meta:v1 (\{.*\})-->(\s*)$")
+
+
+def finalize_scoreboard(body, publisher, head):
+    """The scoreboard body with its metadata's coverage records finalized (`finalize`); the
+    metadata line is re-serialized as runner/render.py `meta_block` writes it."""
+    m = _META_LINE.search(body)
+    try:
+        meta = json.loads(m.group(1)) if m else None
+    except ValueError:
+        meta = None
+    if not (isinstance(meta, dict) and meta.get("kind") == "scoreboard" and meta.get("coverage")):
+        return body
+    meta["coverage"] = finalize(meta["coverage"], publisher, head)
+    line = ("<!--tauceti-meta:v1 " + json.dumps(meta, separators=(",", ":"), sort_keys=True)
+            + "-->" + m.group(2))
+    return body[:m.start()] + line
+
+
 def archive_answers(verdict_obj, asked):
     """The reviewer's coverage answers with their text, for the run's archive record."""
     got = answers(verdict_obj, asked)
     return [{"key": m["key"], "focus": m["focus"], "id": m["id"], "verdict": got[m["key"]][0],
              "outstanding": got[m["key"]][1] or None, "reason": got[m["key"]][2] or None}
             for m, _t, _f in asked if m["key"] in got]
+
+
+def summary(index):
+    """One line per prepared marker, for the log."""
+    return [f"target coverage: {e['id']} at {e['roadmap_sha'][:12]}: "
+            + (e.get("unavailable") or "section files read")
+            for e in (index or {}).get("sections", [])]
+
+
+def git_in(directory):
+    """`git -C directory`, stdout as text; any failure, including a timeout, raises RuntimeError."""
+    def run(*args):
+        try:
+            r = subprocess.run(["git", "-C", str(directory), *args], capture_output=True, text=True,
+                               timeout=GIT_TIMEOUT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"git {args[0]} timed out") from error
+        if r.returncode:
+            raise RuntimeError(r.stderr.strip()[-500:])
+        return r.stdout
+    return run
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Write the roadmap sections of a PR description's full "
+                                             "target markers for the correctness reviewer.")
+    ap.add_argument("--pr-desc-file", required=True,
+                    help="the description file the engine is given; the index is written beside it")
+    ap.add_argument("--workspace", required=True, help="the reviewer workspace (the engine's --tool-cwd)")
+    ap.add_argument("--roadmap-remote", required=True,
+                    help="clone URL of the roadmap repository, whose default branch is its main")
+    ap.add_argument("--author", default="", help="the PR author's login as the forge reports it")
+    a = ap.parse_args(argv)
+    desc = pathlib.Path(a.pr_desc_file)
+    body = description_body(desc.read_text()) if desc.is_file() else ""
+    if not full_markers(body):
+        print("target coverage: no full target marker", file=sys.stderr)
+        return 0
+    with tempfile.TemporaryDirectory(prefix="tauceti-roadmap-history-") as tmp:
+        clone = pathlib.Path(tmp) / "roadmap"
+        try:
+            git_in(tmp)("clone", "-q", "--filter=tree:0", "--no-checkout", "--single-branch",
+                        a.roadmap_remote, str(clone))
+        except (RuntimeError, OSError) as error:
+            print(f"target coverage: roadmap history unavailable ({type(error).__name__})",
+                  file=sys.stderr)
+        index = prepare(body, [(git_in(clone), "HEAD", True)], desc.parent,
+                        pathlib.Path(a.workspace).resolve(), a.author or None)
+    print("\n".join(summary(index)), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

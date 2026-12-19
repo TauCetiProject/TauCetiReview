@@ -172,6 +172,22 @@ main cannot be read, or a reviewer that gave no valid answer is recorded as `not
 fails the review. The fingerprint is recorded as the marker states it, with `fp_checked: false`.
 Partial markers and descriptions without a marker are reviewed as before.
 
+The `review` and `shadow-review` workflows run the same preparation as a step of its own before
+the review, `python3 runner/target_coverage.py`, which clones the public roadmap's default branch
+without a token, as the canonical main a marker's commit must be on, and writes into the reviewer workspace. The step is best-effort and the review runs
+whatever it does: a roadmap the step cannot read is recorded with reason `roadmap-unavailable`,
+and a step that fails or times out before writing its index leaves its markers `not-prepared`.
+The review step is given no publishing identity. `reviewer` and `independent` are set when the
+records are published: `runner/post.py`, in the trusted phase, writes the identity its token is
+attested as into the coverage records of the published head in the scoreboard it posts and in the
+case files it persists, and names it as `publisher` in its archive record; the same happens for a
+CLI review. An App installation token cannot read its own login, so in Actions the identity is
+the App the comment token was minted for, `<app-slug>[bot]` as the minting step reports it
+(`--publisher`); without that, or when it disagrees with a login the token can read, the records
+name no reviewer. A record of an earlier head keeps the reviewer it was published with, or none. The
+archive records written by the review step keep the engine's value. A shadow review publishes
+nothing, so its records name no reviewer and record `independent: false`.
+
 Preparation transport or host failures stop before inference with status 83. Current fleet
 workers treat that as an uncharged backoff and retry through normal scheduling; the standalone
 command reports the error and exits. Invalid comparisons keep ordinary failure handling.

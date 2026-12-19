@@ -84,6 +84,8 @@ jobs:
             --head-sha "$HEAD_SHA" --merge-base-sha "$MERGE_BASE" --out diff.txt
           gh pr view "$PR" --repo ${{ github.repository }} --json title,body \
             --jq '"# " + .title + "\n\n" + (.body // "")' > pr_desc.txt
+          gh pr view "$PR" --repo ${{ github.repository }} --json author -q .author.login \
+            > pr_author.txt || : > pr_author.txt
 
       - name: Checkout code at PR head (public, no credentials persisted)
         uses: actions/checkout@v4
@@ -121,6 +123,18 @@ jobs:
           mv mathlib "$REVROOT/mathlib"
           cp diff.txt pr_desc.txt "$REVROOT/"
           echo "REVROOT=$REVROOT" >> "$GITHUB_ENV"
+
+      - name: Prepare target sections (same as review.yml; public, no token)
+        # The pinned engine's own preparation, so the index matches the engine that reads it; an
+        # engine from before target coverage has none and records nothing.
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          if [ -f runner/target_coverage.py ]; then
+            python3 runner/target_coverage.py --pr-desc-file pr_desc.txt --workspace "$REVROOT" \
+              --roadmap-remote "$GITHUB_SERVER_URL/${{ github.repository }}Roadmap" \
+              --author "$(cat pr_author.txt)"
+          fi
 
       - name: Stage provider keys to files (keys never enter the run step's env)
         env:

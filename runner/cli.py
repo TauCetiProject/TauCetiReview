@@ -317,9 +317,8 @@ def prepare_target_sections(body, a, work, author=None):
         return
     with tempfile.TemporaryDirectory(prefix="tauceti-roadmap-history-") as tmp:
         index = target_coverage.prepare(body, roadmap_mains(a, tmp), work, work, author)
-    for entry in (index or {}).get("sections", []):
-        print(f"target coverage: {entry['id']} at {entry['roadmap_sha'][:12]}: "
-              + (entry.get("unavailable") or "section files read"), file=sys.stderr)
+    for line in target_coverage.summary(index):
+        print(line, file=sys.stderr)
 
 
 def ci_build_status(meta, head):

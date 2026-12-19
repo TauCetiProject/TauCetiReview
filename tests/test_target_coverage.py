@@ -452,6 +452,160 @@ class CLI(unittest.TestCase):
                          "roadmap-unavailable")
 
 
+class Standalone(unittest.TestCase):
+    """`python3 runner/target_coverage.py`, which the review workflows run before the engine."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo, self.on_main, self.off_main = roadmap_repo(self.tmp.name)
+        self.ci = pathlib.Path(self.tmp.name) / "ci"
+        self.workspace = pathlib.Path(self.tmp.name) / "revroot"
+        self.ci.mkdir(), self.workspace.mkdir()
+        self.desc = self.ci / "pr_desc.txt"
+        self.env = patch.dict(os.environ, GIT_ENV)
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def main(self, body, remote=None, author=""):
+        self.desc.write_text(f"# A title\n\n{body}\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = tc.main(["--pr-desc-file", str(self.desc), "--workspace", str(self.workspace),
+                            "--roadmap-remote", remote or self.repo.as_uri(), "--author", author])
+        self.assertEqual(code, 0)
+        return err.getvalue()
+
+    def test_sections_land_in_the_workspace_and_the_index_beside_the_description(self):
+        log = self.main(marker(roadmap_sha=self.on_main) + marker("Functors.F1.2", roadmap_sha=self.off_main),
+                        author="author-account")
+        index = json.loads(tc.beside(self.desc).read_text())
+        self.assertEqual(index["workspace"], str(self.workspace.resolve()))
+        self.assertEqual(index["pr_author"], "author-account")
+        self.assertEqual((self.workspace / index["sections"][0]["readme"]).read_text(), README)
+        self.assertEqual(index["sections"][1]["unavailable"], "commit-not-on-main")
+        self.assertIn("Functors.F1.2 at", log)
+        asked, unasked = tc.plan(self.desc)
+        self.assertEqual([m["id"] for m, _t, _f in asked], ["Functors.F1.1"])
+        self.assertEqual([(m["id"], r) for m, r in unasked], [("Functors.F1.2", "commit-not-on-main")])
+
+    def test_an_unreachable_roadmap_is_recorded_and_does_not_fail(self):
+        log = self.main(marker(roadmap_sha=self.on_main),
+                        remote=(pathlib.Path(self.tmp.name) / "missing").as_uri())
+        self.assertIn("roadmap history unavailable", log)
+        index = json.loads(tc.beside(self.desc).read_text())
+        self.assertEqual(index["sections"][0]["unavailable"], "roadmap-unavailable")
+        self.assertEqual(tc.plan(self.desc), ([], [(tc.full_markers(marker(roadmap_sha=self.on_main))[0],
+                                                     "roadmap-unavailable")]))
+
+    def test_a_git_timeout_is_a_failure_like_any_other(self):
+        def slow(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+        with patch.object(tc.subprocess, "run", slow):
+            self.main(marker(roadmap_sha=self.on_main))
+        index = json.loads(tc.beside(self.desc).read_text())
+        self.assertEqual(index["sections"][0]["unavailable"], "roadmap-unavailable")
+
+    def test_no_full_marker_reads_nothing(self):
+        with patch.object(tc.subprocess, "run", side_effect=AssertionError("no git without a marker")):
+            self.main(marker(roadmap_sha=self.on_main, partial=True))
+            self.desc.unlink()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                tc.main(["--pr-desc-file", str(self.desc), "--workspace", str(self.workspace),
+                         "--roadmap-remote", self.repo.as_uri()])
+        self.assertFalse(tc.beside(self.desc).exists())
+
+
+class Workflows(unittest.TestCase):
+    """The review workflows prepare before the engine runs, best-effort and without a token."""
+
+    def steps(self, name):
+        text = (ROOT / ".github" / "workflows" / name).read_text()
+        return re.split(r"\n      - name: ", text)
+
+    def test_the_review_workflows_prepare_target_sections(self):
+        for name in ("review.yml", "shadow-review.yml"):
+            steps = self.steps(name)
+            titles = [s.split("\n", 1)[0] for s in steps]
+            at = [i for i, s in enumerate(steps) if "runner/target_coverage.py" in s]
+            self.assertEqual(len(at), 1, name)
+            step = steps[at[0]]
+            assembled = next(i for i, t in enumerate(titles) if t.startswith("Assemble clean reviewer workspace"))
+            reviewed = next(i for i, s in enumerate(steps) if "python3 runner/review.py" in s
+                            and "--pr-desc-file pr_desc.txt" in s)
+            self.assertLess(assembled, at[0], name)
+            self.assertLess(at[0], reviewed, name)
+            self.assertIn("continue-on-error: true", step, name)
+            self.assertIn("--pr-desc-file pr_desc.txt", step, name)
+            self.assertIn('--workspace "$REVROOT"', step, name)
+            self.assertIn('--tool-cwd "$REVROOT"', steps[reviewed], name)
+            self.assertNotIn("TOKEN", step, name)
+            self.assertNotIn("secrets.", step, name)
+            self.assertTrue(any("pr_author.txt" in s for s in steps[:at[0]]), name)
+
+    def test_the_trusted_post_step_publishes_the_engines_plan_and_store(self):
+        # The engine runs without a publishing identity; runner/post.py names its own in the
+        # coverage records (`finalize_coverage`), so the post step must publish the plan the engine
+        # wrote, with the store it persists afterwards, under the late-minted token.
+        steps = self.steps("review.yml")
+        titles = [s.split("\n", 1)[0] for s in steps]
+        reviewed = next(i for i, s in enumerate(steps) if "python3 runner/review.py" in s
+                        and "--pr-desc-file pr_desc.txt" in s)
+        self.assertIn('--post-plan-file "$PWD/post_plan.json"', steps[reviewed])
+        self.assertIn("--store store", steps[reviewed])
+        self.assertNotIn("TOKEN", steps[reviewed])
+        posted = next(i for i, t in enumerate(titles) if t.startswith("Post review"))
+        self.assertLess(reviewed, posted)
+        self.assertIn("python3 runner/post.py", steps[posted])
+        self.assertIn('--plan "$PWD/post_plan.json" --store store', steps[posted])
+        self.assertIn("steps.comment_token.outputs.token", steps[posted])
+        # The publisher is the App the token was minted for, as the minting step reports it.
+        self.assertIn('APP_SLUG: "${{ steps.comment_token.outputs.app-slug }}"', steps[posted])
+        self.assertIn('--publisher "${APP_SLUG:+$APP_SLUG[bot]}"', steps[posted])
+        minted = next(i for i, t in enumerate(titles) if t.startswith("Mint comment token (TauCeti"))
+        self.assertLess(reviewed, minted)
+        self.assertLess(minted, posted)
+        persisted = next(i for i, t in enumerate(titles) if t.startswith("Persist review store"))
+        self.assertLess(posted, persisted)
+
+
+class Finalize(unittest.TestCase):
+    """The publication phase names its attested identity in the coverage records."""
+
+    def record(self, **fields):
+        return {"id": "Functors.F1.1", "head_sha": HEAD, "author": "author-account",
+                "independent": False, "verdict": "covers", **fields}
+
+    def test_the_attested_account_becomes_the_reviewer(self):
+        old = self.record(head_sha="b" * 40, reviewer="earlier-account", independent=True)
+        unattributed = self.record(head_sha="b" * 40)
+        got = tc.finalize([self.record(), self.record(author="Review-Bot[bot]"), old, unattributed],
+                          "review-bot[bot]", HEAD)
+        self.assertEqual([(r.get("reviewer"), r["independent"]) for r in got],
+                         [("review-bot[bot]", True), ("review-bot[bot]", False),
+                          ("earlier-account", True), (None, False)])
+        self.assertEqual(got[3], unattributed)
+
+    def test_an_identity_that_is_no_login_changes_nothing(self):
+        recs = [self.record()]
+        for who in (None, "", "<bubble:create-only>", "https://forge.example/users/3"):
+            self.assertEqual(tc.finalize(recs, who, HEAD), recs, who)
+
+    def test_the_scoreboard_metadata_is_rewritten_in_its_own_format(self):
+        meta = {"kind": "scoreboard", "coverage": [self.record()], "head_sha": HEAD}
+        body = ("board\n<!--tauceti-meta:v1 " + json.dumps(meta, separators=(",", ":"), sort_keys=True)
+                + "-->\n")
+        final = tc.finalize_scoreboard(body, "review-bot[bot]", HEAD)
+        self.assertTrue(final.startswith("board\n<!--tauceti-meta:v1 {"))
+        self.assertTrue(final.endswith("-->\n"))
+        got = json.loads(re.search(r"<!--tauceti-meta:v1 (.*)-->", final).group(1))
+        self.assertEqual(got["coverage"], tc.finalize(meta["coverage"], "review-bot[bot]", HEAD))
+        self.assertEqual(tc.finalize_scoreboard("no metadata\n", "review-bot[bot]", HEAD), "no metadata\n")
+
+
 class Engine(unittest.TestCase):
     """The engine asks only the correctness reviewer, folds its answer into the verdict, and
     records the comparison in the case file and the scoreboard's metadata."""
@@ -481,7 +635,11 @@ class Engine(unittest.TestCase):
     def review(self, body, prepare=True, *extra, submitted_by="review-account"):
         self.desc.write_text(f"# A title\n\n{body}\n")
         tc.beside(self.desc).unlink(missing_ok=True)
-        if prepare:
+        if prepare == "standalone":
+            with patch.dict(os.environ, GIT_ENV), contextlib.redirect_stderr(io.StringIO()):
+                tc.main(["--pr-desc-file", str(self.desc), "--workspace", str(self.desc.parent),
+                         "--roadmap-remote", self.repo.as_uri(), "--author", self.author or ""])
+        elif prepare:
             tc.prepare(body, git_callable(self.repo), self.desc.parent, self.desc.parent, self.author)
         self.prompts.clear()
         tb._install_stubs()
@@ -529,6 +687,14 @@ class Engine(unittest.TestCase):
                   "verdict": "outstanding", "outstanding": 1}
         self.assertEqual(cf["coverage"], [{k: v for k, v in record.items() if v is not None}])
         self.assertEqual(meta["coverage"], cf["coverage"])
+
+    def test_the_standalone_preparation_ci_runs_is_compared(self):
+        self.coverage = [{"key": "T1", "verdict": "covers"}]
+        self.author = "author-account"
+        cf, states, meta = self.review(marker(roadmap_sha=self.on_main), "standalone")
+        self.assertIn("Construct the functor `Phi : C ⥤ D`.", self.prompts["correctness"])
+        self.assertEqual([(c["verdict"], c["author"], c["independent"]) for c in meta["coverage"]],
+                         [("covers", "author-account", True)])
 
     def test_a_layer_marker_is_compared_with_its_own_text_and_the_readme_is_context(self):
         self.coverage = [{"key": "T1", "verdict": "covers"}]
@@ -613,6 +779,78 @@ class Engine(unittest.TestCase):
             self.assertEqual(rec["verdict"], "covers")
             self.assertEqual(cf["coverage"], meta["coverage"])
             self.assertEqual(cf["findings"], [])
+
+    def test_an_actions_review_records_the_account_that_publishes_it(self):
+        # As in review.yml: the engine gets no --submitted-by, and runner/post.py publishes its plan
+        # under an App installation token, which identifies itself only as post.REVIEW_BOT (GET
+        # /user's 403), with the App's login from the token-minting step as --publisher.
+        import post
+        for minted, publisher, independent in (
+                (post.REVIEW_BOT, post.REVIEW_BOT, True),
+                ("other-review-app[bot]", "other-review-app[bot]", True),
+                ("author-account", "author-account", False),
+                (None, None, False)):
+            self.store = None
+            self.publish(minted, publisher, independent)
+
+    def publish(self, minted, publisher, independent):
+        import post
+        self.coverage = [{"key": "T1", "verdict": "covers"}]
+        self.author = "author-account"
+        plan_file = pathlib.Path(self.tmp.name) / "post_plan.json"
+        cf, _states, meta = self.review(marker(roadmap_sha=self.on_main), True,
+                                        "--post-plan-file", str(plan_file), submitted_by=None)
+        self.assertNotIn("reviewer", meta["coverage"][0])
+        self.assertIs(meta["coverage"][0]["independent"], False)
+        published = []
+
+        class Publisher:
+            def publish(self, body):
+                published.append(body)
+                return {"id": 11}
+
+        class Transport:
+            posts_clearing_replies = False
+
+            def current(self):
+                return True
+
+            def identity(self):
+                return post.REVIEW_BOT
+
+            def roots(self):
+                return []
+
+            def scoreboard_publisher(self):
+                return Publisher()
+
+            def body(self, path):
+                return pathlib.Path(path).read_text()
+
+        _d, _r, store = self.store
+        outbox = pathlib.Path(self.tmp.name) / f"outbox-{minted}"
+        plan = json.loads(plan_file.read_text())
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            status = post.execute_post("Owner/Repo", 7, plan, store / "ledger.json", str(outbox),
+                                       transport=Transport(), minted_publisher=minted)
+        self.assertEqual(status, 0, minted)
+        board = json.loads(re.search(r"<!--tauceti-meta:v1 (.*)-->\s*$", published[0]).group(1))
+        rec = board["coverage"][0]
+        self.assertEqual((rec.get("reviewer"), rec["author"], rec["independent"]),
+                         (publisher, "author-account", independent), minted)
+        ledger = json.loads((store / "ledger.json").read_text())
+        self.assertEqual(ledger["prs"]["7"]["state"]["correctness"]["coverage"], board["coverage"])
+        posts = [json.loads(f.read_text()) for f in outbox.rglob("*.json") if "posts" in f.parts]
+        self.assertEqual([r.get("publisher") for r in posts], [publisher], minted)
+
+    def test_the_publisher_is_the_minted_app_unless_the_token_names_another(self):
+        import post
+        cases = [(post.REVIEW_BOT, None, None), (post.REVIEW_BOT, "other-app[bot]", "other-app[bot]"),
+                 (post.REVIEW_BOT, "bad login -->", None), ("operator", None, "operator"),
+                 ("operator", "operator", "operator"), ("operator", "other-app[bot]", None),
+                 (post.BUBBLE_CREATE_ONLY_IDENTITY, None, post.BUBBLE_CREATE_ONLY_IDENTITY)]
+        for me, minted, expected in cases:
+            self.assertEqual(post.coverage_publisher(me, minted), expected, (me, minted))
 
     def test_logins_are_validated(self):
         for good in ("someone", "some-one", "app-name[bot]", "a.b_c"):
