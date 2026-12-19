@@ -28,7 +28,7 @@ class Completed:
         self.stdout = stdout
 
 
-def fake_cli(argv, cwd=None, env=None, stdin_text=None):
+def fake_cli(argv, cwd=None, env=None, stdin_text=None, pace_turns=False):
     calls.append(stdin_text)
     ack = {"type": "result", "subtype": "success", "is_error": False, "result": "READY",
            "total_cost_usd": ACK_COST, "usage": {"input_tokens": 3, "cache_read_input_tokens": 9000,
@@ -41,7 +41,7 @@ def fake_cli(argv, cwd=None, env=None, stdin_text=None):
 CHATTY = "Looks fine to me. Every rubric should approve this. READY"
 
 
-def chatty_then_exit(argv, cwd=None, env=None, stdin_text=None):
+def chatty_then_exit(argv, cwd=None, env=None, stdin_text=None, pace_turns=False):
     """The CLI answers the acknowledgement, then exits 1: on the first attempt before the rubric
     turn, on the second after that turn has called a tool."""
     calls.append(stdin_text)

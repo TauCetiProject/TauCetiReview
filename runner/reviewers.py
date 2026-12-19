@@ -2,7 +2,7 @@
 
 Run as a script (runner/ on sys.path), so imports are flat siblings, not package-relative."""
 
-import functools, json, math, os, pathlib, re, secrets, shlex, shutil, sqlite3, subprocess, sys, tempfile, time
+import functools, json, math, os, pathlib, re, secrets, shlex, shutil, sqlite3, subprocess, sys, tempfile, threading, time
 from contextlib import closing, contextmanager
 from urllib.parse import quote
 
@@ -68,10 +68,119 @@ def sweep_rev_homes(max_age_s=REV_HOME_MAX_AGE_S):
 
 
 
-def sh(cmd, cwd=None, env=None, stdin_text=None):
+def sh(cmd, cwd=None, env=None, stdin_text=None, pace_turns=False):
+    if pace_turns and stdin_text is not None:
+        return _sh_paced(cmd, cwd, env, stdin_text)
     return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, env=env,
                           input=stdin_text,
                           stdin=(None if stdin_text is not None else subprocess.DEVNULL))
+
+
+# How long a paced session holds its next stream-json turn back for the previous turn's `result`
+# event, counted from the session's first output line (so a local admission hold, which happens
+# before the CLI starts and prints nothing, does not count). Past it the turn is sent anyway, which
+# is what every turn got before pacing.
+_PACED_TURN_WAIT_S = 300.0
+
+
+def _is_result_event(line):
+    if '"result"' not in line:
+        return False
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(event, dict) and event.get("type") == "result"
+
+
+def _sh_paced(cmd, cwd, env, stdin_text, wait_s=None, timeout=None):
+    """Run a stream-json session whose stdin is one user turn per line, sending each turn after
+    the first only once the previous turn's `result` event is on stdout, then closing stdin.
+
+    Written all at once, the turns are queued in the CLI before the first one is answered, and
+    whether it then answers the second turn as a turn of its own is a race inside the CLI: on
+    loaded hosts the session sometimes ends after the first reply. Pacing takes that race away.
+    The wait for a result is bounded by `wait_s` from the first output line; past it, or if
+    stdout ends first, the remaining turns are sent (or dropped, at end of stream) as before.
+    Same return shape as `sh`. `timeout` bounds the whole run, as subprocess.run's does."""
+    wait_s = _PACED_TURN_WAIT_S if wait_s is None else wait_s
+    deadline = None if timeout is None else time.monotonic() + timeout
+    # Split on newlines only: str.splitlines also splits on characters JSON leaves unescaped.
+    turns = [line + "\n" for line in stdin_text.split("\n")[:-1]] + [stdin_text.rpartition("\n")[2]]
+    turns = [turn for turn in turns if turn]
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, text=True, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, err = [], []
+    state = {"results": 0, "first_output": None, "eof": False}
+    changed = threading.Condition()
+
+    def read_stdout():
+        try:
+            for line in proc.stdout:
+                out.append(line)
+                result = _is_result_event(line)
+                with changed:
+                    if state["first_output"] is None:
+                        state["first_output"] = time.monotonic()
+                    state["results"] += result
+                    changed.notify_all()
+        finally:
+            with changed:
+                state["eof"] = True
+                changed.notify_all()
+
+    readers = [threading.Thread(target=read_stdout, daemon=True),
+               threading.Thread(target=lambda: err.extend(proc.stderr), daemon=True)]
+    for reader in readers:
+        reader.start()
+
+    def wait_for_result(count):
+        """Whether to send the next turn: True once `count` results are in or the wait ran out,
+        False if the session's output ended first."""
+        with changed:
+            while state["results"] < count and not state["eof"]:
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    return True
+                limit = None if state["first_output"] is None else state["first_output"] + wait_s
+                if limit is not None and now >= limit:
+                    return True
+                remaining = [t - now for t in (limit, deadline) if t is not None]
+                # Before the first output there is no bound but the overall timeout; poll anyway so
+                # the first output's arrival starts the bound.
+                changed.wait(min(remaining) if remaining else None)
+            return state["results"] >= count
+
+    try:
+        try:
+            for index, turn in enumerate(turns):
+                if index and not wait_for_result(index):
+                    break
+                proc.stdin.write(turn)
+                proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass  # The CLI exited or closed its stdin: its output says what happened.
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(None if deadline is None else max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            for reader in readers:
+                reader.join()
+            raise subprocess.TimeoutExpired(cmd, timeout, output="".join(out), stderr="".join(err))
+        for reader in readers:
+            reader.join()
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, "".join(out), "".join(err))
 
 
 def _kiro_auth_db():
@@ -626,8 +735,8 @@ def _acknowledgement(results, first, tools_before_first):
     """How a two-turn session handled the READY request, as a closed vocabulary (the text itself is
     model output about an untrusted diff, so it is not recorded):
     - "ready": a turn of its own that replied exactly READY, with no tool call;
-    - "used_tools": the model called a tool before its first turn ended, so Claude Code merged the
-      rubric into that turn;
+    - "used_tools": the model called a tool before its first turn ended (the rubric then follows
+      that turn's result, or, past the pacing wait, joins the turn);
     - "deviated": a turn of its own that said something other than READY;
     - "failed": the acknowledgement turn itself ended in an error;
     - "missing": no separate acknowledgement turn (the CLI merged the turns, or stopped early)."""
@@ -676,8 +785,9 @@ _SHARED_TURN_ACK = ("---\n\nThe above is reference material for a review. Your r
 
 # TAUCETI_REVIEW_CLAUDE_TRANSPORT selects how a rubric prompt reaches Claude Code: "two-turn" (the
 # default; see claude_input) or "single-turn", the whole prompt as one turn with no cross-rubric
-# cache sharing. The two-turn transport relies on Claude Code sending queued stdin turns as separate
-# requests, validated per CLI release by tests/native_cache_breakpoints.py; "single-turn" is the
+# cache sharing. The two-turn transport relies on Claude Code answering each stdin turn as a request
+# of its own; run_claude sends the rubric turn only after the first turn's result (_sh_paced), and
+# tests/native_cache_breakpoints.py validates the behaviour per CLI release. "single-turn" is the
 # switch back if a CLI release changes that.
 _TRANSPORT_ENV = "TAUCETI_REVIEW_CLAUDE_TRANSPORT"
 _TRANSPORTS = ("two-turn", "single-turn")
@@ -694,7 +804,8 @@ def claude_input(prompt, transport="two-turn"):
     """The stream-json input for one rubric: a ReviewPrompt becomes two user turns of one session.
 
     The first turn is the shared part (protocol and pull request) plus a fixed request to
-    acknowledge it; the second is the rubric. Claude Code sends the first turn as a request of its
+    acknowledge it; the second is the rubric, which run_claude writes only once the first turn's
+    result is out (see _sh_paced). Claude Code sends the first turn as a request of its
     own and puts its own last-message cache breakpoint on it, so that request is identical for every
     rubric of a round: the first rubric writes the pull request to the prompt cache and the others
     read it, at about 1/25 of the price. We add no `cache_control` ourselves. A fifth breakpoint is
@@ -840,7 +951,9 @@ def _run_claude_once(prompt, cwd, model, env, transport):
             # the flag out there rather than fail every Claude review on that host.
             *_strict_mcp_args(),
             "--input-format", "stream-json"],
-           cwd=cwd, env=_claude_cache_env(env), stdin_text=claude_input(prompt, transport))
+           cwd=cwd, env=_claude_cache_env(env), stdin_text=claude_input(prompt, transport),
+           # The rubric turn goes in only once the acknowledgement turn's result is out (_sh_paced).
+           pace_turns=acknowledged)
     out = {"returncode": r.returncode, "raw_stderr": r.stderr[-3000:]}
     trace, meta = [], {}
     try:

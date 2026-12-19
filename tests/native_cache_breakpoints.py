@@ -122,7 +122,7 @@ def main():
     os.environ["TAUCETI_REVIEW_CLAUDE_TRANSPORT"] = args.transport
     import reviewers
 
-    counts, roles, user_roles, errors = [], [], [], []
+    counts, roles, user_roles, errors, paced = [], [], [], [], []
     cache, rubric_of, cached, state, billed, accepted = PromptCache(), [], [], {"rubric": 0, "tool_turns": 0}, [], []
     with tempfile.TemporaryDirectory(prefix="review-native-cache-") as temporary:
         root = pathlib.Path(temporary)
@@ -133,7 +133,10 @@ def main():
         # the supplied versioned executable is not itself named "claude".
         os.environ["PATH"] = str(bindir) + os.pathsep + os.environ.get("PATH", "")
         require(pathlib.Path(shutil.which("claude")).resolve() == binary, "wrong CLI binary on PATH")
-        def bounded_sh(cmd, cwd=None, env=None, stdin_text=None):
+        def bounded_sh(cmd, cwd=None, env=None, stdin_text=None, pace_turns=False):
+            paced.append(pace_turns)
+            if pace_turns and stdin_text is not None:
+                return reviewers._sh_paced(cmd, cwd, env, stdin_text, timeout=args.timeout)
             return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True,
                                   input=stdin_text, stdin=None if stdin_text is not None else subprocess.DEVNULL,
                                   timeout=args.timeout)
@@ -272,7 +275,8 @@ def main():
                   "acknowledgement": [r.get("tool_trace_meta", {}).get("acknowledgement") for r in results],
                   "cost_usd": [r.get("cost_usd") for r in results],
                   "billed_requests": [billed.count(i) for i in range(len(results))],
-                  "shared_pr_chars": len(shared), "modelled_cache": per_rubric, "paid_calls": 0}
+                  "shared_pr_chars": len(shared), "modelled_cache": per_rubric, "paid_calls": 0,
+                  "paced": paced}
         args.report.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report))
         # Only answered requests created cache entries: replaying them alone gives the same cache.
@@ -299,6 +303,9 @@ def main():
             require(all(abs((cost or 0) - n * per_request) <= 0.01 * n * per_request + 1e-9
                         for cost, n in zip(report["cost_usd"], report["billed_requests"])), report)
             shares = [row["first_request_reads_pr"] for row in per_rubric[1:]]
+            # Two-turn runs write the rubric only after the acknowledgement's result; single-turn
+            # runs have nothing to pace.
+            require(all(p == (args.transport == "two-turn") for p in paced), report)
             if args.transport == "single-turn":
                 # The switch back really is the old transport: nothing past the system prompt is shared.
                 require(not any(shares) and all("acknowledgement" not in r.get("tool_trace_meta", {}) for r in results), report)

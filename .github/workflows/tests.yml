@@ -64,10 +64,11 @@ jobs:
       - run: python tests/test_prompt_refs.py
       - run: python tests/test_prompt_cache.py
       - run: python tests/test_claude_turn_billing.py
+      - run: python tests/test_paced_turns.py
       - run: python tests/test_native_cache_model.py
       - run: python tests/test_diff_guard_review.py
 
-  # The two-turn Claude transport depends on how Claude Code queues stdin turns, so run the native
+  # The two-turn Claude transport depends on how Claude Code answers stdin turns, so run the native
   # release check on the pinned CLI (the version review.yml and shadow-review.yml install) against a
   # local fake API. Synthetic credentials only; no paid calls.
   claude-native:

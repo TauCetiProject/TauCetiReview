@@ -412,8 +412,15 @@ rubric pays the acknowledgement turn (about $0.0025) for nothing. Each run's
 request: `ready`, `deviated` (it said more), `used_tools`, `failed` or `missing`
 (no separate turn). The model's words are not recorded.
 
-The transport relies on Claude Code sending queued stdin turns as separate
-requests, which is CLI behaviour, not a documented contract. So:
+The engine writes the rubric turn only after the acknowledgement turn's `result`
+event is on the CLI's stdout, and then closes stdin. Written together, both turns
+were queued before the first was answered, and on loaded hosts Claude Code
+sometimes ended the session after the acknowledgement. The wait is bounded: five
+minutes after the CLI's first output line, the rubric turn is sent anyway (time
+spent waiting for local admission, before the CLI starts, does not count).
+
+The transport relies on Claude Code answering each stdin turn as a request of its
+own, which is CLI behaviour, not a documented contract. So:
 - The workflows pin Claude Code (`npm install -g @anthropic-ai/claude-code@2.1.332`),
   and so does TauCetiWorker's Docker image. Move a pin only after
   `tests/claude_release_check.sh /path/to/new/claude` passes on that version. The
