@@ -26,7 +26,7 @@ COST = 0.01
 _VERDICTS = {}   # rubric -> "approve" | "request_changes" | "block"; set per scenario
 
 
-def _fake_runner(prompt, cwd, model, env):
+def _fake_runner(prompt, cwd, model, env, effort=None):
     """Stand in for run_claude/run_codex/run_pi: find which rubric this prompt is for (each rubric
     file carries an ANGLE:<name> sentinel), echo the one-time marker, and emit the desired verdict."""
     marker = re.search(r"TAUCETI-VERDICT-\w+", prompt).group(0)
@@ -235,7 +235,7 @@ def main():
     print("I. summary caveats preserve the structured verdict without extra attempts")
     original_runner = review.run_claude
 
-    def caveated_runner(prompt, cwd, model, env):
+    def caveated_runner(prompt, cwd, model, env, effort=None):
         result = _fake_runner(prompt, cwd, model, env)
         result["text"] = result["text"].replace(
             f"correctness says {_VERDICTS['correctness']}",
