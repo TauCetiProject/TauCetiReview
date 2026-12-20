@@ -24,13 +24,13 @@ from dataclasses import dataclass, field
 from ledger import Ledger
 from handoff import (DEFAULT_RUBRICS, can_reuse_completed_review, clauses_for,
                      has_unhandled_contest, rubrics_for, thread_action_rubrics)
-from pricing import AGY_MODEL, CLAUDE_EFFORT, CLAUDE_MODEL, CODEX_EFFORT, CODEX_FALLBACK_MODEL, CODEX_MODEL, KIRO_EFFORT, KIRO_MODEL, OPENROUTER_MODELS, PRICES_SHA, SONNET_MODEL, sum_usage, warn_unpriced
+from pricing import AGY_MODEL, CLAUDE_EFFORT, CLAUDE_MODEL, CODEX_EFFORT, CODEX_FALLBACK_MODEL, CODEX_MODEL, GROK_MODEL, KIRO_EFFORT, KIRO_MODEL, OPENROUTER_MODELS, PRICES_SHA, SONNET_MODEL, sum_usage, warn_unpriced
 # Re-exported for merge_from_scoreboard (changed_paths/decide_merge/DEFAULT_RUBRICS) and the price
 # tests, which read these as review.X — kept importable here though review.py no longer uses them.
 from pricing import PRICES, _PRICE_WINDOWS, dispatch_models  # noqa: F401
 from verdict import extract_verdict, has_new_contest, is_blocking, is_unresolved, newest_reply_id, overall_label, posts_review_thread, state_of, today
 from merge import changed_paths, decide_merge, read_paths
-from reviewers import configured_claude_access, build_prompt, ci_status_block, phased_clause_block, cleanup_rev_home, codex_model_unavailable, exact_agy_model, exact_effort, exact_kiro_model, reject_retired_opus, reviewer_env, run_agy, run_claude, run_codex, run_kiro, run_pi, sweep_rev_homes
+from reviewers import GROK_TOOL_VIOLATION, configured_claude_access, build_prompt, ci_status_block, phased_clause_block, cleanup_rev_home, codex_model_unavailable, exact_agy_model, exact_effort, exact_grok_model, exact_kiro_model, reject_retired_opus, reviewer_env, run_agy, run_claude, run_codex, run_grok, run_kiro, run_pi, sweep_rev_homes
 from casefile import (build_reactivation_block, carry_forward, normalize_finding_path, patch_digest,
                       pick_anchor, seed_stale_approvals, update_case_file)
 from render import meta_block, render_contest_reply, render_scoreboard, render_thread, rubrics_fingerprint, thread_meta
@@ -70,7 +70,7 @@ _ERROR_KINDS = (
     ("credit_exhausted", re.compile(r"credit balance is too low", re.I)),
     ("local_admission", re.compile(r"^tauceti-local-admission:", re.M)),
     ("not_authenticated", re.compile(r"not logged in|/login|invalid authentication|unauthorized|401"
-                                     r"|token has been revoked|failed to authenticate"
+                                     r"|token has been revoked|failed to authenticate|run `grok login`"
                                      r"|authentication required|not authenticated|\bsign in\b", re.I)),
     # The subscription CLIs report an exhausted plan as prose, with no status code anywhere:
     # "You've hit your session limit · resets 9:30pm (UTC)", "You've hit your weekly limit",
@@ -116,6 +116,11 @@ _PROVIDER_DOWN_PHRASE = {
     "provider_unavailable": "the review provider is unavailable",
 }
 
+# Kinds a second attempt cannot fix, so run_rubric does not pay for one. A widened tool set is the
+# runner's configuration (or the CLI's), not a blip: the retry would spend a whole review again only
+# to fail closed again.
+NO_RETRY_KINDS = frozenset({"tool_set_violation"})
+
 # Native CLI failures remain distinct from the model's structured review verdict.
 def _cli_reports_failure(res):
     return bool(res.get("is_error")) or bool(res.get("returncode")) or res.get("error_status") is not None
@@ -127,7 +132,12 @@ def error_kind(res):
     is safe to publish anywhere.
 
     Adapters put native CLI error messages in `error_message`. Model answers and
-    command output are never inputs to failure classification."""
+    command output are never inputs to failure classification.
+
+    `tool_set_violation` is read from error_message alone, by the runner's own fixed prefix: it is
+    a fact run_grok established from the stream, not something provider text can claim."""
+    if (res.get("error_message") or "").startswith(GROK_TOOL_VIOLATION):
+        return "tool_set_violation"
     hay = f"{res.get('raw_stderr') or ''}\n{res.get('parse_error') or ''}\n{res.get('error_message') or ''}"
     for kind, pattern in _ERROR_KINDS:
         if pattern.search(hay):
@@ -195,10 +205,15 @@ def stderr_summary(res, limit=200):
     """The last non-empty line of stderr: where the agent CLIs put the operative diagnosis (`Not
     logged in · Please run /login` for TauCetiReview#105, provider API errors generally) with the
     progress chatter above it. UNSANITISED provider output — for a local operator's terminal only,
-    never for a persisted record and never under CI, whose logs are as public as the repo."""
-    for line in reversed((res.get("raw_stderr") or "").splitlines()):
-        if line.strip():
-            return line.strip()[:limit]
+    never for a persisted record and never under CI, whose logs are as public as the repo.
+
+    Falls back to the adapter's error_message when stderr is empty: a run that exited 0 but failed
+    by the adapter's own checks (grok's widened tool set, a missing end event) says why only there.
+    error_message is in PRIVATE_KEYS, so the same "local terminal only" rule applies."""
+    for field_ in ("raw_stderr", "error_message"):
+        for line in reversed((res.get(field_) or "").splitlines()):
+            if line.strip():
+                return line.strip()[:limit]
     return ""
 
 
@@ -515,11 +530,18 @@ def run_rubric(ctx, rubric):
 
     def attempt():
         t = time.monotonic()
-        env, rev_home = reviewer_env(provider, keys, subscription)
         try:
-            r = fn(prompt, a.tool_cwd, model, env, **({"effort": effort} if effort else {}))
-        finally:
-            cleanup_rev_home(rev_home)   # throwaway HOME, one per attempt — don't accumulate
+            env, rev_home = reviewer_env(provider, keys, subscription)
+        except RuntimeError as e:
+            # A missing credential (e.g. no `grok login`) is this reviewer's failure, not the
+            # engine's: record it as a failed attempt so the round's normal failure handling runs.
+            r = {"returncode": 1, "text": "", "is_error": True, "error_message": str(e),
+                 "raw_stderr": "", "cost_usd": 0.0}
+        else:
+            try:
+                r = fn(prompt, a.tool_cwd, model, env, **({"effort": effort} if effort else {}))
+            finally:
+                cleanup_rev_home(rev_home)   # throwaway HOME, one per attempt — don't accumulate
         # Keep each attempt's execution facts: the retry path returns only the last result, but the
         # first attempt's spend/usage/failure is provenance too. error_kind rides along because it is
         # the only field that says *why* an attempt failed: a total auth failure otherwise reads as
@@ -559,7 +581,7 @@ def run_rubric(ctx, rubric):
             res = attempt()
             cost += res.get("cost_usd") or 0.0
             downgraded = True
-    elif not has_verdict(res):
+    elif not has_verdict(res) and error_kind(res) not in NO_RETRY_KINDS:
         res = attempt()  # the ordinary one retry (unchanged for every non-codex-downgrade case)
         cost += res.get("cost_usd") or 0.0  # count every attempt
     res["cost_usd"] = round(cost, 6)
@@ -705,9 +727,12 @@ def run_rubric(ctx, rubric):
         down = sum(1 for a in attempts if a.get("error_kind") in PROVIDER_DOWN_KINDS)
         ctx.note_provider_down(provider, kind if kind in PROVIDER_DOWN_KINDS else None, down)
         if not os.environ.get("GITHUB_ACTIONS"):
+            # stderr's last line, then the adapter's own diagnosis when it says something else:
+            # a fail-closed grok run can exit 0 with only progress chatter on stderr.
             line = stderr_summary(res)
-            if line:
-                print(f"[{rubric}]   ! {line}", file=sys.stderr)
+            reason = stderr_summary({"error_message": res.get("error_message")})
+            for shown in dict.fromkeys(x for x in (line, reason) if x):
+                print(f"[{rubric}]   ! {shown}", file=sys.stderr)
     else:
         ctx.note_provider_down(provider, None, 0)
 
@@ -829,6 +854,8 @@ def main():
                     help=f"exact Kiro reviewer model (default: {KIRO_MODEL}); Kiro is explicit-only")
     ap.add_argument("--agy-model", default=AGY_MODEL,
                     help=f"exact Antigravity reviewer model (default: {AGY_MODEL}); agy is explicit-only")
+    ap.add_argument("--grok-model", default=GROK_MODEL,
+                    help=f"exact native Grok Build reviewer model (default: {GROK_MODEL}); grok is explicit-only")
     ap.add_argument("--claude-effort", default=CLAUDE_EFFORT,
                     help=f"reasoning effort of the direct-Claude and sonnet reviewers (default: {CLAUDE_EFFORT})")
     ap.add_argument("--codex-effort", default=CODEX_EFFORT,
@@ -837,8 +864,9 @@ def main():
                     help=f"reasoning effort of the Kiro reviewer (default: {KIRO_EFFORT})")
     ap.add_argument("--providers", default="claude,codex",
                     help="comma-separated reviewers to draw from: claude, codex, and any "
-                         "Antigravity agy (explicit-only), Kiro (explicit-only), and any OpenRouter model in OPENROUTER_MODELS "
-                         "(deepseek, minimax — via the `pi` "
+                         "Antigravity agy (explicit-only), Kiro (explicit-only), native Grok Build grok "
+                         "(explicit-only), and any OpenRouter model in OPENROUTER_MODELS "
+                         "(deepseek, minimax, grok-openrouter — via the `pi` "
                          "agent, needs OPENROUTER_API_KEY). A rubric's prior provider is kept only "
                          "if still listed; otherwise it is re-drawn from this set")
     ap.add_argument("--auto-subset", action="store_true",
@@ -851,9 +879,10 @@ def main():
                     help="require a Claude agent credential file in subscription mode; use "
                          "CLAUDE_CONFIG_DIR or ~/.claude, never native login fallback")
     ap.add_argument("--keys-dir", default="",
-                    help="dir with files 'anthropic', 'openai', 'kiro', and/or 'openrouter'; each key is "
+                    help="dir with files 'anthropic', 'openai', 'kiro', 'xai', and/or 'openrouter'; each key is "
                          "passed only to the matching reviewer subprocess and never kept in this "
-                         "process's env (OPENROUTER_API_KEY also falls back to the ambient env)")
+                         "process's env (OPENROUTER_API_KEY, and in api mode XAI_API_KEY, also fall "
+                         "back to the ambient env)")
     ap.add_argument("--comment-file", default="",
                     help="write the rendered review comment here for a separate post step")
     ap.add_argument("--no-post", action="store_true",
@@ -887,6 +916,10 @@ def main():
     try:
         a.kiro_model = exact_kiro_model(a.kiro_model)
         a.agy_model = exact_agy_model(a.agy_model)
+        # Only when grok is actually requested: TAUCETI_GROK_MODEL once pinned the OpenRouter grok,
+        # so a stale x-ai id (or an empty CI variable) must not stop a claude/codex review.
+        if "grok" in {p.strip() for p in a.providers.split(",")}:
+            a.grok_model = exact_grok_model(a.grok_model)
         reject_retired_opus(a.claude_model)
         a.claude_effort, a.codex_effort, a.kiro_effort = (
             exact_effort(e) for e in (a.claude_effort, a.codex_effort, a.kiro_effort))
@@ -927,11 +960,12 @@ def main():
 
     subscription = a.auth == "subscription"
     if subscription:  # no keys: reviewers use the runner's logged-in claude/codex subscription
-        keys = {"anthropic": "", "openai": "", "kiro": (os.environ.get("KIRO_API_KEY", "") or "").strip()}
+        keys = {"anthropic": "", "openai": "", "kiro": (os.environ.get("KIRO_API_KEY", "") or "").strip(),
+                "xai": ""}  # grok uses its copied OAuth login; XAI_API_KEY must not leak in
     elif a.keys_dir:
         kd = pathlib.Path(a.keys_dir)
         keys = {}
-        for name in ("anthropic", "openai", "kiro", "openrouter"):
+        for name in ("anthropic", "openai", "kiro", "xai", "openrouter"):
             f = kd / name
             keys[name] = f.read_text().strip() if f.exists() else ""
             # Read into memory then remove from disk: no key should sit on a filesystem a
@@ -942,6 +976,8 @@ def main():
         keys = {"anthropic": os.environ.get("ANTHROPIC_API_KEY", ""),
                 "openai": os.environ.get("OPENAI_API_KEY", ""),
                 "kiro": (os.environ.get("KIRO_API_KEY", "") or "").strip()}
+    if not subscription and not keys.get("xai"):
+        keys["xai"] = (os.environ.get("XAI_API_KEY", "") or "").strip()
 
     # OpenRouter (the pi reviewers) has no subscription/OAuth path — its credential is always an
     # API key. Prefer a keys-dir file if CI supplied one (read + removed above); otherwise take it
@@ -1219,6 +1255,7 @@ def main():
     runners = {"claude": (run_claude, a.claude_model), "codex": (run_codex, a.codex_model or CODEX_MODEL),
                "agy": (run_agy, a.agy_model),
                "kiro": (run_kiro, a.kiro_model),
+               "grok": (run_grok, a.grok_model),
                # sonnet is the same claude CLI runner pinned to Sonnet — a cheaper claude-family
                # A/B arm, selected explicitly (never auto-drawn) via --reviewer sonnet.
                "sonnet": (run_claude, SONNET_MODEL)}
@@ -1235,7 +1272,8 @@ def main():
     # codex fallback (the seamless Sol->Terra downgrade in run_one can route to it) so an unpriced
     # fallback is caught here, not mid-round.
     # Kiro and Antigravity are subscription CLIs, deliberately unpriced rather than assigned fictional
-    # API rates, so arbitrary exact model pins do not belong in this guard.
+    # API rates, so arbitrary exact model pins do not belong in this guard. grok is included so
+    # warn_unpriced names an unpriced --grok-model pin before any spend.
     dispatchable = {runners[p][1] for p in providers if p not in ("kiro", "agy")}
     if "codex" in providers:
         dispatchable.add(CODEX_FALLBACK_MODEL)

@@ -36,7 +36,7 @@ command-line runs by members of `@TauCetiProject/reviewers`. Only a scoreboard p
 that team, or by one of the two review Apps, counts toward merging; anyone else's is ignored (see
 [SECURITY.md](SECURITY.md)). Membership is by invitation from the maintainers, so a contributor
 outside the team should not post reviews. A member runs the same engine on their **own
-Claude / Codex / Kiro subscription** with the `tauceti-review` CLI — no API bill. See
+Claude / Codex / Kiro / Grok subscription** with the `tauceti-review` CLI — no API bill. See
 [REVIEWING.md](REVIEWING.md):
 
 ```bash
