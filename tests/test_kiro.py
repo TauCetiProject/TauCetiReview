@@ -31,6 +31,11 @@ def test_run_kiro_exact_model_and_read_only_tools():
     assert "--trust-tools=read,grep,glob" in captured["cmd"]
     assert "--trust-all-tools" not in captured["cmd"]
     assert captured["cmd"][captured["cmd"].index("--model") + 1] == "claude-opus-5"
+    # No positional prompt: Kiro would then ignore the review prompt on stdin.
+    assert captured["cmd"] == [
+        "kiro-cli", "chat", "--no-interactive", "--trust-tools=read,grep,glob",
+        "--model", "claude-opus-5", "--effort", reviewers.KIRO_EFFORT,
+    ]
     assert "cost_usd" not in out
 
 
@@ -40,15 +45,20 @@ def test_run_kiro_exact_model_and_read_only_tools():
 FAKE_KIRO = """#!/usr/bin/env python3
 import sys
 args = sys.argv[1:]
-valued = {"--model", "--effort", "--agent", "--trust-tools"}
+assert args[:1] == ["chat"], args
+args = args[1:]
+valued = {"--model", "--effort", "--agent"}
 positional = []
 i = 0
 while i < len(args):
     a = args[i]
+    if a == "--":
+        positional.extend(args[i + 1:])
+        break
     if a in valued:
         i += 2
         continue
-    if not a.startswith("-") and a != "chat":
+    if not a.startswith("-"):
         positional.append(a)
     i += 1
 prompt = " ".join(positional) if positional else sys.stdin.read()
