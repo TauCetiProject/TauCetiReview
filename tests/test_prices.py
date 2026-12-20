@@ -154,6 +154,7 @@ def test_the_rates_in_force_are_the_providers_list_prices():
         "gpt-5.6-luna":             (0.2,   1.2,  0.02),
         "gpt-6-sol":                (2.0,   10.0, 0.2),
         "gpt-6.1-sol":              (2.0,   10.0, 0.1),
+        "gpt-6.2-sol":              (2.0,   10.0, 0.1),
         "gpt-6-luna":               (0.1,   0.5,  0.01),
         "deepseek/deepseek-v4-pro": (0.435, 0.87, 0.004),
         "minimax/minimax-m3":       (0.3,   1.2,  0.3),
@@ -196,7 +197,7 @@ def test_unpriced_model_inherits_from_the_newest_model_on_its_line():
     """Literal expectations on purpose. Deriving them with the implementation's own ranking rule
     would only assert that the code agrees with itself, which passes for a wrong rule too. Update
     these when a newer Sol or Opus is priced."""
-    assert pricing.rates("gpt-99-sol")[3] == "gpt-6.1-sol"
+    assert pricing.rates("gpt-99-sol")[3] == "gpt-6.2-sol"
     assert pricing.rates("gpt-99-sol")[:3] == (2.0, 10.0, 0.1)
     assert pricing.rates("claude-opus-9-9")[3] == "claude-opus-5-5"
     assert pricing.rates("claude-opus-9-9")[:3] == (4.0, 20.0, 0.2)
