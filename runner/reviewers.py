@@ -1510,10 +1510,13 @@ def run_agy(prompt, cwd, model, env):
 def run_kiro(prompt, cwd, model, env, effort=None):
     """Run one exact Kiro model with read-only filesystem tools.
 
-    The complete review prompt is supplied on stdin, which Kiro documents as
-    headless context and avoids the OS argv limit for large diffs. Kiro 2.x does
-    not expose per-turn token accounting here, so subscription credit use is not
-    converted into fictional USD; the result records the exact model instead.
+    The complete review prompt is supplied on stdin, which avoids the OS argv
+    limit for large diffs. It must be the only prompt: when a prompt is also
+    given as a positional argument, `kiro-cli chat --no-interactive` (2.16 and
+    3.13 alike) ignores stdin, so the model would never see the rubric or the
+    diff. Kiro does not expose per-turn token accounting here, so subscription
+    credit use is not converted into fictional USD; the result records the
+    exact model instead.
     """
     model = exact_kiro_model(model)
     cmd = [
@@ -1525,7 +1528,6 @@ def run_kiro(prompt, cwd, model, env, effort=None):
         model,
         "--effort",
         effort or KIRO_EFFORT,
-        "Follow the complete review instructions and context supplied on standard input.",
     ]
     r = sh(cmd, cwd=cwd, env=env, stdin_text=prompt)
     out = {
