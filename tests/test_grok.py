@@ -381,6 +381,54 @@ def test_run_grok_prices_a_run_without_an_end_event():
     assert out["cost_usd"] == 0.0036, out.get("cost_usd")
 
 
+def test_run_grok_fails_closed_on_an_unfinished_turn():
+    for stop in ("cancelled", "max_turns", None):
+        end = dict(_END, stopReason=stop) if stop else {k: v for k, v in _END.items() if k != "stopReason"}
+        out, _ = _run(_stream(_READ_TOOLS_EVENT, {"type": "text", "data": "verdict"}, end))
+        assert out["is_error"] is True and out["text"] == "", (stop, out)
+        assert "stopReason" in out["error_message"], out["error_message"]
+
+
+def test_run_grok_fails_closed_on_a_malformed_record():
+    text = {"type": "text", "data": "verdict"}
+    for bad in ('{"type": "tool_call", "toolName": "run_terminal_cmd"',  # truncated JSON
+                json.dumps({"type": "tool_call", "toolName": "read_file", "toolCallId": ["x"]})):
+        stdout = _stream(_READ_TOOLS_EVENT, text) + bad + "\n" + _stream(_END)
+        out, _ = _run(stdout)
+        assert out["is_error"] is True and out["text"] == "", (bad, out)
+        assert "malformed" in out["error_message"], out["error_message"]
+    # Progress chatter that is not JSON at all is still ignored.
+    out, _ = _run("starting grok\n" + _stream(_READ_TOOLS_EVENT, text, _END))
+    assert not out.get("is_error") and out["text"] == "verdict", out
+
+
+def test_grok_login_copy_failure_is_a_reviewer_failure_and_cleans_up():
+    old = os.environ.copy()
+    before = set(os.listdir(reviewers.REV_HOME_BASE)) if os.path.isdir(reviewers.REV_HOME_BASE) else set()
+    original = reviewers.shutil.copyfile
+    try:
+        with tempfile.TemporaryDirectory() as real_home:
+            (pathlib.Path(real_home) / ".grok").mkdir()
+            (pathlib.Path(real_home) / ".grok" / "auth.json").write_text("{}")
+            os.environ.clear()
+            os.environ.update(HOME=real_home, PATH="/usr/bin")
+
+            def fail(*a, **k):
+                raise PermissionError("denied")
+            reviewers.shutil.copyfile = fail
+            try:
+                reviewers.reviewer_env("grok", {}, subscription=True)
+                assert False, "expected RuntimeError"
+            except RuntimeError as exc:
+                assert "PermissionError" in str(exc), str(exc)
+    finally:
+        reviewers.shutil.copyfile = original
+        os.environ.clear()
+        os.environ.update(old)
+    after = set(os.listdir(reviewers.REV_HOME_BASE))
+    assert not {n for n in after - before if n.startswith("rev-grok-")}, after - before
+
+
 def _engine_reaches_dispatch(argv_extra):
     """True when review.main() gets past argument validation (stopped at sweep_rev_homes)."""
     from unittest.mock import patch

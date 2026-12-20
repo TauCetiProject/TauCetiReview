@@ -394,8 +394,13 @@ def reviewer_env(provider, keys, subscription=False):
                 cleanup_rev_home(home)
                 raise RuntimeError(f"no Grok subscription login at {src}; run `grok login` first")
             dst = os.path.join(grok_home, "auth.json")
-            shutil.copyfile(src, dst)
-            os.chmod(dst, 0o600)
+            try:
+                shutil.copyfile(src, dst)
+                os.chmod(dst, 0o600)
+            except OSError as e:
+                cleanup_rev_home(home)
+                raise RuntimeError(f"cannot copy the Grok subscription login at {src}: "
+                                   f"{type(e).__name__}") from None
         else:
             env["XAI_API_KEY"] = (keys.get("xai", "") or "").strip()
     else:
@@ -1518,7 +1523,7 @@ def run_grok(prompt, cwd, model, env):
     # its effective tool set at least once (the live stream does so from its first line) and every
     # listing was a well-formed list. A renamed event, a schema change, or a stream truncated
     # before the listing leaves the tool set unproven, and that is a failure too.
-    listed, malformed_listing = False, False
+    listed, malformed_listing, malformed_record = False, False, False
     names = {}  # toolCallId -> trace entry
     trace, total, successful = [], 0, 0
     for line in r.stdout.splitlines():
@@ -1528,10 +1533,15 @@ def run_grok(prompt, cwd, model, env):
         try:
             ev = json.loads(line)
         except ValueError:
+            malformed_record = True  # a dropped record could have been a tool call
             continue
         if not isinstance(ev, dict):
+            malformed_record = True
             continue
         t = ev.get("type")
+        if t in ("tool_call", "tool_call_update") and not isinstance(ev.get("toolCallId"), (str, int, type(None))):
+            malformed_record = True
+            continue
         if t == "text":
             if isinstance(ev.get("data"), str):
                 parts.append(ev["data"])
@@ -1601,8 +1611,13 @@ def run_grok(prompt, cwd, model, env):
         err = ("grok's available_commands " + ("listed tools in an unexpected shape"
                                                if malformed_listing else "event never appeared")
                + "; its effective tool set is unproven")
+    elif err is None and malformed_record:
+        err = "grok's streaming-json stream held a malformed record; its tool calls are unproven"
     elif err is None and end is None:
         err = f"no end event in a {len(r.stdout)}-byte streaming-json stream"
+    elif err is None and end.get("stopReason") != "end_turn":
+        # Only a completed turn is a review: a cancelled or turn-capped run may end mid-answer.
+        err = f"grok stopped with stopReason {str(end.get('stopReason'))[:40]!r}, not 'end_turn'"
     elif err is None and r.returncode != 0:
         err = f"grok exited {r.returncode}"
     if err is not None:
