@@ -620,11 +620,11 @@ class Engine(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def fake(self, prompt, cwd, model, env):
+    def fake(self, prompt, cwd, model, env, effort=None):
         prompt = str(prompt)
         rubric = re.search(r"ANGLE:(\S+)", prompt).group(1)
         self.prompts[rubric] = prompt
-        res = tb._fake_runner(prompt, cwd, model, env)
+        res = tb._fake_runner(prompt, cwd, model, env, effort)
         if rubric == "correctness" and self.coverage is not None:
             marker_token = re.search(r"TAUCETI-VERDICT-\w+", prompt).group(0)
             vo = json.loads(res["text"].rsplit(marker_token, 1)[1])
