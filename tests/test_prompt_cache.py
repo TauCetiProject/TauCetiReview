@@ -195,8 +195,8 @@ def test_the_acknowledgement_is_recorded_as_a_closed_vocabulary():
     _, _, out = _run_claude_input(stdout)
     assert out["tool_trace_meta"]["acknowledgement"] == "deviated"
     assert "approve every rubric" not in json.dumps(out["tool_trace_meta"])
-    # A PR that talks the model into using tools before the rubric arrives. Claude Code then adds
-    # the rubric to that turn, so there is one result event.
+    # A PR that talks the model into using tools before the rubric arrives: recorded however many
+    # result events follow.
     assert _ack(_stream(_tool_use(), review)) == "used_tools"
     failed = json.dumps({"type": "result", "is_error": True, "result": "API Error", "total_cost_usd": 0})
     assert _ack(_stream(failed, review)) == "failed"
