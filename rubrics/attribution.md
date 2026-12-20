@@ -12,13 +12,17 @@ credit is clearly absent.
   with no text copied.
 - Do not invent attribution requirements for routine work that draws on nothing in
   particular.
+- A closed, unmerged PR by the same author attempting the same work is an earlier draft.
+  An in-code citation to that draft is optional. The PR description can record what
+  was carried forward. Apply the usual attribution rules to any sources the draft used.
 - Do not credit the project's own roadmap (`TauCetiRoadmap`) in the file. Only credit it in
   the PR description, in the mandatory `Roadmap: <name>` line.
 
 ## Verdict
 
 - `block` when the PR vendors or closely follows identifiable existing work (a Mathlib PR, a
-  paper, a prior formalization) with no credit.
+  paper, a prior formalization) and required credit is absent.
 - `request_changes` when a central, non-obvious source is named in the description but not the
-  code, or is clearly followed but unnamed (except the project's roadmap, which must be credited only in the PR description).
+  code, or is clearly followed but unnamed. Apply the exceptions above for earlier drafts
+  and the project's roadmap.
 - `approve` when the work credits its central formal and informal sources.

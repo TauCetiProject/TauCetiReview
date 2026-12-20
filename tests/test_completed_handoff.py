@@ -1,6 +1,8 @@
 """A completed PR review survives handoff to an empty worker store."""
 import contextlib
 import copy
+import io
+import os
 import json
 import pathlib
 import re
@@ -33,7 +35,7 @@ def scenario(states=None, *, board_changes=None, replies=None, local=None, mode=
     tb._VERDICTS.clear(); tb._VERDICTS.update(verdicts or {})
     calls = []
 
-    def run(prompt, cwd, model, env):
+    def run(prompt, cwd, model, env, effort=None):
         calls.append(prompt)
         return tb._fake_runner(prompt, cwd, model, env)
 
@@ -137,18 +139,62 @@ def test_handoff():
     assert any(t['required'] and t['rubric'] == 'reuse' for t in plan['threads'])
     # The same existing GET includes the original finding and completion watermark.
     root = {'id': 42, 'body': '<!--tauceti-rubric:reuse--> Original finding'}
-    response = SimpleNamespace(returncode=0, stdout='\n'.join(map(json.dumps, [root, {
-        'id': 11, 'in_reply_to_id': 42, 'body': 'Please reconsider', 'user': {'login': 'author'}}])))
-    with patch.object(cli, 'run', return_value=response) as get:
+    response = SimpleNamespace(returncode=0, stdout=json.dumps([root, {
+        'id': 11, 'in_reply_to_id': 42, 'body': 'Please reconsider', 'user': {'login': 'author'}}]))
+    with patch.object(cli.subprocess, 'run', return_value=response) as get:
         fetched = cli.fetch_thread_replies('Owner/Repo', 1)
     assert get.call_count == 1 and fetched['reuse'][0]['root_body'] == root['body']
-    with patch.object(cli, 'run', return_value=SimpleNamespace(returncode=1, stdout='')):
+    with patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(returncode=1, stdout='[]')):
         assert cli.fetch_thread_replies('Owner/Repo', 1) is None
+    # Failed later pages and malformed records must not erase a contest, even
+    # when earlier valid records (including its root) have already arrived.
+    for rc, tail in [(1, json.dumps({'id': 11, 'in_reply_to_id': 42, 'body': 'contest'})),
+                     (0, '{broken'), (0, 'null'), (0, '[null]'),
+                     (0, json.dumps({'body': 'missing id'})),
+                     (0, json.dumps({'id': True, 'body': 'bad id'})),
+                     (0, json.dumps({'id': 11, 'body': 'x', 'in_reply_to_id': '42'})),
+                     (0, json.dumps({'id': 11, 'body': 'x', 'user': 'name'})),
+                     (0, json.dumps({'id': 11, 'body': {}})),
+                     (0, json.dumps({'id': 11, 'body': {'bad': 'shape'}}))]:
+        partial = json.dumps([root]) + '\n' + tail
+        with patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(returncode=rc, stdout=partial)):
+            assert cli.fetch_thread_replies('Owner/Repo', 1) is None
+    with patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='[]')):
+        assert cli.fetch_thread_replies('Owner/Repo', 1) == {}
+    nullable = [root, {'id': 5, 'body': None, 'user': None},
+                {'id': 12, 'in_reply_to_id': 42, 'body': None, 'user': None}]
+    with patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(
+            returncode=0, stdout=json.dumps(nullable))):
+        fetched = cli.fetch_thread_replies('Owner/Repo', 1)
+    assert fetched['reuse'][0]['body'] == ''
     c = {'id': 7, 'user': {'login': 'reviewer'}, 'body': '<!--tauceti-scoreboard-->\n'
          '<!--tauceti-meta:v1 ' + json.dumps({'head_sha': tb.HEAD, 'states': {'reuse': 'green'},
                                            'replies_through': 10, 'rubrics_version': 'V'}) + '-->'}
     board = cli.latest_scoreboard([c])
     assert board['replies_through'] == 10 and board['rubrics_version'] == 'V'
+    # A board the merge gate ignores is no prior review: it neither completes this head nor lends
+    # its states to a contest round.
+    outsider = dict(c, id=9, user={'login': 'pr-author'}, updated_at='2027-01-01T00:00:00Z')
+    assert cli.latest_scoreboard([c, outsider], {'reviewer'})['comment_id'] == 7
+    assert cli.latest_scoreboard([outsider], {'Reviewer'.lower()}) is None
+    assert cli.latest_scoreboard([outsider], {cli.ANYONE})['by'] == 'pr-author'
+    # 2027-01-01T00:00:00Z is 1798761600: a board edited before the rule began is a prior review.
+    assert cli.latest_scoreboard([outsider], {'reviewer', 'since:1798761601'})['by'] == 'pr-author'
+    assert cli.latest_scoreboard([outsider], {'reviewer', 'since:1798761600'}) is None
+    with patch.dict(os.environ):
+        os.environ.pop('TAUCETI_SCOREBOARD_SIGNERS', None)
+        with patch.object(cli.scoreboard_signers, 'resolve', return_value=frozenset({'reviewer'})) as listed:
+            assert cli.prior_board_signers('TauCetiProject/TauCeti') == {'reviewer'}
+        listed.assert_called_once_with(cli.scoreboard_signers.DEFAULT)
+        with patch.object(cli.scoreboard_signers, 'resolve', side_effect=RuntimeError('no team')), \
+                contextlib.redirect_stderr(io.StringIO()) as said:
+            assert cli.prior_board_signers('TauCetiProject/TauCeti') is None
+        assert 'taking no prior scoreboard' in said.getvalue()
+        native = SimpleNamespace(repository=SimpleNamespace(name='TauCetiProject/TauCeti'), api=object())
+        with patch.object(cli, 'review_source', return_value=native), \
+                patch.object(cli.scoreboard_signers, 'resolve_forgejo', return_value=frozenset({'r'})) as forgejo:
+            assert cli.prior_board_signers('TauCetiProject/TauCeti') == {'r'}
+        forgejo.assert_called_once_with(native.api, cli.scoreboard_signers.DEFAULT)
     print('PASS: completed handoffs spend/write nothing; contests retain unaffected decisions and original findings; repairs and blind work continue')
 
 

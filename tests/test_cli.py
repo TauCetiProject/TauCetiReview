@@ -25,17 +25,12 @@ def test_pr_ref_oids_uses_old_gh_compatible_rest_fields():
             stdout=json.dumps({"head": {"sha": "head-sha"}, "base": {"sha": "base-sha"}})
         )
 
-    original = cli.run
-    cli.run = fake_run
-    try:
+    with patch.object(cli.subprocess, "run", side_effect=fake_run):
         assert cli.pr_ref_oids("owner/repo", 42) == ("head-sha", "base-sha")
-    finally:
-        cli.run = original
-
     assert len(calls) == 1
     cmd, kwargs = calls[0]
-    assert cmd[:2] == ["gh", "api"] and cmd[2].endswith("/pulls/42"), calls
-    assert kwargs.get("capture") is True
+    assert cmd[:2] == ["gh", "api"] and cmd[-1].endswith("/pulls/42"), calls
+    assert kwargs.get("capture_output") is True
 
 
 def test_pr_ref_lookup_does_not_require_new_pr_view_field():
@@ -54,7 +49,7 @@ def test_claude_model_reaches_engine_and_flag_overrides_worker_environment():
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     cases = [
-        ("", [], None),
+        ("", ["--require-claude-config-file"], None),
         # Whitespace-only is truthy and easy to produce from a CI variable; it must not reach
         # the engine and fail there as an unpriced model.
         ("   ", [], None),
@@ -62,6 +57,7 @@ def test_claude_model_reaches_engine_and_flag_overrides_worker_environment():
         ("", ["--claude-model", "  claude-fable-5-1  "], "claude-fable-5-1"),
         ("", ["--claude-model", "claude-fable-5-1"], "claude-fable-5-1"),
         ("claude-fable-5-1", ["--claude-model", "claude-opus-5"], "claude-opus-5"),
+        ("", ["--claude-effort", "medium", "--codex-effort", "xhigh"], None),
     ]
     for env_model, flags, expected in cases:
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
@@ -92,8 +88,12 @@ def test_claude_model_reaches_engine_and_flag_overrides_worker_environment():
             else:
                 raise AssertionError("CLI did not invoke the review engine")
             assert "--max-rounds-per-day" not in cmd, cmd
+            assert ("--require-claude-config-file" in cmd) == ("--require-claude-config-file" in flags), cmd
             actual = cmd[cmd.index("--claude-model") + 1] if "--claude-model" in cmd else None
             assert actual == expected, (env_model, flags, cmd)
+            for flag in ("--claude-effort", "--codex-effort", "--kiro-effort"):
+                asked = flags[flags.index(flag) + 1] if flag in flags else None
+                assert (cmd[cmd.index(flag) + 1] if flag in cmd else None) == asked, (flags, cmd)
 
 
 
@@ -245,17 +245,13 @@ def test_unresolved_merge_base_stops_before_the_diff_or_review():
         sub = stack.enter_context(patch.object(cli.subprocess, "run"))
         replies = stack.enter_context(patch.object(cli, "fetch_thread_replies", return_value=None))
         comments = stack.enter_context(patch.object(cli, "issue_comments", return_value=None))
+        stack.enter_context(patch.object(cli, "prior_board_signers", return_value=frozenset({"reviewer"})))
         stack.enter_context(patch.object(cli, "resolve_repo_dir",
                                          return_value=pathlib.Path(cli.__file__).resolve().parent.parent))
         stack.enter_context(patch.object(cli, "pr_ref_oids", return_value=("a" * 40, "b" * 40)))
         stack.enter_context(patch.object(cli, "merge_base_sha", return_value=""))
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
-        try:
-            cli.main()
-        except SystemExit as e:
-            assert e.code == 1
-        else:
-            raise AssertionError("CLI went on without a merge base")
+        assert cli.main() == cli.PREPARATION_WAIT_EXIT
     replies.assert_called_once(); comments.assert_called_once()
     assert all(pathlib.Path(c.args[0][1]).name == "handoff.py" for c in sub.call_args_list)
     assert not any(len(c) > 1 and str(c[1]).endswith("review.py") for c in calls)
@@ -268,7 +264,7 @@ def test_fable_review_preserves_exact_model_and_reported_cost():
     model = "claude-fable-5-1"
     seen = []
 
-    def fake_claude(prompt, cwd, requested_model, env):
+    def fake_claude(prompt, cwd, requested_model, env, effort=None):
         seen.append(requested_model)
         return billing._fake_runner(prompt, cwd, requested_model, env)
 
@@ -479,7 +475,8 @@ def test_review_error_exits_after_posting_and_coordination_skip_stays_successful
                     events.append("review")
                     pathlib.Path(tmp, "scoreboard.md").write_text("test scoreboard")
                     pathlib.Path(tmp, "post_plan.json").write_text(json.dumps({
-                        "review_error": review_error}))
+                        "review_error": review_error, "head_sha": "a" * 40,
+                        "scoreboard_body": str(pathlib.Path(tmp, "scoreboard.md")), "threads": []}))
                 if len(cmd) > 1 and pathlib.Path(cmd[1]).name == "post.py":
                     events.append("post")
                 return types.SimpleNamespace(returncode=0, stdout="test-token", stderr="")
@@ -488,6 +485,10 @@ def test_review_error_exits_after_posting_and_coordination_skip_stays_successful
                     "--submitted-by", "test-reviewer"]
             stack.enter_context(patch.object(sys, "argv", argv))
             stack.enter_context(patch.object(cli, "run", fake_run))
+            stack.enter_context(patch.object(cli.publication.post, "transport_for",
+                                            return_value=types.SimpleNamespace(identity=lambda: "test-reviewer")))
+            stack.enter_context(patch.object(cli.publication, "publish",
+                                            side_effect=lambda *args: events.append("post") or 0))
             stack.enter_context(patch.object(cli, "need"))
             stack.enter_context(patch.object(cli, "coordinate", return_value=[] if skipped else ["claude"]))
             stack.enter_context(patch.object(cli.shutil, "which",
@@ -506,10 +507,10 @@ def test_review_error_exits_after_posting_and_coordination_skip_stays_successful
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             status = 0
             try:
-                cli.main()
+                status = cli.main() or 0
             except SystemExit as e:
                 status = e.code
-            assert status == (1 if review_error and not skipped else 0), (review_error, skipped, status)
+            assert status == (81 if skipped else 1 if review_error else 0), (review_error, skipped, status)
             assert events == ([] if skipped else ["review", "post"]), events
 
 
@@ -540,6 +541,69 @@ def test_head_mismatch_is_nonzero_and_structured_before_inference():
                 outcome = json.loads(result.read_text())
                 assert outcome == {'head_sha': 'b' * 40, 'changed': False,
                                    'outcome': 'head-changed', 'expected_head': 'a' * 40}
+
+
+def test_auth_defaults_from_environment_and_flag_overrides():
+    class EngineCalled(Exception):
+        def __init__(self, cmd):
+            self.cmd = cmd
+
+    def fake_run(cmd, **kwargs):
+        if len(cmd) > 1 and pathlib.Path(cmd[1]).name == "review.py":
+            raise EngineCalled(cmd)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    cases = [
+        ("", [], "subscription"),
+        ("   ", [], "subscription"),
+        ("api", [], "api"),
+        (" api ", [], "api"),
+        ("api", ["--auth", "subscription"], "subscription"),
+        ("", ["--auth", "api"], "api"),
+    ]
+    for env_auth, flags, expected in cases:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            argv = ["tauceti-review", "1", "--reviewer", "claude", "--no-archive",
+                    "--no-mathlib", "--workdir", tmp, "--store", tmp + "/store",
+                    "--submitted-by", "test-reviewer", *flags]
+            stack.enter_context(patch.object(sys, "argv", argv))
+            stack.enter_context(patch.dict(os.environ, {"TAUCETI_REVIEW_AUTH": env_auth,
+                                                        "ANTHROPIC_API_KEY": "test-key"}))
+            stack.enter_context(patch.object(cli, "run", fake_run))
+            stack.enter_context(patch.object(cli, "need"))
+            stack.enter_context(patch.object(cli.shutil, "which",
+                                            side_effect=lambda name: "/bin/claude" if name == "claude" else None))
+            stack.enter_context(patch.object(cli.subprocess, "run", return_value=types.SimpleNamespace(
+                returncode=0, stdout=b"diff --git a/x.lean b/x.lean\n+x\n", stderr=b"")))
+            stack.enter_context(patch.object(cli, "resolve_repo_dir",
+                                            return_value=pathlib.Path(cli.__file__).resolve().parent.parent))
+            stack.enter_context(patch.object(cli, "pr_ref_oids", return_value=("a" * 40, "b" * 40)))
+            stack.enter_context(patch.object(cli, "gh_json", return_value={}))
+            stack.enter_context(patch.object(cli, "fetch_thread_replies", return_value={}))
+            stack.enter_context(patch.object(cli, "rubrics_repo_sha", return_value=("c" * 40, False)))
+            stack.enter_context(patch.object(cli, "merge_base_sha", return_value="b" * 40))
+            stack.enter_context(patch.object(cli, "prepare_review_source"))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            try:
+                cli.main()
+            except EngineCalled as call:
+                cmd = call.cmd
+            else:
+                raise AssertionError("CLI did not invoke the review engine")
+            assert cmd[cmd.index("--auth") + 1] == expected, (env_auth, flags, cmd)
+
+
+def test_invalid_auth_environment_is_rejected():
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.object(sys, "argv", ["tauceti-review", "1"]))
+        stack.enter_context(patch.dict(os.environ, {"TAUCETI_REVIEW_AUTH": "apikey"}))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        try:
+            cli.main()
+        except SystemExit as exit:
+            assert exit.code not in (0, None)
+        else:
+            raise AssertionError("an unknown TAUCETI_REVIEW_AUTH was accepted")
 
 
 if __name__ == "__main__":

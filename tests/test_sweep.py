@@ -15,6 +15,7 @@ import tempfile
 import pathlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "runner"))
+os.environ.setdefault("TAUCETI_SCOREBOARD_SIGNERS", "reviewer")
 import sweep  # noqa: E402
 import merge_from_scoreboard as mfs  # noqa: E402
 import merge as mfs_merge  # noqa: E402
@@ -141,7 +142,7 @@ def _scoreboard(head, states, updated="2026-06-26T00:00:00Z", mode="commit", mer
     if mode is not None:
         payload["mode"] = mode
     meta = "<!--tauceti-meta:v1 " + json.dumps(payload) + "-->"
-    return [{"body": "<!--tauceti-scoreboard-->\n" + meta, "updated_at": updated}]
+    return [{"body": "<!--tauceti-scoreboard-->\n" + meta, "updated_at": updated, "author": "reviewer"}]
 
 
 def _marker(head, expires_at):
@@ -777,7 +778,7 @@ def test_merge_base_is_rechecked_right_before_enqueue():
     assert run(MB, MB, after_mb="e" * 40) == (1, 1)
     assert run(MB, MB, after_mb="") == (1, 1)
 
-def test_up_to_date_eviction_waits_for_human_without_worker_request():
+def test_up_to_date_eviction_waits_for_repair_without_worker_request():
     from types import SimpleNamespace
     from unittest.mock import patch
     head, comments = "a" * 40, []

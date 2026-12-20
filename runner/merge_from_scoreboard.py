@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Compute the auto-merge decision from the PR's scoreboard COMMENTS (the live verdict source).
 
-Any reviewer — the worker, or anyone running tauceti-review — posts a scoreboard comment on the PR
+A reviewer — a worker, or a team member running tauceti-review — posts a scoreboard comment on the PR
 carrying a `<!--tauceti-meta:v1 {...}-->` block with `head_sha` and a full per-rubric `states` map. The
 newest completed scoreboard at the current head is the verdict: a later completed review supersedes
 an earlier one instead of making every disagreement a permanent veto. A later blocking scoreboard
 makes the review state unsafe and the reconciler dequeues the PR. It is mergeable when that
 completed review state is safe and the shared `decide_merge` rule also holds (build green, TauCeti/-only + allowed
-root/pins, bump-guard for a pin). This is the "no bar" model: trust is the posted comment itself, so a
-contributor with no repo write can still have their review count. The HARD boundary that a forged
-scoreboard cannot bypass remains the CI build + scope + axiom audit + bump-guard checks.
+root/pins, bump-guard for a pin). Only scoreboards posted by a signer count (runner/signers.py: the
+members of the configured team, plus the review Apps); anyone else's board is ignored. The CI build +
+scope + axiom audit + bump-guard checks still apply on top.
 
 For comments whose meta predates the `states` field, fall back to reading the rendered scoreboard
 table (one row per rubric; the 3rd cell is the state word). Writes `merge.json` like before.
@@ -22,170 +22,54 @@ import argparse
 import os
 import json
 import pathlib
-import re
 import subprocess
 import sys
-
-from merge import read_paths
-from review import DEFAULT_RUBRICS, decide_merge
-
-SCOREBOARD_MARKER = "<!--tauceti-scoreboard-->"
-META_RE = re.compile(r"<!--tauceti-meta:v1 (.*?)-->", re.S)
-# A rendered scoreboard row: | <icon> | [rubric](url) | <state word> | `judge` | summary |
-TABLE_ROW_RE = re.compile(r"^\|[^|]*\|\s*\[?([a-z0-9-]+)\]?[^|]*\|\s*([^|]+?)\s*\|", re.M)
-WORD_STATE = {"approved": "green", "changes requested": "blocking_request",
-              "blocked": "blocking_block", "stale (re-run pending)": "stale",
-              "not yet run": "absent", "error": "error"}
-
 
 if os.environ.get("TAUCETI_CONF") or any(arg == "--conf" or arg.startswith("--conf=") for arg in sys.argv[1:]):
     from tauceti_tools.project import bootstrap
     bootstrap()
 
-def parse_meta(body):
-    m = META_RE.findall(body or "")
-    if not m:
-        return None
-    try:
-        d = json.loads(m[-1].strip())
-        return d if isinstance(d, dict) else None
-    except json.JSONDecodeError:
-        return None
+from merge import read_paths
+from handoff import DEFAULT_RUBRICS, rubrics_for, table_rubrics
+from admission_policy import (SCOREBOARD_MARKER, META_RE, TABLE_ROW_RE, WORD_STATE,
+                              parse_meta, states_from_table as policy_states_from_table,
+                              current_scoreboards as policy_current_scoreboards,
+                              latest_current_scoreboard as policy_latest_current_scoreboard,
+                              load_comments, default_allow_files,
+                              decide_from_comments as evaluate_admission)
+import signers as scoreboard_signers
+
+DEFAULT_ALLOW = default_allow_files(os.environ.get("TAUCETI_LEAN_ROOT", "TauCeti"))
 
 
 def states_from_table(body):
-    """Fallback for comments whose meta predates `states`: derive per-rubric state from the table."""
-    out = {}
-    for rubric, word in TABLE_ROW_RE.findall(body or ""):
-        w = word.strip().lower()
-        if rubric in DEFAULT_RUBRICS and w in WORD_STATE:
-            out[rubric] = WORD_STATE[w]
-    return out
-
-
-def current_scoreboards(comments, head_sha):
-    """Valid scoreboard comments for this exact head. There is deliberately no author access bar:
-    ordinary contributors' posted reviews count, just as they did in the original merge gate."""
-    out = []
-    for comment in comments:
-        body = comment.get("body") or ""
-        if SCOREBOARD_MARKER not in body:
-            continue
-        meta = parse_meta(body)
-        if meta and meta.get("head_sha") == head_sha:
-            out.append((comment, meta))
-    return out
-
-
-def latest_current_scoreboard(comments, head_sha):
-    """The newest completed scoreboard for this exact head.
-
-    Review init posts an in-progress scoreboard before running models. Ignore those while any
-    completed scoreboard exists: starting a second review must not temporarily replace a green
-    completed verdict with an empty in-progress one. If init is the only current-head scoreboard,
-    retain it and fail closed from its states. Comments normally arrive in creation order; use their
-    update timestamp first and their input position as a deterministic fallback/tie-break.
-    """
-    boards = current_scoreboards(comments, head_sha)
-    if not boards:
-        return None
-    completed = [b for b in boards if b[1].get("mode") != "init"]
-    candidates = completed or boards
-
-    def order(item):
-        index, (comment, meta) = item
-        timestamp = (comment.get("updated_at") or comment.get("created_at")
-                     or meta.get("ts") or "")
-        return timestamp, index
-
-    return max(enumerate(candidates), key=order)[1]
-
-
-# docbuild/docs/references.bib is the bibliography doc-gen4 resolves docstring citations
-# against, so a docstring citing a work no one has entered renders as a bare bracketed key.
-# Filling it in is the same work as writing the docstring. It is BibTeX read only by the pages
-# build — never by Lake or the review harness — so nothing here executes it. TauCeti's own scope
-# guard allows the same single path; both gates must agree for such a PR to merge.
-DEFAULT_ALLOW = [os.environ.get("TAUCETI_LEAN_ROOT", "TauCeti").replace(".", "/") + ".lean", "lake-manifest.json", "lean-toolchain",
-                 "docbuild/docs/references.bib"]
-
-
-def load_comments(text):
-    """Parse a comments file that is either a single JSON array or JSONL (one comment object per line
-    — what `gh api --paginate --jq '.[]|...'` emits across pages, so all comments are seen, not just
-    page 1). Distinguish by the leading bracket: a single JSONL line is itself valid JSON (a dict), so
-    a plain json.loads would silently drop it."""
-    if text.lstrip()[:1] == "[":
-        try:
-            data = json.loads(text)
-            return data if isinstance(data, list) else []
-        except json.JSONDecodeError:
-            return []
-    out = []
-    for line in text.splitlines():
-        line = line.strip()
-        if line:
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return out
+    """Read a legacy rendered scoreboard for the project's rubric names and any being phased in."""
+    return policy_states_from_table(body, table_rubrics())
 
 
 def decide_from_comments(comments, head_sha, required, paths, ci_build, bump_guard,
-                         merge_path_prefix=os.environ.get("TAUCETI_LEAN_ROOT", "TauCeti").replace(".", "/") + "/", merge_allow_file=None, scope="", now=None,
-                         merge_base_sha=""):
-    """The gate shared by merge-only and the sweep.
+                         merge_path_prefix=os.environ.get("TAUCETI_LEAN_ROOT", "TauCeti").replace(".", "/") + "/",
+                         merge_allow_file=None, scope="", now=None, merge_base_sha="", self_tested=False,
+                         signers=None):
+    """CLI configuration adapter for the shared, pure admission evaluator. `signers` defaults to
+    the configured set and raises if it cannot be resolved, so no decision is made without one."""
+    return evaluate_admission(comments, head_sha, required, paths, ci_build, bump_guard,
+                              merge_path_prefix=merge_path_prefix,
+                              merge_allow_file=DEFAULT_ALLOW if merge_allow_file is None else merge_allow_file,
+                              table_rubrics=table_rubrics(),
+                              signers=scoreboard_signers.resolve() if signers is None else signers,
+                              scope=scope, now=now, merge_base_sha=merge_base_sha,
+                              self_tested=self_tested)
 
-    A verdict is bound to the diff it judged, which `head_sha` alone does not pin: retargeting the
-    PR or rewriting the base branch changes the diff under the same head. The diff is fully
-    determined by (merge base, head), and every scoreboard records the merge base it reviewed
-    against (`merge_base_sha`, from the same compare API the merge job asks), so the newest
-    completed scoreboard counts only if that equals `merge_base_sha`, the merge base now. It is
-    stable while the base branch merely advances. A scoreboard without it, or an unknown current
-    merge base, fails closed. `paths` are the PR's changed paths, machine-read
-    (runner/pr_diff.py), never parsed from the patch text.
 
-    `review_safe` is intentionally separate from `merge`: the reconciler should dequeue a PR when
-    its review state becomes unsafe, but should leave a human-queued PR alone when only the automatic
-    path/build policy refuses it. Returns {"review_safe", "merge", "reason", "head_sha"}.
-    """
-    allow = DEFAULT_ALLOW if merge_allow_file is None else merge_allow_file
-    if not required:
-        return {"review_safe": False, "merge": False,
-                "reason": "no rubric set; refusing to merge", "head_sha": head_sha}
-    latest = latest_current_scoreboard(comments, head_sha)
-    if latest is None:
-        return {"review_safe": False, "merge": False,
-                "reason": "no scoreboard comment for the current head; refusing",
-                "head_sha": head_sha}
-    board, meta = latest
-    if meta.get("mode") == "init":
-        # Posted before any model ran this round; whatever states it renders, no verdict for this
-        # head has been completed. Fail closed regardless of the states.
-        return {"review_safe": False, "merge": False,
-                "reason": "no completed scoreboard for the current head yet; waiting",
-                "head_sha": head_sha}
-    if not merge_base_sha or meta.get("merge_base_sha") != merge_base_sha:
-        return {"review_safe": False, "merge": False,
-                "reason": (f"the newest completed scoreboard reviewed the diff from merge base "
-                           f"{(meta.get('merge_base_sha') or 'unrecorded')[:12]}, but the merge "
-                           f"base is now {(merge_base_sha or 'unknown')[:12]}; refusing"),
-                "head_sha": head_sha}
-    raw = meta.get("states")
-    if not isinstance(raw, dict) or not raw:
-        raw = states_from_table(board.get("body"))  # old comment: derive from rendered table
-    states = {r: (raw.get(r) or "absent") for r in required}
-    if not all(states[r] == "green" for r in required):
-        return {"review_safe": False, "merge": False,
-                "reason": "the newest completed scoreboard for the current head is not all-green; "
-                          "refusing",
-                "head_sha": head_sha}
-    states = {r: "green" for r in required}
-    candidates = sorted(required)
-    merge_ok, reason = decide_merge(states, candidates, True, set(paths), head_sha,
-                                    merge_path_prefix, allow, bump_guard, ci_build, scope)
-    return {"review_safe": True, "merge": merge_ok, "reason": reason, "head_sha": head_sha}
+def current_scoreboards(comments, head_sha, signers=None):
+    return policy_current_scoreboards(
+        comments, head_sha, scoreboard_signers.resolve() if signers is None else signers)
+
+
+def latest_current_scoreboard(comments, head_sha, signers=None):
+    return policy_latest_current_scoreboard(
+        comments, head_sha, scoreboard_signers.resolve() if signers is None else signers)
 
 
 def resolve_commit_status(repo, head_sha, context):
@@ -208,8 +92,9 @@ def main():
     ap.add_argument("--pr", required=True)
     ap.add_argument("--head-sha", required=True)
     ap.add_argument("--comments-file", required=True, help="JSON array of the PR's issue comments")
-    ap.add_argument("--rubrics", default=",".join(DEFAULT_RUBRICS),
-                    help="comma list of rubrics that must ALL be green to merge")
+    ap.add_argument("--rubrics", default=None,
+                    help="comma list of rubrics that must ALL be green to merge "
+                         "(default: those the PR is judged against)")
     ap.add_argument("--merge-base-sha", required=True,
                     help="merge base of the PR's base and head now; must match the scoreboard's")
     ap.add_argument("--paths-file", required=True,
@@ -224,7 +109,8 @@ def main():
     ap.add_argument("--conf")
     a = ap.parse_args()
 
-    required = {r for r in a.rubrics.split(",") if r}
+    required = (set(rubrics_for(a.repo, a.pr)) if a.rubrics is None
+                else {r for r in a.rubrics.split(",") if r})
     try:
         text = pathlib.Path(a.comments_file).read_text()
     except OSError:
@@ -234,9 +120,10 @@ def main():
     except OSError:
         paths = set()   # decide_merge refuses an empty path set
     scope = a.scope or resolve_commit_status(a.repo, a.head_sha, "scope")
+    signers = scoreboard_signers.resolve(scoreboard_signers.configured(a.repo))
     out = decide_from_comments(load_comments(text), a.head_sha, required, paths,
                                a.ci_build, a.bump_guard, a.merge_path_prefix, a.merge_allow_file,
-                               scope, merge_base_sha=a.merge_base_sha)
+                               scope, merge_base_sha=a.merge_base_sha, signers=signers)
     print(json.dumps(out))
     if a.merge_decision_file:
         pathlib.Path(a.merge_decision_file).write_text(json.dumps(out))

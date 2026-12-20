@@ -10,22 +10,25 @@ permissions:
 
 jobs:
   tests:
-    runs-on: ${{ github.repository == 'TauCetiProject/TauCetiReview' && fromJSON(format('["nscloud-ubuntu-24.04-amd64-2x4-with-features","namespace-features:github.run-id={0}"]', github.run_id)) || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      # Install the pinned shared configuration, byte-compile, then run price-coverage
+      # Install the shared configuration from TauCetiTools main, byte-compile, then run price-coverage
       # checks (every dispatchable model must be priced; prices.json must be well-formed).
-      - run: python -m pip install "tauceti-tools @ git+https://github.com/TauCetiProject/TauCetiTools@b22318446dcf66776248ed8c19370cd8da396748"
+      - run: python -m pip install "tauceti-tools @ git+https://github.com/TauCetiProject/TauCetiTools@main"
       - run: python -m py_compile runner/*.py
+      - run: python tests/test_ledger.py
       - run: python tests/test_cli.py
       - run: python tests/test_coordinate.py
       - run: python tests/test_scoreboard_metadata.py
       - run: python tests/test_prices.py
       - run: python tests/test_token_accounting.py
       - run: python tests/test_post.py
+      - run: python tests/test_shared_publication.py
+      - run: python tests/test_shared_cli.py
       - run: python tests/test_billing.py
       - run: python tests/test_unchanged_review.py
       - run: python tests/test_completed_handoff.py
@@ -35,7 +38,14 @@ jobs:
       - run: python tests/test_seed_approvals.py
       - run: python tests/test_pr_diff.py
       - run: python tests/test_source_preparation.py
+      - run: python tests/test_source_cache.py
+      - run: python tests/test_tree_snapshots.py
       - run: python tests/test_diff_context.py
+      - run: python tests/test_quality_pass_comments.py
+      - run: python tests/test_admission_policy.py
+      - run: python tests/test_phased_rubrics.py
+      - run: python tests/test_roadmap_reports.py
+      - run: python tests/test_target_coverage.py
       - run: python tests/test_sweep.py
       - run: python tests/test_sweep_budget.py
       - run: python tests/test_direct_merge.py
@@ -43,10 +53,39 @@ jobs:
       - run: python tests/test_eligibility.py
       - run: python tests/test_codex_fallback.py
       - run: python tests/test_reviewer_env.py
+      - run: python tests/test_agy.py
       - run: python tests/test_kiro.py
+      - run: python tests/test_effort.py
       - run: python tests/test_grok.py
       - run: python tests/test_attempt_diagnostics.py
       - run: python tests/test_provider_down.py
+      - run: python tests/test_crash_withhold.py
       - run: python tests/test_tool_trace.py
       - run: python tests/test_sandbox_check.py
       - run: python tests/test_reviewer_no_shell.py
+      - run: python tests/test_prompt_refs.py
+      - run: python tests/test_prompt_cache.py
+      - run: python tests/test_claude_turn_billing.py
+      - run: python tests/test_native_cache_model.py
+      - run: python tests/test_diff_guard_review.py
+
+  # The two-turn Claude transport depends on how Claude Code queues stdin turns, so run the native
+  # release check on the pinned CLI (the version review.yml and shadow-review.yml install) against a
+  # local fake API. Synthetic credentials only; no paid calls.
+  claude-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - run: npm install -g @anthropic-ai/claude-code@2.1.332
+      - name: Check the pin matches the review workflows
+        run: |
+          for f in .github/workflows/review.yml .github/workflows/shadow-review.yml; do
+            grep -q '@anthropic-ai/claude-code@2.1.332 ' "$f" || { echo "::error::$f does not pin Claude Code 2.1.332"; exit 1; }
+          done
+      - run: tests/claude_release_check.sh "$(command -v claude)" python

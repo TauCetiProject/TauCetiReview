@@ -71,7 +71,8 @@ def test_large_prompts_use_stdin_not_argv():
     claude_cmd, claude_kwargs = calls[1]
     assert prompt not in claude_cmd
     assert claude_cmd[1] == "-p", claude_cmd
-    assert claude_kwargs["stdin_text"] == prompt
+    # Claude reads a stream-json user message (see reviewers.claude_input), not the bare text.
+    assert claude_kwargs["stdin_text"] == reviewers.claude_input(prompt)
 
     pi_cmd, pi_kwargs = calls[2]
     assert prompt not in pi_cmd
@@ -198,6 +199,7 @@ def _drive_run_rubric(seq, explicit=False):
     outdir = pathlib.Path(tempfile.mkdtemp())
     a = argparse.Namespace(mode="commit", reply_rubric=None, rubrics_dir="/tmp", tool_cwd="/tmp",
                            code_path="code", repo="r", pr=1, archive_dir=None, dry_run=True, arm="production",
+                           pr_desc_file="",
                            auth="subscription", submitted_by=None, base_sha=None, merge_base_sha=None,
                            rubrics_repo="rr", rubrics_sha=None, rubrics_sha_approx=None)
     ledger = types.SimpleNamespace(set_spent=lambda *a, **k: None, persist=lambda: None)

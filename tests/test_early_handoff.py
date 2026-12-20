@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'runner'))
+os.environ.setdefault('TAUCETI_SCOREBOARD_SIGNERS', 'reviewer')
 cli = importlib.import_module('runner.cli' if os.environ.get('TEST_INSTALLED_CLI') else 'cli')
 import handoff
 from casefile import carry_forward
@@ -92,6 +93,20 @@ class ProbeTests(unittest.TestCase):
                                         env=env), 'unchanged')
             self.assertEqual(snapshot.read_text(), text)
 
+    def test_native_project_snapshot_supplies_engine_rubrics_without_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = pathlib.Path(tmp) / 'project.toml'
+            text = ('schema_version=2\n[forges.native]\nkind="forgejo"\nurl="https://git.example.org"\n'
+                    '[repositories]\ncontent={forge="native",name="Owner/Repo"}\nroadmap="Owner/Roadmap"\n'
+                    '[review]\nrubrics=["custom"]\n')
+            snapshot.write_text(text)
+            env = {'TAUCETI_CONF': 'https://invalid.test/project.toml',
+                   'TAUCETI_CONF_SOURCE': 'https://invalid.test/project.toml',
+                   'TAUCETI_CONF_SNAPSHOT': str(snapshot), 'TAUCETI_RUBRICS': '["wrong"]'}
+            self.assertEqual(self.probe(value={'head_sha': HEAD, 'states': {'custom': 'green'}},
+                                        env=env), 'unchanged')
+            self.assertEqual(snapshot.read_text(), text)
+
     def test_local_publication_obligations_and_carry_forward_are_not_skipped(self):
         for state in ({'pending_publication_head_sha': HEAD},
                       {'state': {'reuse': {'verdict': 'request_changes', 'reviewed_sha': HEAD}}},
@@ -118,7 +133,8 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(self.probe(value=b), 'unchanged')
         self.assertTrue(handoff.can_reuse_completed_review(b, HEAD, handoff.DEFAULT_RUBRICS, {}, {}))
         import merge_from_scoreboard
-        comment = {'body': '<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 ' + json.dumps(b) + '-->'}
+        comment = {'body': '<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 ' + json.dumps(b) + '-->',
+                   'author': 'reviewer'}
         selected = merge_from_scoreboard.latest_current_scoreboard([comment], HEAD)
         self.assertEqual(selected[1]['states'], b['states'])
 
@@ -132,7 +148,7 @@ class CLITests(unittest.TestCase):
                 (store / 'ledger.json').write_text(ledger_text)
             value = board() if value is None else value
             meta = '<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 ' + json.dumps(value) + '-->'
-            facts = [{'id': 7, 'body': meta}]
+            facts = [{'id': 7, 'body': meta, 'user': {'login': 'reviewer'}}]
             events = []
             selected = ROOT
             if old_engine:
@@ -184,6 +200,7 @@ class CLITests(unittest.TestCase):
             stack.enter_context(patch.object(sys, 'argv', argv))
             stack.enter_context(patch.dict(os.environ, {'TAUCETI_REVIEW_RESULT_FILE': str(d / 'result.json')}))
             stack.enter_context(patch.object(cli, 'need'))
+            stack.enter_context(patch.object(cli.publication.post, 'current_login', return_value='test'))
             stack.enter_context(patch.object(cli, 'run', fake_run))
             stack.enter_context(patch.object(cli.subprocess, 'run', sub))
             stack.enter_context(patch.object(cli.shutil, 'which', return_value='/fake/cli'))

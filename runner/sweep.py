@@ -24,8 +24,8 @@ strand forever. This runs on a schedule and re-drives them:
                  head (the queue squash-merges, so the extra merge commit never reaches main).
 
   flag           Fork updates are handed to the worker tending the PR: the upstream App cannot
-                 write contributor forks. If update-branch conflicts (e.g. two PRs added the same declaration), the PR needs
-                 human/worker reconciliation, not a retry: label it `needs-rebase`, comment once, and
+                 write contributor forks. If update-branch conflicts (e.g. two PRs added the same declaration), the PR is
+                 left to the worker rebase, not a retry: label it `needs-rebase`, comment once, and
                  stop at this head. Workers use their existing per-PR rebase budget. A new head
                  retires the request. Also used after repeated evictions when NOT behind main.
 
@@ -55,8 +55,10 @@ import time
 import backend
 import api_budget
 from merge_from_scoreboard import decide_from_comments
+import signers
+from admission_policy import REBASE_MARKER_RE, STALLED_MARKER_RE, rebase_request_heads
 from pr_diff import pr_diff
-from review import DEFAULT_RUBRICS
+from review import rubrics_for
 
 REPO = os.environ.get("REPO", "")
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
@@ -83,8 +85,6 @@ EXHAUSTED_LABEL = "queue-exhausted"
 KEEP_LABELS = {"keep", "hold", "wip", "human", "do-not-close"}
 NEEDS_REBASE_LABEL = "needs-rebase"
 EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
-REBASE_MARKER_RE = re.compile(r"^<!--tauceti-rebase:v1 ([0-9a-f]{40})-->$", re.M)
-STALLED_MARKER_RE = re.compile(r"^<!--tauceti-merge-stalled:v1 ([0-9a-f]{40})-->$", re.M)
 STALLED_COMMENT = (
     "Merge-queue recovery for head `{sha}`: repeated queue evictions, but this branch already "
     "includes current `main`. Diagnose and repair the integration failure; rebasing alone will "
@@ -99,15 +99,6 @@ REBASE_COMMENT = (
     "Workers predating this handoff support need a TauCetiWorker update and restart. "
     "The fork push credential must permit workflow changes inherited from main. "
     "Add `keep` to pause recovery.\n\n<!--tauceti-rebase:v1 {head}-->")
-
-
-def rebase_request_heads(comments, *, stalled=False):
-    """Only trusted sweep/Bors Apps can issue head-bound handoffs to contributor workers."""
-    marker = STALLED_MARKER_RE if stalled else REBASE_MARKER_RE
-    return {head for c in comments if c.get("author") in {"tauceti-review-bot[bot]", "tau-ceti-bors[bot]"}
-            and (c.get("body") or "").startswith("Merge-queue recovery for head `")
-            for head in marker.findall(c.get("body") or "")}
-
 
 
 def gh(args):
@@ -277,7 +268,7 @@ def decide_action(*, merge_ok, in_queue, evictions_at_head, behind, escalate=EVI
             return "update_branch", (f"evicted {evictions_at_head}x at this head and {behind} commit(s) "
                                      "behind main; updating onto main to re-test and re-review")
         return "flag", (f"evicted {evictions_at_head}x at this head but not behind main; "
-                        "needs a human look")
+                        "awaiting integration-failure repair")
     return "enqueue", (f"green and not queued ({evictions_at_head} prior eviction(s) at head); "
                        "re-enqueuing")
 
@@ -706,8 +697,9 @@ def sweep_bors(prs, admit=True):
             mb = merge_base_now(n, head)
             paths = pr_diff(REPO, n, head, mb)
             build, bump, scope = status_states(v.get("statusCheckRollup"))
-            decision = decide_from_comments(comments, head, set(DEFAULT_RUBRICS), paths, build, bump,
-                                            MERGE_PREFIX, scope=scope, merge_base_sha=mb)
+            decision = decide_from_comments(comments, head, set(rubrics_for(REPO, n)), paths, build, bump,
+                                            MERGE_PREFIX, scope=scope, merge_base_sha=mb,
+                                            signers=swept_signers())
             if current_head(n) != head or merge_base_now(n, head) != mb:
                 continue
             if decision.get("review_safe") is not True:
@@ -756,13 +748,14 @@ def sweep_direct(prs):
                 continue
             head = v["headRefOid"]
             comments = gh_jsonl(["api", "--paginate", f"repos/{REPO}/issues/{n}/comments?per_page=100",
-                                 "--jq", ".[] | {body, updated_at, created_at}"])
+                                 "--jq", ".[] | {body, updated_at, created_at, author: .user.login}"])
             cmp = gh_json(["api", f"repos/{REPO}/compare/{v['baseRefOid']}...{head}?per_page=1"])
             mb = cmp["merge_base_commit"]["sha"]
             paths = pr_diff(REPO, n, head, mb)
             build, bump, scope = status_states(v.get("statusCheckRollup"))
-            decision = decide_from_comments(comments, head, set(DEFAULT_RUBRICS), paths,
-                                            build, bump, MERGE_PREFIX, scope=scope, merge_base_sha=mb)
+            decision = decide_from_comments(comments, head, set(rubrics_for(REPO, n)), paths,
+                                            build, bump, MERGE_PREFIX, scope=scope, merge_base_sha=mb,
+                                            signers=swept_signers())
             merge(REPO, n, decision, mb, dry_run=DRY_RUN)
         except api_budget.Exhausted:
             raise
@@ -775,9 +768,24 @@ def sweep_direct(prs):
     return 1 if failures else 0
 
 
+def swept_signers():
+    """The signers of the repository being swept, whichever project the environment names."""
+    return signers.resolve(signers.configured(REPO))
+
+
 def main():
     if not REPO:
         print("merge-sweep: REPO env is required", file=sys.stderr)
+        return 1
+    # Resolve before reading any PR: an unresolved set would read every board as unsigned and
+    # withdraw every queued approval.
+    try:
+        swept_signers()
+    except api_budget.Exhausted:
+        raise
+    except Exception as e:
+        print(f"merge-sweep: scoreboard signers unavailable ({e}); not reconciling", file=sys.stderr)
+        api_budget.check_result(False)
         return 1
     try:
         mode = backend.selected(REPO)["backend"]
@@ -808,7 +816,6 @@ def main():
         return sweep_bors(selected_prs)
     if mode == "unknown":
         return sweep_bors(selected_prs, admit=False)
-    required = set(DEFAULT_RUBRICS)
     failures = 0
     suffix = " [dry-run]" if DRY_RUN else ""
     try:
@@ -890,8 +897,10 @@ def main():
                 raise RuntimeError("no merge base from the compare API")
             paths = pr_diff(REPO, n, head, merge_base)
             ci_build, bump_guard, scope = status_states(v.get("statusCheckRollup"))
+            required = set(rubrics_for(REPO, n))
             decision = decide_from_comments(comments, head, required, paths, ci_build, bump_guard,
-                                            MERGE_PREFIX, scope=scope, merge_base_sha=merge_base)
+                                            MERGE_PREFIX, scope=scope, merge_base_sha=merge_base,
+                                            signers=swept_signers())
             if decision.get("review_safe", True) is not True:
                 failures += not api_budget.check_result(withdraw_both(n, v["id"], head))
                 continue
