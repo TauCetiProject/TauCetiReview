@@ -105,13 +105,15 @@ def test_reviewer_env_agy_fails_closed_when_login_file_absent():
             os.environ,
             {"PATH": os.environ.get("PATH", ""), "HOME": real_home},
             clear=True,
-        ), patch.object(reviewers, "REV_HOME_BASE", base_dir):
+        ), patch.object(reviewers, "REV_HOME_BASE", base_dir), patch.object(
+            reviewers, "_agy_keyring_token", return_value=None
+        ):
             try:
                 reviewers.reviewer_env("agy", {}, subscription=True)
             except ValueError as e:
-                assert "no file-based Antigravity login found" in str(e)
+                assert "no Antigravity login found" in str(e)
             else:
-                raise AssertionError("expected ValueError when no file-based agy login is present")
+                raise AssertionError("expected ValueError when no agy login is present")
             assert list(pathlib.Path(base_dir).iterdir()) == []
 
 
@@ -128,12 +130,12 @@ def test_reviewer_env_agy_rejects_jetski_state_without_oauth_token():
                 clear=True,
             ), patch.object(reviewers, "REV_HOME_BASE", base_dir), patch.object(
                 reviewers.sys, "platform", plat
-            ):
+            ), patch.object(reviewers, "_agy_keyring_token", return_value=None):
                 try:
                     reviewers.reviewer_env("agy", {}, subscription=True)
                 except ValueError as e:
                     msg = str(e)
-                    assert "no file-based Antigravity login found" in msg
+                    assert "no Antigravity login found" in msg
                     assert "antigravity-oauth-token" in msg
                     assert ("Keychain" in msg) is expect_keychain_hint
                 else:
@@ -141,6 +143,157 @@ def test_reviewer_env_agy_rejects_jetski_state_without_oauth_token():
                         f"expected ValueError on {plat} when only jetski_state.pbtxt is present"
                     )
                 assert list(pathlib.Path(base_dir).iterdir()) == []
+
+
+def _fake_agy_keyring(entries, calls):
+    """A stand-in for secret-tool / security that serves `entries` by username."""
+
+    def run(cmd, **_kwargs):
+        if cmd[0] == "secret-tool":
+            assert cmd[:5] == ["secret-tool", "lookup", "service", "gemini", "username"], cmd
+        else:
+            assert cmd[:5] == ["security", "find-generic-password", "-s", "gemini", "-a"] and cmd[-1] == "-w", cmd
+        user = cmd[5]
+        calls.append(user)
+        value = entries.get(user)
+        if isinstance(value, BaseException):
+            raise value
+        if value is None:
+            return SimpleNamespace(returncode=1, stdout="", stderr="not found")
+        return SimpleNamespace(returncode=0, stdout=value + "\n", stderr="")
+
+    return run
+
+
+def test_agy_keyring_token_usernames_and_order():
+    import base64
+
+    legacy = '{"token":{"access_token":"legacy"}}'
+    unified = '{"token":{"access_token":"unified"}}'
+    with tempfile.TemporaryDirectory() as d:
+        plain = pathlib.Path(d) / "plain"
+        plain.mkdir()
+        flagged = pathlib.Path(d) / "flagged"
+        flagged.mkdir()
+        (flagged / "antigravity-unified-session").write_text("")
+        both = {"antigravity": legacy, "antigravity-unified": unified}
+        cases = [
+            ("linux", plain, {"antigravity-unified": unified}, unified, ["antigravity", "antigravity-unified"]),
+            ("darwin", plain, {"antigravity-unified": unified}, unified, ["antigravity", "antigravity-unified"]),
+            ("linux", plain, both, legacy, ["antigravity"]),
+            ("linux", flagged, both, unified, ["antigravity-unified"]),
+            ("darwin", flagged, both, unified, ["antigravity-unified"]),
+            ("linux", flagged, {"antigravity-unified": "not json", "antigravity": legacy}, legacy,
+             ["antigravity-unified", "antigravity"]),
+            ("linux", None, {"antigravity": subprocess.TimeoutExpired(["secret-tool"], 10),
+                             "antigravity-unified": unified}, unified, ["antigravity", "antigravity-unified"]),
+            ("linux", None, {"antigravity": FileNotFoundError("secret-tool")}, None, ["antigravity"]),
+            ("linux", flagged, {"antigravity": "not json"}, None, ["antigravity-unified", "antigravity"]),
+            ("darwin", flagged,
+             {"antigravity-unified": "go-keyring-base64:" + base64.b64encode(unified.encode()).decode()},
+             unified, ["antigravity-unified"]),
+            ("darwin", plain, {"antigravity": "go-keyring-encoded:" + legacy.encode().hex()}, legacy,
+             ["antigravity"]),
+            ("linux", plain, {"antigravity": "{}", "antigravity-unified": "[]"}, None,
+             ["antigravity", "antigravity-unified"]),
+        ]
+        for plat, gemini_dir, entries, want, want_calls in cases:
+            calls = []
+            with patch.object(reviewers.sys, "platform", plat), patch.object(
+                reviewers.subprocess, "run", side_effect=_fake_agy_keyring(entries, calls)
+            ):
+                got = reviewers._agy_keyring_token(gemini_dir)
+            assert got == want and calls == want_calls, (plat, gemini_dir, got, calls)
+
+
+def test_reviewer_env_agy_seeds_token_from_unified_keyring():
+    unified = '{"token":{"access_token":"unified","refresh_token":"rt"}}'
+    with tempfile.TemporaryDirectory() as real_home, tempfile.TemporaryDirectory() as base_dir:
+        gem = pathlib.Path(real_home) / ".gemini"
+        src = gem / "antigravity-cli"
+        src.mkdir(parents=True)
+        (gem / "antigravity-unified-session").write_text("")
+        (src / "installation_id").write_text("inst-123")
+        calls = []
+        with patch.dict(
+            os.environ,
+            {"PATH": os.environ.get("PATH", ""), "HOME": real_home},
+            clear=True,
+        ), patch.object(reviewers, "REV_HOME_BASE", base_dir), patch.object(
+            reviewers.sys, "platform", "linux"
+        ), patch.object(
+            reviewers.subprocess, "run", side_effect=_fake_agy_keyring({"antigravity-unified": unified}, calls)
+        ):
+            rev_env, isolated = reviewers.reviewer_env("agy", {}, subscription=True)
+            try:
+                copied_dir = pathlib.Path(rev_env["HOME"]) / ".gemini" / "antigravity-cli"
+                tok = copied_dir / "antigravity-oauth-token"
+                assert tok.read_text() == unified
+                assert tok.stat().st_mode & 0o777 == 0o600
+                assert (copied_dir / "installation_id").read_text() == "inst-123"
+                assert calls == ["antigravity-unified"]
+                # The operator's own login is left alone, and the flag stays out of the clean room.
+                assert not (src / "antigravity-oauth-token").exists()
+                assert not (pathlib.Path(rev_env["HOME"]) / ".gemini" / "antigravity-unified-session").exists()
+            finally:
+                reviewers.cleanup_rev_home(isolated)
+
+
+def test_reviewer_env_agy_keyring_only_for_the_login_users_home():
+    unified = '{"token":{"access_token":"unified"}}'
+    with tempfile.TemporaryDirectory() as real_home, tempfile.TemporaryDirectory() as other_home, \
+            tempfile.TemporaryDirectory() as base_dir:
+        # A token file wins: the keyring is not consulted.
+        src = pathlib.Path(real_home) / ".gemini" / "antigravity-cli"
+        src.mkdir(parents=True)
+        (src / "antigravity-oauth-token").write_text('{"token":{"access_token":"file"}}')
+        calls = []
+        with patch.dict(
+            os.environ, {"PATH": os.environ.get("PATH", ""), "HOME": real_home}, clear=True
+        ), patch.object(reviewers, "REV_HOME_BASE", base_dir), patch.object(reviewers.sys, "platform", "linux"), \
+                patch.object(reviewers.subprocess, "run",
+                             side_effect=_fake_agy_keyring({"antigravity-unified": unified}, calls)):
+            rev_env, isolated = reviewers.reviewer_env("agy", {}, subscription=True)
+            try:
+                tok = pathlib.Path(rev_env["HOME"]) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+                assert json.loads(tok.read_text()) == {"token": {"access_token": "file"}}
+                assert calls == []
+            finally:
+                reviewers.cleanup_rev_home(isolated)
+        # $TAUCETI_AGY_HOME elsewhere without a token file fails closed; the keyring is not read.
+        calls = []
+        with patch.dict(
+            os.environ,
+            {"PATH": os.environ.get("PATH", ""), "HOME": real_home, "TAUCETI_AGY_HOME": other_home},
+            clear=True,
+        ), patch.object(reviewers, "REV_HOME_BASE", base_dir), patch.object(reviewers.sys, "platform", "linux"), \
+                patch.object(reviewers.subprocess, "run",
+                             side_effect=_fake_agy_keyring({"antigravity-unified": unified}, calls)):
+            try:
+                reviewers.reviewer_env("agy", {}, subscription=True)
+            except ValueError as e:
+                assert "no Antigravity login found" in str(e)
+            else:
+                raise AssertionError("expected ValueError for a $TAUCETI_AGY_HOME without a token file")
+            assert calls == []
+            assert list(pathlib.Path(base_dir).iterdir()) == []
+        # $TAUCETI_AGY_HOME naming the login user's own home still uses the keyring.
+        (src / "antigravity-oauth-token").unlink()
+        calls = []
+        with patch.dict(
+            os.environ,
+            {"PATH": os.environ.get("PATH", ""), "HOME": real_home, "TAUCETI_AGY_HOME": real_home},
+            clear=True,
+        ), patch.object(reviewers, "REV_HOME_BASE", base_dir), patch.object(reviewers.sys, "platform", "linux"), \
+                patch.object(reviewers.subprocess, "run",
+                             side_effect=_fake_agy_keyring({"antigravity-unified": unified}, calls)):
+            rev_env, isolated = reviewers.reviewer_env("agy", {}, subscription=True)
+            try:
+                tok = pathlib.Path(rev_env["HOME"]) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+                assert tok.read_text() == unified
+                assert calls == ["antigravity", "antigravity-unified"]
+            finally:
+                reviewers.cleanup_rev_home(isolated)
 
 
 def test_reviewer_env_agy_forwards_loopback_oauth_proxy_only_in_container():
@@ -862,6 +1015,14 @@ if __name__ == "__main__":
     print("ok  test_reviewer_env_agy_copies_file_oauth_token_without_jetski_state")
     test_reviewer_env_agy_fails_closed_when_login_file_absent()
     print("ok  test_reviewer_env_agy_fails_closed_when_login_file_absent")
+    test_reviewer_env_agy_rejects_jetski_state_without_oauth_token()
+    print("ok  test_reviewer_env_agy_rejects_jetski_state_without_oauth_token")
+    test_agy_keyring_token_usernames_and_order()
+    print("ok  test_agy_keyring_token_usernames_and_order")
+    test_reviewer_env_agy_seeds_token_from_unified_keyring()
+    print("ok  test_reviewer_env_agy_seeds_token_from_unified_keyring")
+    test_reviewer_env_agy_keyring_only_for_the_login_users_home()
+    print("ok  test_reviewer_env_agy_keyring_only_for_the_login_users_home")
     test_reviewer_env_agy_forwards_loopback_oauth_proxy_only_in_container()
     print("ok  test_reviewer_env_agy_forwards_loopback_oauth_proxy_only_in_container")
     test_review_guard_policy()

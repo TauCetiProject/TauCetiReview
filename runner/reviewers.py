@@ -2,7 +2,7 @@
 
 Run as a script (runner/ on sys.path), so imports are flat siblings, not package-relative."""
 
-import functools, json, math, os, pathlib, re, secrets, shlex, shutil, sqlite3, subprocess, sys, tempfile, threading, time
+import base64, functools, json, math, os, pathlib, re, secrets, shlex, shutil, sqlite3, subprocess, sys, tempfile, threading, time
 from contextlib import closing, contextmanager
 from urllib.parse import quote
 
@@ -266,6 +266,102 @@ def _copy_agy_auth(src_dir, dst_dir):
             dst.chmod(0o600)
 
 
+# Without a token file, `agy` keeps its OAuth JSON in the OS keyring under service "gemini": a
+# legacy Google sign-in under username "antigravity", the unified sign-in of agy 1.6 (Google,
+# Workspace or GCP) under "antigravity-unified", marked by ~/.gemini/antigravity-unified-session.
+# Same lookup as TauCetiWorker's tauceti_worker/agents.py `_agy_keyring_lookup`.
+_AGY_KEYRING_USERS = ("antigravity", "antigravity-unified")
+_AGY_UNIFIED_SESSION_FLAG = "antigravity-unified-session"
+_GO_KEYRING_B64_PREFIX = "go-keyring-base64:"
+_GO_KEYRING_HEX_PREFIX = "go-keyring-encoded:"  # older go-keyring releases wrote hex
+
+
+def _agy_token_json(raw):
+    """Return `raw` when it is a non-empty JSON object (an agy OAuth token), else None."""
+    text = (raw or "").strip()
+    if text.startswith(_GO_KEYRING_B64_PREFIX) or text.startswith(_GO_KEYRING_HEX_PREFIX):
+        try:
+            if text.startswith(_GO_KEYRING_B64_PREFIX):
+                text = base64.b64decode(text[len(_GO_KEYRING_B64_PREFIX) :].strip(), validate=True).decode("utf-8")
+            else:
+                text = bytes.fromhex(text[len(_GO_KEYRING_HEX_PREFIX) :].strip()).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    return text if isinstance(parsed, dict) and parsed else None
+
+
+def _agy_keyring_token(gemini_dir=None):
+    """Read Antigravity's OAuth JSON from the OS keyring, or None.
+
+    Both usernames are tried, the one named by `gemini_dir`'s unified-session flag first, so a
+    stale entry from an earlier sign-in does not win while the current one is readable. A missing
+    keyring tool ends the lookup; a timeout or an unusable entry moves on to the other username."""
+    users = _AGY_KEYRING_USERS
+    if gemini_dir is not None and (pathlib.Path(gemini_dir) / _AGY_UNIFIED_SESSION_FLAG).exists():
+        users = tuple(reversed(users))
+    if sys.platform.startswith("linux"):
+        env = dict(os.environ)
+        if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+            bus = pathlib.Path(f"/run/user/{os.getuid()}/bus")
+            if bus.exists():
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+
+        def command(user):
+            return ["secret-tool", "lookup", "service", "gemini", "username", user]
+
+    elif sys.platform == "darwin":
+        env = None
+
+        def command(user):
+            return ["security", "find-generic-password", "-s", "gemini", "-a", user, "-w"]
+
+    else:
+        return None
+    for user in users:
+        try:
+            proc = subprocess.run(
+                command(user), env=env, capture_output=True, text=True, errors="replace", timeout=10
+            )
+        except OSError:
+            return None
+        except subprocess.SubprocessError:
+            continue
+        if proc.returncode != 0:
+            continue
+        token = _agy_token_json(proc.stdout)
+        if token is not None:
+            return token
+    return None
+
+
+def _agy_keyring_allowed():
+    """The keyring holds the login user's own sign-in, so it stands in for a missing token file only
+    when the source home is that user's home. A $TAUCETI_AGY_HOME elsewhere (e.g. a dedicated
+    reviewer account) without a token file fails closed instead of borrowing the operator's login."""
+    configured = (os.environ.get("TAUCETI_AGY_HOME") or "").strip()
+    if not configured:
+        return True
+    try:
+        return pathlib.Path(configured).resolve() == pathlib.Path(os.path.expanduser("~")).resolve()
+    except OSError:
+        return False
+
+
+def _write_agy_token(dst_dir, token):
+    """Write an OAuth JSON token into the isolated reviewer HOME's agy directory, mode 0600."""
+    dst_dir = pathlib.Path(dst_dir)
+    dst_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    dst = dst_dir / "antigravity-oauth-token"
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(token)
+    dst.chmod(0o600)
+
+
 def exact_kiro_model(model):
     """Return a non-Auto Kiro model id or reject the dispatch."""
     model = (model or "").strip()
@@ -425,20 +521,39 @@ def reviewer_env(provider, keys, subscription=False):
         # or conversations leak into the review, failing closed if no file-based login exists.
         if subscription:
             src_dir = _agy_auth_dir()
-            if (src_dir / "antigravity-oauth-token").is_file():
+            has_token_file = (src_dir / "antigravity-oauth-token").is_file()
+            keyring_token = None
+            if not has_token_file and _agy_keyring_allowed():
+                try:
+                    keyring_token = _agy_keyring_token(src_dir.parent)
+                except Exception:
+                    cleanup_rev_home(home)
+                    raise
+            if has_token_file:
                 _copy_agy_auth(src_dir, _agy_auth_dir(home))
+            elif keyring_token is not None:
+                # Only the isolated HOME gets the file; the operator's own login stays as it is.
+                try:
+                    _copy_agy_auth(src_dir, _agy_auth_dir(home))
+                    # A token file that appeared during the lookup was just copied and wins.
+                    if not (_agy_auth_dir(home) / "antigravity-oauth-token").exists():
+                        _write_agy_token(_agy_auth_dir(home), keyring_token)
+                except Exception:
+                    cleanup_rev_home(home)
+                    raise
             else:
                 cleanup_rev_home(home)
                 if sys.platform == "darwin" and (src_dir / "jetski_state.pbtxt").is_file():
                     raise ValueError(
-                        f"no file-based Antigravity login found under {src_dir}: "
-                        "missing antigravity-oauth-token (jetski_state.pbtxt has no OAuth token; "
-                        "on macOS `agy` uses Keychain, which the isolated review HOME cannot read "
-                        "— provide a file-based antigravity-oauth-token or set $TAUCETI_AGY_HOME)"
+                        f"no Antigravity login found under {src_dir}: "
+                        "missing antigravity-oauth-token (jetski_state.pbtxt has no OAuth token) "
+                        "and no Keychain item for service gemini, account antigravity or antigravity-unified "
+                        "— sign in with `agy`, provide a file-based antigravity-oauth-token or set $TAUCETI_AGY_HOME"
                     )
                 raise ValueError(
-                    f"no file-based Antigravity login found under {src_dir} "
-                    "(missing antigravity-oauth-token; sign in with `agy` or set $TAUCETI_AGY_HOME)"
+                    f"no Antigravity login found under {src_dir} "
+                    "(missing antigravity-oauth-token and no OS keyring entry for service gemini; "
+                    "sign in with `agy` or set $TAUCETI_AGY_HOME)"
                 )
         if _agy_disable_inner_sandbox():
             env["TAUCETI_AGY_DISABLE_INNER_SANDBOX"] = "1"
