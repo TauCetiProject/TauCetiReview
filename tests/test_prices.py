@@ -162,6 +162,7 @@ def test_the_rates_in_force_are_the_providers_list_prices():
         "deepseek/deepseek-v4-pro": (0.435, 0.87, 0.004),
         "minimax/minimax-m3":       (0.3,   1.2,  0.3),
         "x-ai/grok-4.3":            (1.25,  2.5,  1.25),
+        "x-ai/grok-4.7":            (2.0,   6.0,  0.5),
     }
     assert sorted(expected) == sorted(review._PRICE_WINDOWS), (
         "a model was added to or removed from prices.json without updating this list: "
