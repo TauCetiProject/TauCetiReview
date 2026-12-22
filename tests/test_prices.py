@@ -116,10 +116,10 @@ def test_write_rates_are_their_providers_published_multiple_of_the_input_rate():
 def _long_context_terms(model):
     """(threshold, {field: multiple of the standard rate}) for `model`'s provider. OpenAI states
     its >272K tier as 2x input and 1.5x output, and discounts cache reads from the tier's own
-    input rate. OpenRouter's x-ai/grok tiers start at 200K prompt tokens (inclusive, so the
-    exclusive threshold is 199999) and double input, output and cache reads alike."""
+    input rate. OpenRouter's x-ai/grok tiers apply over 200K prompt tokens and double input,
+    output and cache reads alike."""
     if model.startswith("x-ai/"):
-        return 199999, {"input": 2.0, "output": 2.0, "cache_read": 2.0}
+        return 200000, {"input": 2.0, "output": 2.0, "cache_read": 2.0}
     return 272000, {"input": 2.0, "output": 1.5, "cache_read": 2.0}
 
 
@@ -146,7 +146,7 @@ def test_long_context_tier_is_its_providers_multiple_of_the_standard_rates():
 
 def test_grok_long_context_tiers_are_openrouters_200k_rates():
     """Literal, like the list-price check below: OpenRouter's models API states each grok
-    model's >=200K-token override as absolute rates. Without the tier, a 200K-token grok
+    model's 200K-token override as absolute rates. Without the tier, a 200K-token grok
     review is costed at half its real price."""
     expected = {
         "x-ai/grok-4.3": (2.5, 5.0,  0.4),
@@ -159,14 +159,16 @@ def test_grok_long_context_tiers_are_openrouters_200k_rates():
             f"{model} long-context tier {lc}, expected {(pin, pout, pcache)}")
 
 
-def test_a_200k_token_grok_prompt_bills_at_the_long_context_tier():
-    """OpenRouter's tier starts AT 200K prompt tokens, and cost_from_window escalates only when
-    input exceeds the threshold, so 200000 tokens must escalate and 199999 must not."""
+def test_a_grok_prompt_over_200k_tokens_bills_at_the_long_context_tier():
+    """OpenRouter applies a `min_prompt_tokens` override to prompts over that count, and
+    cost_from_window escalates the whole request, cached input and output included."""
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
     from runner import costs
     win = review._PRICE_WINDOWS["x-ai/grok-4.7"][-1]
-    assert costs.cost_from_window(win, 200_000, 0, 0) == 200_000 * 4.0 / 1e6
-    assert costs.cost_from_window(win, 199_999, 0, 0) == 199_999 * 2.0 / 1e6
+    assert abs(costs.cost_from_window(win, 200_001, 1_000, 10)
+               - (199_001 * 4.0 + 1_000 * 1.0 + 10 * 12.0) / 1e6) < 1e-12
+    assert abs(costs.cost_from_window(win, 200_000, 1_000, 10)
+               - (199_000 * 2.0 + 1_000 * 0.5 + 10 * 6.0) / 1e6) < 1e-12
 
 
 def test_the_rates_in_force_are_the_providers_list_prices():
