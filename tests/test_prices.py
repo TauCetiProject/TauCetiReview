@@ -144,7 +144,10 @@ def test_the_rates_in_force_are_the_providers_list_prices():
         "claude-opus-4-8":          (5.0,   25.0, 0.5),
         "claude-opus-5":            (5.0,   25.0, 0.5),
         "claude-opus-5-5":          (4.0,   20.0, 0.2),
+        "claude-opus-5-6":          (4.0,   20.0, 0.2),
         "claude-sonnet-4-6":        (3.0,   15.0, 0.3),
+        "claude-sonnet-5-5":        (2.0,   10.0, 0.1),
+        "claude-sonnet-5-6":        (2.0,   10.0, 0.1),
         "claude-fable-5":           (10.0,  50.0, 1.0),
         "claude-fable-5-1":         (10.0,  50.0, 0.25),
         "claude-haiku-4-5":         (1.0,   5.0,  0.1),
@@ -159,6 +162,7 @@ def test_the_rates_in_force_are_the_providers_list_prices():
         "deepseek/deepseek-v4-pro": (0.435, 0.87, 0.004),
         "minimax/minimax-m3":       (0.3,   1.2,  0.3),
         "x-ai/grok-4.3":            (1.25,  2.5,  1.25),
+        "x-ai/grok-4.7":            (2.0,   6.0,  0.5),
     }
     assert sorted(expected) == sorted(review._PRICE_WINDOWS), (
         "a model was added to or removed from prices.json without updating this list: "
@@ -199,8 +203,10 @@ def test_unpriced_model_inherits_from_the_newest_model_on_its_line():
     these when a newer Sol or Opus is priced."""
     assert pricing.rates("gpt-99-sol")[3] == "gpt-6.2-sol"
     assert pricing.rates("gpt-99-sol")[:3] == (2.0, 10.0, 0.1)
-    assert pricing.rates("claude-opus-9-9")[3] == "claude-opus-5-5"
+    assert pricing.rates("claude-opus-9-9")[3] == "claude-opus-5-6"
     assert pricing.rates("claude-opus-9-9")[:3] == (4.0, 20.0, 0.2)
+    assert pricing.rates("claude-sonnet-9-9")[3] == "claude-sonnet-5-6"
+    assert pricing.rates("claude-sonnet-9-9")[:3] == (2.0, 10.0, 0.1)
 
 
 def test_newest_sibling_prefers_the_newest_release_not_the_newest_reprice():
