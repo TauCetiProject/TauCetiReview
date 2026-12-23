@@ -32,6 +32,20 @@ REAL_UNAVAILABLE_STDOUT = (
     'Codex with a ChatGPT account.\\"}}"}}\n'
 )
 
+# Verbatim stdout from codex-cli 0.169.1 on a free ChatGPT account. Newer clients (0.165.0 on) print the
+# refusal as a plain message, with no status and no JSON payload.
+REAL_PLAIN_UNAVAILABLE_STDOUT = (
+    '{"type":"thread.started","thread_id":"01a2a13c-6b4f-7ea3-8154-ec1a87965025"}\n'
+    '{"type":"item.completed","item":{"id":"item_0","type":"error","message":'
+    '"Model metadata for `gpt-6.2-sol` not found. Defaulting to fallback metadata; this can degrade '
+    'performance and cause issues."}}\n'
+    '{"type":"turn.started"}\n'
+    '{"type":"error","message":"The \'gpt-6.2-sol\' model is not supported when using Codex with a '
+    'ChatGPT account."}\n'
+    '{"type":"turn.failed","error":{"message":"The \'gpt-6.2-sol\' model is not supported when using '
+    'Codex with a ChatGPT account."}}\n'
+)
+
 
 def _run_codex_with_stdout(stdout, returncode=1, stderr=""):
     """Drive run_codex over canned codex output by stubbing sh() — exercises the real event/status parse."""
@@ -112,6 +126,25 @@ def test_run_codex_parses_status_and_message_from_real_output():
     assert out.get("error_status") == 400, f"terminal 400 must be parsed, got {out.get('error_status')!r}"
     assert "not supported when using Codex" in (out.get("error_message") or ""), out.get("error_message")
     assert reviewers.codex_model_unavailable(out), "real unavailable-model output must classify as unavailable"
+
+
+def test_run_codex_recognizes_the_plain_text_refusal():
+    out = _run_codex_with_stdout(REAL_PLAIN_UNAVAILABLE_STDOUT)
+    assert out.get("error_status") is None, out.get("error_status")
+    assert out.get("error_message") == (
+        "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.")
+    assert reviewers.codex_model_unavailable(out)
+
+
+def test_an_outdated_cli_is_a_model_refusal():
+    # Wording reported in openai/codex#60686, there with HTTP 400 invalid_request_error.
+    message = ("The 'gpt-6.1-sol' model requires a newer version of Codex. "
+               "Please upgrade to the latest app or CLI and try again.")
+    for status in (400, None):
+        assert reviewers.codex_model_unavailable(
+            {"returncode": 1, "error_status": status, "error_message": message}), status
+    assert not reviewers.codex_model_unavailable(
+        {"returncode": 1, "error_status": 503, "error_message": message})
 
 
 def test_run_codex_survives_malformed_payloads():
