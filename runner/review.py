@@ -544,8 +544,8 @@ def run_rubric(ctx, rubric):
     cost = res.get("cost_usd") or 0.0
     requested = model
     downgraded = False
-    # Seamless codex model downgrade: the default model (Sol) needs a paid ChatGPT tier; a Free/Go
-    # subscription gets Terra and would otherwise fail EVERY codex rubric. Only the DEFAULT model
+    # Seamless codex model downgrade: an account or Codex CLI without the default model (Sol) gets
+    # Terra and would otherwise fail EVERY codex rubric. Only the DEFAULT model
     # auto-falls-back — an explicit --codex-model pin is honored as chosen. Codex has been seen to wrap
     # a TRANSIENT server error in the same "model not supported" 400 an entitlement failure uses
     # (openai/codex#14190), so reconfirm on the same model before downgrading: a transient rejection
@@ -570,8 +570,8 @@ def run_rubric(ctx, rubric):
     # CODEX_MODEL every run, so Sol is re-probed next run. (dispatch_models lists the fallback and a
     # test enforces its price, so this routes to a priced model.)
     if downgraded and has_verdict(res):
-        print(f"[{rubric}] codex model {requested} unavailable to this account — using {model} for "
-              f"the rest of this run", file=sys.stderr)
+        print(f"[{rubric}] codex model {requested} unavailable to this account or Codex CLI version — "
+              f"using {model} for the rest of this run", file=sys.stderr)
         runners[provider] = (fn, model)
     # A stable per-execution id: readable prefix + a short hash of the identifying fields.
     rid = hashlib.sha256("|".join(
