@@ -36,6 +36,8 @@ On your `PATH`, all logged in:
   `--require-claude-config-file` also requires a file when the directory is unset (using
   `~/.claude`), refusing native login fallback. This explicit compatibility flag is forwarded to
   the engine, so older CLIs or pinned engines reject it before any model inference.
+- The default Codex model, `gpt-6.2-sol`, needs Codex 0.166.0 or later and a plan that includes it.
+  If either is missing, Codex reviews fall back to `gpt-5.6-terra`.
 - For explicit Kiro reviews, `kiro-cli` signed in with `kiro-cli login` (or a
   headless `KIRO_API_KEY`). Kiro is never auto-drawn.
 - Python ≥ 3.10.

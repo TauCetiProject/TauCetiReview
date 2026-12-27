@@ -1033,6 +1033,7 @@ def _run_claude_once(prompt, cwd, model, env, transport, effort=None):
 _CODEX_MODEL_ERR_STATUS = {400, 403, 404}
 _CODEX_MODEL_MSG = re.compile(
     r"not supported when using codex"                         # observed 0.144 wording (unsupported/unentitled)
+    r"|model requires a newer version of codex"               # outdated CLI (openai/codex#60686)
     r"|does not exist or you do not have access"              # OpenAI's canonical 404 wording
     r"|(?:no|do not have) access to (?:this )?model"
     r"|model[_ ]not[_ ]found|model metadata for .*? not found"

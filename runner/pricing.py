@@ -7,11 +7,12 @@ import datetime, hashlib, json, os, pathlib, re, sys
 
 CLAUDE_MODEL = "claude-opus-5-5"
 
-CODEX_MODEL = "gpt-6.1-sol"
+CODEX_MODEL = "gpt-6.2-sol"
 
-# When the default codex model isn't available to the account, run_one downgrades to this one mid-run
-# rather than failing every codex rubric: Sol needs a paid ChatGPT tier, while Free/Go subscriptions
-# get Terra. Always kept priced — dispatch_models() lists it and the price-sync test enforces coverage.
+# When the default codex model isn't available to the account or its Codex CLI, run_one downgrades to
+# this one mid-run rather than failing every codex rubric. gpt-6.2-sol needs Codex 0.166.0 or later and
+# a plan that includes it; the refusal may not say which is missing. Always kept priced —
+# dispatch_models() lists it and the price-sync test enforces coverage.
 CODEX_FALLBACK_MODEL = "gpt-5.6-terra"
 
 # Kiro is an explicit-only subscription reviewer. Keep its default exact so Kiro's
