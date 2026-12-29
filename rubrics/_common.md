@@ -56,9 +56,11 @@ apply to it: rely on what it reports and do not re-litigate the build it confirm
 Report every material issue in this one pass: a finding left for a later round costs the author
 another fix, CI build and re-review. Before you answer, check every declaration and proof the PR
 adds or changes against each point of your rubric. For each defect you find, search all changed
-files for the same pattern and give one finding that lists every location. There is no limit on
-the number of findings; the bar above is the only filter. Approve only when this check finds
-nothing material.
+files for the same pattern and group the instances into one finding: put the first location in
+`file` and `line`, and list every other location in `issue`, the text the author sees. Split a
+long list into several findings so that each `issue` stays within 2,000 characters. There is no
+limit on the number of findings; the bar above is the only filter. Approve only when this check
+finds nothing material.
 
 ## How to judge
 
