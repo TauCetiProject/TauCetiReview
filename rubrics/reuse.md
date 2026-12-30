@@ -38,7 +38,9 @@ If there are unnecessary duplications as public and private APIs, explain the ov
 Make sure that all assertions about duplication are backed up by explicit references based
 on your grep searches; don't ask the author to search themselves.
 Not every hit is a defect: Mathlib itself keeps per-type restatements of generic lemmas, and
-a specialization with genuine consumers can earn its place.
+a specialization with genuine consumers can earn its place. Do not request changes just to
+shorten a brief, clear proof when no library abstraction or non-trivial machinery is being
+re-derived.
 
 For characteristic lemmas (`*_def`, `*_apply`, `mem_*_iff`), claim duplication only by showing
 how consumers can use an existing public theorem without unfolding the characterized definition.
@@ -46,7 +48,7 @@ how consumers can use an existing public theorem without unfolding the character
 ## Verdict
 
 - `block` on a declaration an existing one directly replaces.
-- `request_changes` for reprovable results, special cases, or parallel APIs, and for proofs,
-  definitions, or scaffolding that re-derive what a located lemma, combinator, or earlier
-  line already provides.
+- `request_changes` for reprovable results, special cases, or parallel APIs, and for
+  non-trivial proofs, definitions, or scaffolding that re-derive what a located lemma,
+  combinator, or earlier line already provides.
 - `approve` when the PR adds genuinely new material and reuses existing API where it can.
