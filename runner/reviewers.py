@@ -580,7 +580,7 @@ def reviewer_env(provider, keys, subscription=False):
         os.mkdir(env["TMPDIR"], mode=0o700)
         if subscription:
             # Seed only the ChatGPT login; no personal AGENTS.md / config.toml.
-            configured = os.environ.get("CODEX_HOME")
+            configured = os.environ.get("CODEX_HOME", "").strip()
             source_home = pathlib.Path(configured) if configured else pathlib.Path.home() / ".codex"
             src = source_home / "auth.json"
             if configured or src.is_file():

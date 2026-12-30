@@ -339,6 +339,33 @@ def test_unusable_explicit_file_refuses_before_mixed_provider_round_preparation(
         assert "Traceback" not in err.getvalue()
 
 
+def test_unusable_codex_home_refuses_before_mixed_provider_round_preparation():
+    import contextlib
+    import io
+    import review
+
+    with tempfile.TemporaryDirectory() as directory:
+        err = io.StringIO()
+        root = pathlib.Path(directory)
+        argv = ["review", "--repo", "o/r", "--pr", "1", "--providers", "claude,codex", "--auth", "subscription",
+                "--store", str(root / "store"), "--rubrics-dir", "/not/a/rubric/directory",
+                "--diff-file", "/not/a/diff", "--tool-cwd", directory]
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR="", CODEX_HOME=str(root / "missing")), \
+                patch.object(reviewers, "REV_HOME_BASE", str(root / "reviewers")), \
+                patch.object(sys, "argv", argv), \
+                patch.object(review, "run_rubric", side_effect=AssertionError("must not infer")), \
+                contextlib.redirect_stderr(err):
+            try:
+                review.main()
+                raise AssertionError("missing Codex login unexpectedly accepted")
+            except SystemExit as error:
+                assert error.code == review.PROVIDER_DOWN_EXIT
+        assert not (root / "store").exists()
+        assert not list((root / "reviewers").iterdir())
+        assert "review aborted: reviewer authentication failed" in err.getvalue()
+        assert "Traceback" not in err.getvalue()
+
+
 def test_explicit_access_only_file_validates_supplied_expiry():
     from unittest.mock import patch
     import time

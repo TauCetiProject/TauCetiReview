@@ -270,8 +270,9 @@ part of the merge gate and a reviewer needs no TauCetiData write access for a po
   unreadable explicit file stops preparation before any provider runs, rather than selecting the
   operator's login. Explicit directories therefore select the file route even on macOS; if you
   previously used such a directory only for a Keychain login, unset it for the legacy login route
-  or provide a dedicated agent file. This file route does not implement the separate exported-token
-  route proposed in PR #234. The
+  or provide a dedicated agent file. An explicit `CODEX_HOME` selects its `auth.json` in the same
+  way: only that file is copied, and a missing or unreadable one stops preparation. The
+  Claude file route does not implement the separate exported-token route proposed in PR #234. The
   separate `TAUCETI_CLAUDE_USAGE_CREDENTIALS` login is never copied or passed to a reviewer.
   With no configured directory or credential file, macOS falls back to
   your real HOME and prints a note; pass `--auth api` with a key for a guaranteed clean room there.
