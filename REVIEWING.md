@@ -268,7 +268,9 @@ part of the merge gate and a reviewer needs no TauCetiData write access for a po
   setup. (The repo's own in-tree `CLAUDE.md` is still visible, as part of the code under review.)
   An explicit `CLAUDE_CONFIG_DIR` selects its credential file on every platform. A missing or
   unreadable explicit file stops preparation before any provider runs, rather than selecting the
-  operator's login. Explicit directories therefore select the file route even on macOS; if you
+  operator's login. Likewise, an explicit `CODEX_HOME` selects its `auth.json`; a missing or
+  unreadable file fails closed rather than falling back to the operator's `~/.codex`. With
+  `CODEX_HOME` unset, the existing `~/.codex` lookup and fallback are unchanged. Explicit directories therefore select the file route even on macOS; if you
   previously used such a directory only for a Keychain login, unset it for the legacy login route
   or provide a dedicated agent file. This file route does not implement the separate exported-token
   route proposed in PR #234. The

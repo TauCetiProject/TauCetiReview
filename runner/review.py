@@ -908,6 +908,15 @@ def main():
             print(str(error), file=sys.stderr)
             print("review aborted: reviewer authentication failed (configured Claude file unavailable or expired)", file=sys.stderr)
             sys.exit(PROVIDER_DOWN_EXIT)
+    if (a.auth == "subscription" and a.mode not in ("init", "merge")
+            and "codex" in selected_providers and os.environ.get("CODEX_HOME", "").strip()):
+        try:
+            _, codex_home = reviewer_env("codex", {}, subscription=True)
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            print("review aborted: reviewer authentication failed (configured CODEX_HOME auth.json unavailable)", file=sys.stderr)
+            sys.exit(PROVIDER_DOWN_EXIT)
+        cleanup_rev_home(codex_home)
 
     # Reclaim reviewer HOMEs orphaned by an earlier killed/crashed run before we add more. Each
     # worker has its own HOME, so this base isn't shared, and a worker runs reviews sequentially —

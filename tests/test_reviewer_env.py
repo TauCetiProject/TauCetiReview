@@ -141,6 +141,108 @@ def test_kiro_macos_uses_native_private_data_path():
 
 
 
+def test_codex_subscription_honors_configured_home_and_copies_only_auth():
+    old_env, old_base = os.environ.copy(), reviewers.REV_HOME_BASE
+    isolated_home = None
+    try:
+        with tempfile.TemporaryDirectory() as root:
+            root = pathlib.Path(root)
+            operator, source = root / "operator", root / "agent-codex"
+            (operator / ".codex").mkdir(parents=True)
+            (operator / ".codex" / "auth.json").write_text("OPERATOR-CREDENTIAL")
+            (operator / ".codex" / "config.toml").write_text("OPERATOR-CONFIG")
+            source.mkdir()
+            (source / "auth.json").write_text("AGENT-CREDENTIAL")
+            (source / "config.toml").write_text("AGENT-CONFIG")
+            reviewers.REV_HOME_BASE = str(root / "reviews")
+            os.environ.clear()
+            os.environ.update(HOME=str(operator), PATH="/usr/bin", CODEX_HOME=str(source))
+            env, isolated_home = reviewers.reviewer_env("codex", {}, subscription=True)
+            private = pathlib.Path(env["CODEX_HOME"])
+            assert private != source
+            assert private == pathlib.Path(isolated_home) / ".codex"
+            assert (private / "auth.json").read_text() == "AGENT-CREDENTIAL"
+            assert set(p.name for p in private.iterdir()) == {"auth.json"}
+            assert env["HOME"] == isolated_home != str(operator)
+            child = reviewers.subprocess.run(
+                [sys.executable, "-c", "import os; print(os.environ['HOME']); print(os.environ['CODEX_HOME'])"],
+                env=env, capture_output=True, text=True, check=True)
+            assert child.stdout.splitlines() == [isolated_home, str(private)]
+    finally:
+        reviewers.REV_HOME_BASE = old_base
+        os.environ.clear()
+        os.environ.update(old_env)
+        reviewers.cleanup_rev_home(isolated_home)
+
+
+def test_codex_subscription_fails_closed_when_configured_home_lacks_auth():
+    old_env, old_base = os.environ.copy(), reviewers.REV_HOME_BASE
+    try:
+        with tempfile.TemporaryDirectory() as root:
+            root = pathlib.Path(root)
+            operator, source = root / "operator", root / "agent-codex"
+            (operator / ".codex").mkdir(parents=True)
+            (operator / ".codex" / "auth.json").write_text("OPERATOR-CREDENTIAL")
+            source.mkdir()
+            reviewers.REV_HOME_BASE = str(root / "reviews")
+            os.environ.clear()
+            os.environ.update(HOME=str(operator), PATH="/usr/bin", CODEX_HOME=str(source))
+            try:
+                reviewers.reviewer_env("codex", {}, subscription=True)
+                raise AssertionError("missing explicit CODEX_HOME/auth.json unexpectedly accepted")
+            except ValueError as error:
+                assert "CODEX_HOME" in str(error) and "--auth api" in str(error)
+            assert list(pathlib.Path(reviewers.REV_HOME_BASE).iterdir()) == []
+    finally:
+        reviewers.REV_HOME_BASE = old_base
+        os.environ.clear()
+        os.environ.update(old_env)
+
+
+def test_codex_api_mode_ignores_configured_home():
+    old_env, old_base = os.environ.copy(), reviewers.REV_HOME_BASE
+    isolated_home = None
+    try:
+        with tempfile.TemporaryDirectory() as root:
+            root = pathlib.Path(root)
+            operator, source = root / "operator", root / "agent-codex"
+            source.mkdir()
+            (source / "auth.json").write_text("AGENT-CREDENTIAL")
+            reviewers.REV_HOME_BASE = str(root / "reviews")
+            os.environ.clear()
+            os.environ.update(HOME=str(operator), PATH="/usr/bin", CODEX_HOME=str(source))
+            env, isolated_home = reviewers.reviewer_env("codex", {"openai": "api-key"}, subscription=False)
+            assert env["OPENAI_API_KEY"] == "api-key"
+            assert env["CODEX_HOME"] == str(pathlib.Path(isolated_home) / ".codex")
+            assert not (pathlib.Path(env["CODEX_HOME"]) / "auth.json").exists()
+    finally:
+        reviewers.REV_HOME_BASE = old_base
+        os.environ.clear()
+        os.environ.update(old_env)
+        reviewers.cleanup_rev_home(isolated_home)
+
+
+def test_codex_subscription_unset_home_keeps_legacy_fallback():
+    old_env, old_base = os.environ.copy(), reviewers.REV_HOME_BASE
+    isolated_home = None
+    try:
+        with tempfile.TemporaryDirectory() as root:
+            root = pathlib.Path(root)
+            operator = root / "operator"
+            (operator / ".codex").mkdir(parents=True)
+            reviewers.REV_HOME_BASE = str(root / "reviews")
+            os.environ.clear()
+            os.environ.update(HOME=str(operator), PATH="/usr/bin")
+            env, isolated_home = reviewers.reviewer_env("codex", {}, subscription=True)
+            assert env["CODEX_HOME"] == str(operator / ".codex")
+            assert env["HOME"] == isolated_home
+    finally:
+        reviewers.REV_HOME_BASE = old_base
+        os.environ.clear()
+        os.environ.update(old_env)
+        reviewers.cleanup_rev_home(isolated_home)
+
+
 def test_claude_attempts_reuse_one_empty_home():
     # Claude Code puts HOME paths in its system prompt, ahead of the cached rubric prefix, so every
     # attempt of a process must see the same HOME path. Each must still start empty.
@@ -290,6 +392,32 @@ def test_unusable_explicit_file_refuses_before_mixed_provider_round_preparation(
             except SystemExit as error:
                 assert error.code == review.PROVIDER_DOWN_EXIT
         assert not (pathlib.Path(directory) / "store").exists()
+        assert "review aborted: reviewer authentication failed" in err.getvalue()
+        assert "Traceback" not in err.getvalue()
+
+
+def test_unusable_configured_codex_home_refuses_before_mixed_provider_round_preparation():
+    import contextlib
+    import io
+    from unittest.mock import patch
+    import review
+
+    with tempfile.TemporaryDirectory() as directory:
+        home = pathlib.Path(directory)
+        (home / ".codex").mkdir()
+        (home / ".codex" / "auth.json").write_text("OPERATOR-CREDENTIAL")
+        err = io.StringIO()
+        argv = ["review", "--repo", "o/r", "--pr", "1", "--providers", "claude,codex", "--auth", "subscription",
+                "--store", str(home / "store"), "--rubrics-dir", "/not/a/rubric/directory",
+                "--diff-file", "/not/a/diff", "--tool-cwd", directory]
+        env = {"HOME": directory, "CODEX_HOME": str(home / "missing")}
+        with patch.dict(os.environ, env), patch.object(sys, "argv", argv), patch.object(review, "sweep_rev_homes", side_effect=AssertionError("must not reach round preparation")), patch.object(review, "run_rubric", side_effect=AssertionError("must not infer")), contextlib.redirect_stderr(err):
+            try:
+                review.main()
+                raise AssertionError("invalid configured CODEX_HOME unexpectedly accepted")
+            except SystemExit as error:
+                assert error.code == review.PROVIDER_DOWN_EXIT
+        assert not (home / "store").exists()
         assert "review aborted: reviewer authentication failed" in err.getvalue()
         assert "Traceback" not in err.getvalue()
 
