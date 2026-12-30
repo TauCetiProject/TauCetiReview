@@ -449,6 +449,17 @@ def ci_build_status(meta, head):
     return "success" if ci_build_result(meta, head)["ok"] else ""
 
 
+def ci_execution_metadata(source, number):
+    """The reviewed head and its status-check rollup from the review source.
+
+    Both transports expose `projection` with these fields. The shared GitHub review source's
+    `execution_metadata` delegates to that projection, but the Forgejo source currently returns
+    an empty rollup from `execution_metadata`; its projection reads the commit statuses for the
+    actual head. Read the projection directly so exact-head admission sees Forgejo's build.
+    """
+    return source.projection(int(number), ["headRefOid", "statusCheckRollup"])
+
+
 class ExactHeadCINotGreen(Exception):
     """The PR's exact head has no verified green authoritative build."""
 
@@ -467,7 +478,7 @@ def verify_exact_head_ci(repo, pr, head):
     engine's environment, so a review's start can be shown to follow the verified build.
     """
     try:
-        meta = review_source(repo).execution_metadata(int(pr))
+        meta = ci_execution_metadata(review_source(repo), pr)
     except Exception as error:
         raise ExactHeadCINotGreen(
             "unavailable",
@@ -1575,7 +1586,7 @@ def _main(cleanup, leases, phase):
     ci_build = "success" if ci_verified else ""
     if not ci_verified:
         try:
-            build_meta = review_source(a.repo).execution_metadata(int(a.pr))
+            build_meta = ci_execution_metadata(review_source(a.repo), a.pr)
             ci_build = ci_build_status(build_meta, head)
         except Exception:
             ci_build = ""

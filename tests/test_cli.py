@@ -233,7 +233,7 @@ CI_HEAD = "a" * 40
 
 
 class _CISource:
-    """A real review source whose exact-head execution metadata is canned for the test."""
+    """A real review source whose exact-head head/status projection is canned for the test."""
 
     def __init__(self, source, meta):
         self.source, self.meta = source, meta
@@ -241,7 +241,7 @@ class _CISource:
     def __getattr__(self, name):
         return getattr(self.source, name)
 
-    def execution_metadata(self, number):
+    def projection(self, number, fields):
         if isinstance(self.meta, BaseException):
             raise self.meta
         return self.meta
@@ -253,6 +253,11 @@ def _ci_meta(nodes, head=CI_HEAD):
 
 def _ci_status(state, **extra):
     return {"__typename": "StatusContext", "context": "build", "state": state, **extra}
+
+
+def _ci_forgejo_status(state, **extra):
+    # ForgejoReviewSource.projection reads commit statuses and returns no `__typename`.
+    return {"context": "build", "state": state, **extra}
 
 
 def _ci_check(conclusion, status="COMPLETED", **extra):
@@ -400,6 +405,27 @@ def test_post_refuses_every_non_green_exact_head_ci_before_spend_or_post():
             outcome = json.loads(result.read_text())
             assert outcome == {"head_sha": CI_HEAD, "changed": False,
                                "outcome": "ci-not-ready", "ci_state": state}, outcome
+
+
+def test_post_forgejo_status_build_is_gated_before_coordination():
+    for state, expected_state, expected_code, expected_events in [
+        ("SUCCESS", None, 99, ["coordinate", "review"]),
+        ("PENDING", "pending", cli.CI_NOT_READY_EXIT, []),
+    ]:
+        meta = _ci_meta([_ci_forgejo_status(
+            state, startedAt="2026-12-06T01:00:00Z")])
+        with tempfile.TemporaryDirectory() as tmp:
+            code, events, captured, stderr, result = _run_post_cli(tmp, meta)
+            assert code == expected_code, (state, code, stderr)
+            assert events == expected_events, (state, events)
+            if expected_state is None:
+                assert "authoritative `build` verified green" in stderr, stderr
+                assert captured["env"]["TAUCETI_CI_COMPLETED_AT"] == "2026-12-06T01:00:00Z"
+            else:
+                assert "refusing --post" in stderr and expected_state in stderr, (state, stderr)
+                outcome = json.loads(result.read_text())
+                assert outcome == {"head_sha": CI_HEAD, "changed": False,
+                                   "outcome": "ci-not-ready", "ci_state": expected_state}, outcome
 
 
 def test_post_verifies_ci_before_coordination_and_records_identity():

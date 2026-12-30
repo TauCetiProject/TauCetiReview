@@ -77,7 +77,7 @@ def test_unreadable_statistics_fail_closed_and_git_failures_retry():
 
 
 class BuildMetadata:
-    """The real review source, with this PR's execution metadata stubbed."""
+    """The real review source, with this PR's head/status projection stubbed."""
 
     def __init__(self, source):
         self.source = source
@@ -85,7 +85,7 @@ class BuildMetadata:
     def __getattr__(self, name):
         return getattr(self.source, name)
 
-    def execution_metadata(self, number):
+    def projection(self, number, fields):
         return {}
 
 
