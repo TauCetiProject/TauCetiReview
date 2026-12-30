@@ -453,7 +453,7 @@ def reviewer_env(provider, keys, subscription=False):
     on the subscription but sees none of the runner's personal `CLAUDE.md` / `AGENTS.md`, skills,
     plugins, or settings, so the review does not depend on who runs it. If the credential is not
     where we expect (e.g. a macOS keychain login), we fall back to the real HOME so auth still
-    works, trading reproducibility for a working review. An explicit CLAUDE_CONFIG_DIR instead
+    works, trading reproducibility for a working review. An explicit CLAUDE_CONFIG_DIR or CODEX_HOME
     selects its credential file and never falls back to the operator home or Keychain.
     """
     # Not under /tmp: codex refuses to create helper binaries when CODEX_HOME is in /tmp. The caller
@@ -580,11 +580,23 @@ def reviewer_env(provider, keys, subscription=False):
         os.mkdir(env["TMPDIR"], mode=0o700)
         if subscription:
             # Seed only the ChatGPT login; no personal AGENTS.md / config.toml.
-            src = os.path.expanduser("~/.codex/auth.json")
-            if os.path.exists(src):
-                shutil.copyfile(src, os.path.join(codex_home, "auth.json"))
+            configured = os.environ.get("CODEX_HOME")
+            source_home = pathlib.Path(configured) if configured else pathlib.Path.home() / ".codex"
+            src = source_home / "auth.json"
+            if configured or src.is_file():
+                try:
+                    if not src.is_file():
+                        raise OSError("Codex auth.json is not a regular file")
+                    dst = pathlib.Path(codex_home) / "auth.json"
+                    shutil.copyfile(src, dst)
+                    dst.chmod(0o600)
+                except OSError:
+                    cleanup_rev_home(home)
+                    raise ValueError(
+                        "CODEX_HOME must provide a readable auth.json for subscription reviews"
+                    ) from None
             else:
-                env["CODEX_HOME"] = os.path.expanduser("~/.codex")  # fallback; less reproducible
+                env["CODEX_HOME"] = str(source_home)  # legacy native login fallback
         else:
             env["OPENAI_API_KEY"] = keys["openai"]
     # Return the throwaway dir alongside env so the caller cleans it up even in the fallback paths
@@ -1196,7 +1208,7 @@ def codex_shell_environment_args(env):
 
 def run_codex(prompt, cwd, model, env, effort=None):
     # Authenticate into this invocation's isolated CODEX_HOME so the credential is not shared.
-    # In subscription mode there is no key (and no isolated home): use the inherited codex login.
+    # Subscription reviewers use the login selected by reviewer_env.
     if env.get("OPENAI_API_KEY"):
         sh(["codex", "login", "--with-api-key"], env=env, stdin_text=env["OPENAI_API_KEY"])
     # inherit=none: codex's model-run shell commands get a clean env, not codex's own. `-` tells
