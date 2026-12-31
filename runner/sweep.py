@@ -51,6 +51,7 @@ import hashlib
 import itertools
 import pathlib
 import time
+from urllib.parse import quote
 
 import backend
 import api_budget
@@ -921,7 +922,6 @@ def main():
                 continue
             if not decision["merge"]:
                 continue   # not green at head / not TauCeti-only — the normal gate would not merge it
-            behind = int((cmp or {}).get("behind_by") or 0)
             head_dt = parse_ts((gh_json(["api", f"/repos/{REPO}/commits/{head}"]) or {})
                                .get("commit", {}).get("committer", {}).get("date"))
             tl = gh_jsonl(["api", "--paginate", f"/repos/{REPO}/issues/{n}/timeline?per_page=100",
@@ -929,6 +929,14 @@ def main():
             force_pushes = [parse_ts(e.get("created_at")) for e in tl
                             if e.get("event") == "head_ref_force_pushed"]
             evicted = count_evictions(tl, eviction_cutoff(head_dt, force_pushes))
+            behind = 0
+            if evicted >= EVICT_ESCALATE:
+                # The review uses the recorded base OID; recovery compares with the current branch tip.
+                branch = quote(v["baseRefName"], safe="")
+                current = gh_json(["api", f"/repos/{REPO}/compare/{branch}...{head}?per_page=1"])
+                behind = current.get("behind_by") if isinstance(current, dict) else None
+                if type(behind) is not int or behind < 0:
+                    raise RuntimeError("no valid behind count from the current-base compare API")
         except api_budget.Exhausted:
             raise
         except (RuntimeError, KeyError, IndexError) as e:

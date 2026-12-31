@@ -673,8 +673,10 @@ def test_main_hands_off_once_then_waits_until_push():
             return [{"number": 1, "isDraft": False, "labels": labels}]
         if args[:2] == ["pr", "view"]:
             return view
+        if "/compare/main..." in args[1]:
+            return {"behind_by": 10, "merge_base_commit": {"sha": "d" * 40}}
         if "/compare/" in args[1]:
-            return {"behind_by": 10, "merge_base_commit": {"sha": MB}}
+            return {"behind_by": 0, "merge_base_commit": {"sha": MB}}
         if "/commits/" in args[1]:
             return {"commit": {"committer": {"date": "2026-09-01T00:00:00Z"}}}
         raise AssertionError(args)
@@ -709,6 +711,8 @@ def test_main_hands_off_once_then_waits_until_push():
         assert sweep.main() == 0
         assert mutations == [["pr", "comment"], ["pr", "edit"]]
         assert len(comments) == 1
+        assert sweep.rebase_request_heads(comments) == {head}
+        assert gate.call_args.kwargs["merge_base_sha"] == MB
         mutations.clear()
         gate.reset_mock()
         assert sweep.main() == 0
