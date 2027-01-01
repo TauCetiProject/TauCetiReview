@@ -7,6 +7,7 @@ import pathlib
 import sys
 import tempfile
 import sqlite3
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "runner"))
 import reviewers  # noqa: E402
@@ -69,6 +70,50 @@ def test_codex_uses_private_writable_temporary_storage():
         os.environ.update(old)
         reviewers.cleanup_rev_home(isolated_home)
     assert not tmp.exists()
+
+
+def test_codex_subscription_honors_configured_home():
+    with tempfile.TemporaryDirectory() as root:
+        base = pathlib.Path(root)
+        personal = base / "personal" / ".codex"
+        configured = base / "worker-codex"
+        personal.mkdir(parents=True)
+        configured.mkdir()
+        (personal / "auth.json").write_text('{"account":"personal fixture"}')
+        auth = configured / "auth.json"
+        auth.write_text('{"account":"worker fixture"}')
+        (configured / "config.toml").write_text("# operator settings")
+        rev_base = base / "reviewers"
+        with patch.dict(os.environ, {"HOME": str(personal.parent), "CODEX_HOME": str(configured)}, clear=True), \
+                patch.object(reviewers, "REV_HOME_BASE", str(rev_base)):
+            env, isolated_home = reviewers.reviewer_env("codex", {}, subscription=True)
+            try:
+                copied = pathlib.Path(env["CODEX_HOME"]) / "auth.json"
+                assert json.loads(copied.read_text()) == {"account": "worker fixture"}
+                assert copied.parent.parent == pathlib.Path(isolated_home)
+                assert copied.stat().st_mode & 0o777 == 0o600
+                assert not (copied.parent / "config.toml").exists()
+            finally:
+                reviewers.cleanup_rev_home(isolated_home)
+
+            auth.unlink()
+            try:
+                _, unexpected_home = reviewers.reviewer_env("codex", {}, subscription=True)
+            except ValueError as error:
+                assert "CODEX_HOME" in str(error)
+            else:
+                reviewers.cleanup_rev_home(unexpected_home)
+                raise AssertionError("an explicit missing credential must not use the personal login")
+            assert not list(rev_base.iterdir())
+
+            os.environ.pop("CODEX_HOME")
+            env, isolated_home = reviewers.reviewer_env("codex", {}, subscription=True)
+            try:
+                assert json.loads((pathlib.Path(env["CODEX_HOME"]) / "auth.json").read_text()) == {
+                    "account": "personal fixture"
+                }
+            finally:
+                reviewers.cleanup_rev_home(isolated_home)
 
 
 def test_kiro_subscription_copies_only_login_store():
@@ -290,6 +335,33 @@ def test_unusable_explicit_file_refuses_before_mixed_provider_round_preparation(
             except SystemExit as error:
                 assert error.code == review.PROVIDER_DOWN_EXIT
         assert not (pathlib.Path(directory) / "store").exists()
+        assert "review aborted: reviewer authentication failed" in err.getvalue()
+        assert "Traceback" not in err.getvalue()
+
+
+def test_unusable_codex_home_refuses_before_mixed_provider_round_preparation():
+    import contextlib
+    import io
+    import review
+
+    with tempfile.TemporaryDirectory() as directory:
+        err = io.StringIO()
+        root = pathlib.Path(directory)
+        argv = ["review", "--repo", "o/r", "--pr", "1", "--providers", "claude,codex", "--auth", "subscription",
+                "--store", str(root / "store"), "--rubrics-dir", "/not/a/rubric/directory",
+                "--diff-file", "/not/a/diff", "--tool-cwd", directory]
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR="", CODEX_HOME=str(root / "missing")), \
+                patch.object(reviewers, "REV_HOME_BASE", str(root / "reviewers")), \
+                patch.object(sys, "argv", argv), \
+                patch.object(review, "run_rubric", side_effect=AssertionError("must not infer")), \
+                contextlib.redirect_stderr(err):
+            try:
+                review.main()
+                raise AssertionError("missing Codex login unexpectedly accepted")
+            except SystemExit as error:
+                assert error.code == review.PROVIDER_DOWN_EXIT
+        assert not (root / "store").exists()
+        assert not list((root / "reviewers").iterdir())
         assert "review aborted: reviewer authentication failed" in err.getvalue()
         assert "Traceback" not in err.getvalue()
 
