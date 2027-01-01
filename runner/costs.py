@@ -62,7 +62,7 @@ CACHE = Path.home() / ".cache" / "tauceti-review"
 DEFAULT_DB = CACHE / "review-costs.db"
 DEFAULT_OUT = CACHE / "review-costs.svg"
 DEFAULT_REPO = "TauCetiProject/TauCeti"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # Cost is DERIVED, not a stored fact. We recompute every *estimated* (codex/pi) review from the
 # token counts — the only immutable fact — applying the cache-aware formula. Crucially we price
