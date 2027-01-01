@@ -95,8 +95,9 @@ def price_window(history: dict, model: str, date: str) -> dict | None:
 
 
 def cost_from_window(win: dict, inp: int, cached: int, out: int) -> float:
-    """Cache-aware cost (cached_input is a subset of input billed at the cache-read rate),
-    escalating the WHOLE request to the long-context tier when input crosses its threshold."""
+    """Cache-aware cost of ONE request (cached_input is a subset of input billed at the cache-read
+    rate), escalating the whole request to the long-context tier when input crosses its threshold.
+    A run's token totals go through `run_cost`."""
     rates = win
     lc = win.get("long_context")
     if lc and inp > lc["threshold"]:
@@ -104,6 +105,18 @@ def cost_from_window(win: dict, inp: int, cached: int, out: int) -> float:
     pin, pout = rates["input"], rates["output"]
     cr = rates.get("cache_read", pin)
     return ((inp - cached) * pin + cached * cr + out * pout) / 1e6
+
+
+def run_cost(win: dict, inp: int, cached: int, out: int) -> tuple[float, bool]:
+    """`(cost, lower_bound)` for a rubric run's token totals, at the standard rates.
+
+    A run is many requests and its record holds only their sum, while the long-context threshold
+    applies to each request. A total over the threshold therefore does not show that any request
+    was, so the cost stays at the standard rates, as the engine bills it, and is flagged as a lower
+    bound. At or under the threshold no request can have crossed it."""
+    lc = win.get("long_context")
+    standard = {k: v for k, v in win.items() if k != "long_context"}
+    return cost_from_window(standard, inp, cached, out), bool(lc and inp > lc["threshold"])
 
 
 HEADER_RE = re.compile(r"round: reviewing PR #(?P<pr>\d+) @ (?P<sha>[0-9a-f]+)")
@@ -183,8 +196,8 @@ def _usage_tokens(u: dict, provider: str | None) -> tuple[int, int, int, int]:
             totals["output_tokens"], totals["reasoning_output_tokens"])
 
 
-def _add_run(con, agg, history, today, unpriced, inherited, *, run_key, pr, rd, rubric, provider,
-             model, it, ct, ot, rt, recorded, est, verdict, ts):
+def _add_run(con, agg, history, today, unpriced, inherited, lower_bound, *, run_key, pr, rd,
+             rubric, provider, model, it, ct, ot, rt, recorded, est, verdict, ts):
     """Derive the three cost lenses for one rubric run, persist it, and fold into the round agg.
     Estimated (codex/pi) costs are recomputed from tokens — faithfully at the run's own date, and
     at today's prices for the forecast; real provider-billed costs are kept as recorded."""
@@ -202,8 +215,10 @@ def _add_run(con, agg, history, today, unpriced, inherited, *, run_key, pr, rd, 
             else:
                 win = now = {**DEFAULT_PRICE}
                 unpriced[model] = unpriced.get(model, 0) + 1
-        cost = cost_from_window(win, it, ct, ot)
-        cost_today = cost_from_window(now, it, ct, ot)
+        cost, over = run_cost(win, it, ct, ot)
+        cost_today, _ = run_cost(now, it, ct, ot)
+        if over:
+            lower_bound[model] = lower_bound.get(model, 0) + 1
     else:
         cost = cost_today = recorded
     con.execute(
@@ -244,6 +259,14 @@ def _warn_unpriced(unpriced, inherited=None):
               f"{DEFAULT_PRICE['input']}/{DEFAULT_PRICE['output']}): {miss}", file=sys.stderr)
 
 
+def _note_lower_bound(lower_bound):
+    if lower_bound:
+        runs = ", ".join(f"{m or '?'}×{n}" for m, n in sorted(lower_bound.items()))
+        print(f"  note: {sum(lower_bound.values())} rubric run(s) have a total input over their "
+              f"model's long-context threshold, which applies per request; priced at the standard "
+              f"rates, a lower bound: {runs}", file=sys.stderr)
+
+
 def ingest_store(con: sqlite3.Connection, store: Path) -> tuple[int, int]:
     reviews = store / "reviews"
     if not reviews.is_dir():
@@ -261,6 +284,7 @@ def ingest_store(con: sqlite3.Connection, store: Path) -> tuple[int, int]:
     today = datetime.now().strftime("%Y-%m-%d")
     unpriced: dict[str, int] = {}
     inherited: dict[str, tuple[str, int]] = {}
+    lower_bound: dict[str, int] = {}
     agg: dict[tuple[int, int], dict] = {}
     nrub = 0
     for f in sorted(reviews.glob("*/*/*.json")):
@@ -280,7 +304,7 @@ def ingest_store(con: sqlite3.Connection, store: Path) -> tuple[int, int]:
         raw_ts = ts_map.get((pr, rd))
         ts = (_norm_ts(raw_ts) if raw_ts
               else datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"))
-        _add_run(con, agg, history, today, unpriced, inherited, run_key=f"{pr}:{rd}:{f.stem}",
+        _add_run(con, agg, history, today, unpriced, inherited, lower_bound, run_key=f"{pr}:{rd}:{f.stem}",
                  pr=pr, rd=rd, rubric=f.stem,
                  provider=d.get("provider"), model=d.get("model"), it=it, ct=ct, ot=ot, rt=rt,
                  recorded=d.get("cost_usd", 0) or 0, est=1 if d.get("cost_estimated") else 0,
@@ -289,6 +313,7 @@ def ingest_store(con: sqlite3.Connection, store: Path) -> tuple[int, int]:
     _flush_rounds(con, agg, "store")
     con.commit()
     _warn_unpriced(unpriced, inherited)
+    _note_lower_bound(lower_bound)
     return len(agg), nrub
 
 
@@ -306,6 +331,7 @@ def ingest_data(con: sqlite3.Connection, data_dir: Path, include_shadows: bool =
     today = datetime.now().strftime("%Y-%m-%d")
     unpriced: dict[str, int] = {}
     inherited: dict[str, tuple[str, int]] = {}
+    lower_bound: dict[str, int] = {}
     agg: dict[tuple[int, int], dict] = {}
     seen: set[str] = set()
     nrub = skipped_shadow = skipped_dup = 0
@@ -332,7 +358,7 @@ def ingest_data(con: sqlite3.Connection, data_dir: Path, include_shadows: bool =
         except (KeyError, ValueError, TypeError):
             continue
         it, ct, ot, rt = _usage_tokens(d.get("usage") or {}, d.get("provider"))
-        _add_run(con, agg, history, today, unpriced, inherited, run_key=run_key, pr=pr, rd=rd,
+        _add_run(con, agg, history, today, unpriced, inherited, lower_bound, run_key=run_key, pr=pr, rd=rd,
                  rubric=d.get("rubric"), provider=d.get("provider"), model=d.get("model"),
                  it=it, ct=ct, ot=ot, rt=rt, recorded=d.get("cost_usd", 0) or 0,
                  est=1 if d.get("cost_estimated") else 0,
@@ -341,6 +367,7 @@ def ingest_data(con: sqlite3.Connection, data_dir: Path, include_shadows: bool =
     _flush_rounds(con, agg, "data")
     con.commit()
     _warn_unpriced(unpriced, inherited)
+    _note_lower_bound(lower_bound)
     if skipped_shadow:
         print(f"  ({skipped_shadow} shadow-arm runs excluded; --include-shadows to count them)",
               file=sys.stderr)
