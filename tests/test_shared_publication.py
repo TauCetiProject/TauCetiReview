@@ -96,6 +96,12 @@ class Source:
     def comments(self, number):
         return self.client.conversation
 
+    def projection(self, number, fields):
+        # The CLI's --post gate asks for the current head's authoritative build.
+        return {'headRefOid': self.client.head, 'statusCheckRollup': [
+            {'__typename': 'CheckRun', 'name': 'build', 'status': 'COMPLETED',
+             'conclusion': 'SUCCESS'}]}
+
     def findings(self, number):
         return self.client.findings
 
