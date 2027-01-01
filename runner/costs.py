@@ -62,7 +62,7 @@ CACHE = Path.home() / ".cache" / "tauceti-review"
 DEFAULT_DB = CACHE / "review-costs.db"
 DEFAULT_OUT = CACHE / "review-costs.svg"
 DEFAULT_REPO = "TauCetiProject/TauCeti"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # Cost is DERIVED, not a stored fact. We recompute every *estimated* (codex/pi) review from the
 # token counts — the only immutable fact — applying the cache-aware formula. Crucially we price
@@ -95,8 +95,9 @@ def price_window(history: dict, model: str, date: str) -> dict | None:
 
 
 def cost_from_window(win: dict, inp: int, cached: int, out: int) -> float:
-    """Cache-aware cost (cached_input is a subset of input billed at the cache-read rate),
-    escalating the WHOLE request to the long-context tier when input crosses its threshold."""
+    """Cache-aware cost of ONE request (cached_input is a subset of input billed at the cache-read
+    rate), escalating the whole request to the long-context tier when input crosses its threshold.
+    A run's token totals go through `run_cost`."""
     rates = win
     lc = win.get("long_context")
     if lc and inp > lc["threshold"]:
@@ -104,6 +105,31 @@ def cost_from_window(win: dict, inp: int, cached: int, out: int) -> float:
     pin, pout = rates["input"], rates["output"]
     cr = rates.get("cache_read", pin)
     return ((inp - cached) * pin + cached * cr + out * pout) / 1e6
+
+
+def run_cost(win: dict, inp: int, cached: int, out: int) -> float:
+    """The cost of a rubric run's token totals, at the standard rates.
+
+    A run is many requests and its record holds only their sum, while the long-context threshold
+    applies to each request. A total over the threshold therefore does not show that any request
+    was, so the cost stays at the standard rates, as the engine bills it, and is a lower bound
+    (`lower_bound_runs` counts these). At or under it, no request can have crossed it."""
+    standard = {k: v for k, v in win.items() if k != "long_context"}
+    return cost_from_window(standard, inp, cached, out)
+
+
+def lower_bound_runs(con) -> int:
+    """How many ingested runs, priced from the table, total more input than their model's
+    long-context threshold on the run's date."""
+    history, windows, count = load_history(), {}, 0
+    for model, day, inp in con.execute(
+            "SELECT model, substr(ts, 1, 10), input_tokens FROM rubric_runs WHERE cost_estimated = 1"):
+        if (model, day) not in windows:
+            windows[model, day] = (price_window(history, model, day)
+                                   or (inherited_price_window(history, model, day) or ("", {}))[1])
+        lc = windows[model, day].get("long_context")
+        count += bool(lc and inp > lc["threshold"])
+    return count
 
 
 HEADER_RE = re.compile(r"round: reviewing PR #(?P<pr>\d+) @ (?P<sha>[0-9a-f]+)")
@@ -202,8 +228,7 @@ def _add_run(con, agg, history, today, unpriced, inherited, *, run_key, pr, rd, 
             else:
                 win = now = {**DEFAULT_PRICE}
                 unpriced[model] = unpriced.get(model, 0) + 1
-        cost = cost_from_window(win, it, ct, ot)
-        cost_today = cost_from_window(now, it, ct, ot)
+        cost, cost_today = run_cost(win, it, ct, ot), run_cost(now, it, ct, ot)
     else:
         cost = cost_today = recorded
     con.execute(
@@ -595,6 +620,9 @@ def report(con, window="day", csv_path=None):
               f"{100*tc/ti:.0f}%) · output {fmt_tok(to)} · reasoning {fmt_tok(tr)}")
         print(f"DOLLARS  {fmt_money(s['total'])} imputed — each run priced as of its own date "
               f"(faithful; {100*(est or 0):.0f}% of rounds derived from tokens, tokens measured)")
+        if over := lower_bound_runs(con):
+            print(f"         a lower bound: {over} run(s) total more input than their model's long-context "
+                  f"threshold, which applies per request, and are priced at the standard rates")
         rec = con.execute("SELECT SUM(cost_usd), SUM(cost_today), SUM(cost_recorded) "
                           "FROM rubric_runs").fetchone()
         if rec and rec[2] is not None:

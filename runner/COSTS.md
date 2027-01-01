@@ -55,8 +55,12 @@ using the same cache-aware formula `review.py` applies:
 cost = ((input − cached)·input_rate + cached·cache_read + output·output_rate) / 1e6
 ```
 
-The formula escalates the whole request to the long-context tier when input
-crosses a model's threshold (e.g. gpt-5.5 above 272K). Real provider-billed costs
+A model's long-context tier (e.g. gpt-5.6-sol above 272K) applies to each request, and a
+run record holds only the sum over its requests. Estimated costs therefore use the
+standard rates, as the engine does. If a run's total is over the threshold, its cost is
+a lower bound, and `report` prints how many such runs there are.
+
+Real provider-billed costs
 (`cost_estimated: false` — e.g. the claude CLI's self-reported `total_cost_usd`)
 are kept as recorded.
 
