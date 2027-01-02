@@ -203,18 +203,26 @@ def main():
     # --- 7) an aborted round does not swallow a contest answer or a thread close -----------------
     tb._install_stubs()
 
-    def round_(down, d, rd, store):
-        """One engine round, in which the login stops working at `reuse` if `down`."""
+    asked = []
+
+    def round_(down, d, rd, store, mode="commit"):
+        """One engine round, in which the login stops working at the rubric `down`, if any."""
         def claude(prompt, *args, **kw):
-            if down and "ANGLE:reuse" in prompt:
+            asked.append(re.search(r"ANGLE:(\S+)", prompt).group(1))
+            if down and f"ANGLE:{down}" in prompt:
                 return res(text="401 OAuth access token has been revoked.")
             return tb._fake_runner(prompt, *args, **kw)
 
+        asked.clear()
         code = 0
+        extra = ["--post-plan-file", str(d / "plan.json")]
+        if mode == "reply":
+            (d / "reply.txt").write_text("I disagree")
+            extra += ["--reply-rubric", "correctness", "--reply-file", str(d / "reply.txt")]
         with patch.object(review, "run_claude", claude), contextlib.redirect_stderr(io.StringIO()):
             try:
-                tb._run(store, rd, d / "diff.txt", mode="commit", rubrics=["correctness", "reuse"],
-                        extra=["--post-plan-file", str(d / "plan.json")])
+                tb._run(store, rd, d / "diff.txt", mode=mode, rubrics=["correctness", "reuse"],
+                        extra=extra)
             except SystemExit as error:
                 code = error.code
         return code, json.loads((store / "ledger.json").read_text())["prs"]["1"]["state"]
@@ -227,24 +235,49 @@ def main():
     contest = {"author_replies": [{"id": 1000, "by": "author", "body": "I disagree"}]}
     thread = {"thread": {"comment_id": 900}}
     old = "b" * 40
-    for verdict, sha, fields, kept, actions in (
-            ("approve", tb.HEAD, {**contest, **thread}, "request_changes", {"close", "reply"}),
-            ("approve", old, thread, "request_changes", {"close"}),
-            ("request_changes", tb.HEAD, {**contest, **thread}, "request_changes", {"upsert", "reply"}),
-            ("approve", old, {}, "approve", set())):
+    approved = {"verdict": "approve", "approved_sha": old}
+    unposted = {"pending_publication_head_sha": old}
+    # what, correctness before the outage, its verdict, the case file's verdict after the outage,
+    # its thread actions in the next default round; then options for the seeded PR and the outage.
+    for what, before, verdict, kept, actions, *options in (
+            ("contest accepted", case(tb.HEAD, **contest, **thread), "approve", "request_changes",
+             {"close", "reply"}),
+            ("finding fixed", case(old, **thread), "approve", "request_changes", {"close"}),
+            ("contest rejected", case(tb.HEAD, **contest, **thread), "request_changes",
+             "request_changes", {"upsert", "reply"}, {"reuse": case(old)}),
+            ("never had a thread", case(old), "approve", "approve", set()),
+            ("finding withdrawn in manual mode", case(tb.HEAD, **thread), "approve",
+             "request_changes", {"close"}, {"mode": "manual"}),
+            ("finding withdrawn in reply mode", case(tb.HEAD, **thread), "approve",
+             "request_changes", {"close"}, {"mode": "reply"}),
+            ("thread closed rounds ago", case(old, **thread, **approved), "approve", "approve", set()),
+            ("thread closed rounds ago, new contest", case(old, **contest, **thread, **approved),
+             "approve", "approve", {"close", "reply"}),
+            ("earlier approval never posted", case(old, **thread, **approved), "approve", "approve",
+             {"close"}, {"pr": unposted}),
+            ("errored in an earlier round", case(old, **{**thread, "verdict": "error"}), "approve",
+             "error", {"close"}),
+            ("contested rubric itself hit", case(tb.HEAD, **contest, **thread), "approve", "error",
+             {"close", "reply"}, {"down": "correctness"})):
+        opt = {"mode": "commit", "down": "reuse", "pr": {}, "reuse": case(old, **approved),
+               **(options[0] if options else {})}
         tb._VERDICTS.clear()
         tb._VERDICTS.update(correctness=verdict, reuse="approve")
         d, rd, store = tb._workspace(["correctness", "reuse"])
-        tb._seed(store, {"correctness": case(sha, **fields), "reuse": case(old)})
-        code, state = round_(True, d, rd, store)
-        what = f"outage after {verdict} ({', '.join(fields) or 'nothing owed'})"
-        check(f"{what}: aborted without a plan",
-              code == review.PROVIDER_DOWN_EXIT and not (d / "plan.json").exists())
-        check(f"{what}: case file", state["correctness"]["verdict"] == kept)
-        code, state = round_(False, d, rd, store)
+        tb._seed(store, {"correctness": before, "reuse": opt["reuse"]}, **opt["pr"])
+        code, state = round_(opt["down"], d, rd, store, opt["mode"])
+        check(f"outage, {what}: aborted without a plan",
+              code == review.PROVIDER_DOWN_EXIT and "correctness" in asked
+              and not (d / "plan.json").exists())
+        check(f"outage, {what}: case file", state["correctness"]["verdict"] == kept)
+        if before["author_replies"]:  # so that answering it can still count as a reply round
+            check(f"outage, {what}: the contested finding keeps its commit",
+                  state["correctness"].get("reviewed_sha") == before["reviewed_sha"])
+        code, state = round_(None, d, rd, store)
         threads = json.loads((d / "plan.json").read_text())["threads"]
-        check(f"{what}: the next round publishes what was owed",
-              code == 0 and {t["action"] for t in threads if t["rubric"] == "correctness"} == actions)
+        check(f"outage, {what}: the next round publishes what was owed",
+              code == 0 and state["correctness"]["verdict"] == verdict
+              and {t["action"] for t in threads if t["rubric"] == "correctness"} == actions)
 
     print("FAIL" if fails else "PASS")
     return 1 if fails else 0

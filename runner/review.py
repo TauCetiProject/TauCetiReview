@@ -161,15 +161,23 @@ def _roll_back_owed(ctx):
     state_map = ctx.state_map
     for rubric in set(ctx.ran):
         cf = state_map.get(rubric) or {}
-        owed = (cf.get("verdict") == "approve"
-                and ((cf.get("thread") or {}).get("comment_id") or rubric in ctx.had_contest))
-        if owed:
+        before = ctx.before_round.get(rubric) or {}
+        # A thread keeps its comment_id after it is closed. If the rubric was approved before this
+        # round, its thread is closed already, unless an earlier round stopped before it was posted.
+        close = ((cf.get("thread") or {}).get("comment_id")
+                 and (before.get("verdict") != "approve" or ctx.unposted_before))
+        if cf.get("verdict") == "approve" and (close or rubric in ctx.had_contest):
             if rubric in ctx.before_round:
-                state_map[rubric] = ctx.before_round[rubric]
+                state_map[rubric] = before
+                # A default round re-runs an objection made at this head only for a contest
+                # (needs_fresh_run). A manual or reply round can withdraw one without a contest, so
+                # forget where it was made.
+                if rubric not in ctx.had_contest and before.get("reviewed_sha") == ctx.head:
+                    before.pop("reviewed_sha")
             else:
                 state_map.pop(rubric, None)
         elif rubric in ctx.had_contest:
-            prior = (ctx.before_round.get(rubric) or {}).get("last_reply_seen")
+            prior = before.get("last_reply_seen")
             if prior is None:
                 cf.pop("last_reply_seen", None)
             else:
@@ -417,6 +425,7 @@ class RunContext:
     quality_pass_context: str = ""       # reports from the PR's comments, for quality-pass only
     before_round: dict = field(default_factory=dict)  # the case files before any rubric ran
     had_contest: dict = field(default_factory=dict)   # rubric -> newest author reply it had to answer
+    unposted_before: bool = False        # an earlier round finished rubrics but was never posted
     ran: list = field(default_factory=list)
     run_results: list = field(default_factory=list)
     # Consecutive provider-down ATTEMPTS per provider, and the kind each was last down for. Keyed by
@@ -1268,6 +1277,7 @@ def main():
                      prov=prov, diff_full=diff_full, outdir=outdir, day=day, ledger=led,
                      spent_today=spent_today, codex_model_explicit=a.codex_model is not None,
                      before_round=copy.deepcopy(state_map), had_contest=had_contest,
+                     unposted_before=bool(pr_state.get("pending_publication_head_sha")),
                      quality_pass_context=quality_pass_comments.prompt_block(
                          quality_pass_comments.read(quality_pass_comments.beside(a.pr_desc_file))
                          if a.pr_desc_file else None))
