@@ -44,13 +44,13 @@ def check(name, cond):
     print(f"[{'OK ' if cond else 'BAD'}] {name}")
 
 
-def run(store, rd, d, rubrics, extra=(), **budget):
+def run(store, rd, d, rubrics, extra=(), mode="commit", **budget):
     """One engine invocation; returns (exit status, stderr, ledger)."""
     err = io.StringIO()
     code = 0
     with contextlib.redirect_stderr(err):
         try:
-            tb._run(store, rd, d / "diff.txt", mode="commit", rubrics=rubrics,
+            tb._run(store, rd, d / "diff.txt", mode=mode, rubrics=rubrics,
                     extra=["--post-plan-file", str(d / "plan.json"), *extra], **budget)
         except SystemExit as e:
             code = e.code
@@ -127,6 +127,19 @@ def main():
     check("the retry publishes", code == 0)
     check("and closes the answered thread", ("correctness", "close") in actions)
     check("and answers the contest", ("correctness", "reply") in actions)
+
+    # Nor does it bring back a finding withdrawn at the same head in manual mode, without a contest.
+    tb._VERDICTS.clear(); tb._VERDICTS.update(correctness="approve", reuse="error")
+    d, rd, store = tb._workspace(["correctness", "reuse"])
+    tb._seed(store, {"correctness": {**contested, "author_replies": []}})
+    code, err, led = run(store, rd, d, ["correctness", "reuse"], mode="manual")
+    check("the manual round is withheld", code == review.REVIEWER_CRASHED_EXIT)
+    tb._VERDICTS.update(reuse="approve")
+    code, err, led = run(store, rd, d, ["correctness", "reuse"])
+    actions = {(t["rubric"], t["action"]) for t in json.loads((d / "plan.json").read_text())["threads"]}
+    check("the next round judges the withdrawn finding again",
+          code == 0 and led["prs"]["1"]["state"]["correctness"]["verdict"] == "approve")
+    check("and closes its thread", ("correctness", "close") in actions)
 
     # --- 2) a crash beside a genuine adverse verdict is published, with its kind ----------------
     tb._VERDICTS.clear(); tb._VERDICTS.update(correctness="error", reuse="request_changes")
