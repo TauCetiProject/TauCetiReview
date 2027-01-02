@@ -25,6 +25,9 @@ Two things were missing and are pinned here:
 Exit 0 = all assertions hold; 1 = a mismatch.
 """
 
+import contextlib
+import io
+import json
 import pathlib
 import os
 import re
@@ -34,7 +37,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "runner"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import review  # noqa: E402
+import test_billing as tb  # noqa: E402  (the stubbed-reviewer harness)
 
 fails = 0
 
@@ -194,6 +199,52 @@ def main():
     check("cli.py defines the same exit status", bool(m) and int(m.group(1)) == review.PROVIDER_DOWN_EXIT)
     check("cli.py exits on it rather than dying generically",
           "if r.returncode == PROVIDER_DOWN_EXIT:" in cli)
+
+    # --- 7) an aborted round does not swallow a contest answer or a thread close -----------------
+    tb._install_stubs()
+
+    def round_(down, d, rd, store):
+        """One engine round, in which the login stops working at `reuse` if `down`."""
+        def claude(prompt, *args, **kw):
+            if down and "ANGLE:reuse" in prompt:
+                return res(text="401 OAuth access token has been revoked.")
+            return tb._fake_runner(prompt, *args, **kw)
+
+        code = 0
+        with patch.object(review, "run_claude", claude), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                tb._run(store, rd, d / "diff.txt", mode="commit", rubrics=["correctness", "reuse"],
+                        extra=["--post-plan-file", str(d / "plan.json")])
+            except SystemExit as error:
+                code = error.code
+        return code, json.loads((store / "ledger.json").read_text())["prs"]["1"]["state"]
+
+    def case(sha, **fields):
+        return {"provider": "claude", "model": "m", "verdict": "request_changes", "summary": "s",
+                "findings": [], "reviewed_sha": sha, "run_id": "r-old", "thread": None,
+                "author_replies": [], "last_reply_seen": 0, **fields}
+
+    contest = {"author_replies": [{"id": 1000, "by": "author", "body": "I disagree"}]}
+    thread = {"thread": {"comment_id": 900}}
+    old = "b" * 40
+    for verdict, sha, fields, kept, actions in (
+            ("approve", tb.HEAD, {**contest, **thread}, "request_changes", {"close", "reply"}),
+            ("approve", old, thread, "request_changes", {"close"}),
+            ("request_changes", tb.HEAD, {**contest, **thread}, "request_changes", {"upsert", "reply"}),
+            ("approve", old, {}, "approve", set())):
+        tb._VERDICTS.clear()
+        tb._VERDICTS.update(correctness=verdict, reuse="approve")
+        d, rd, store = tb._workspace(["correctness", "reuse"])
+        tb._seed(store, {"correctness": case(sha, **fields), "reuse": case(old)})
+        code, state = round_(True, d, rd, store)
+        what = f"outage after {verdict} ({', '.join(fields) or 'nothing owed'})"
+        check(f"{what}: aborted without a plan",
+              code == review.PROVIDER_DOWN_EXIT and not (d / "plan.json").exists())
+        check(f"{what}: case file", state["correctness"]["verdict"] == kept)
+        code, state = round_(False, d, rd, store)
+        threads = json.loads((d / "plan.json").read_text())["threads"]
+        check(f"{what}: the next round publishes what was owed",
+              code == 0 and {t["action"] for t in threads if t["rubric"] == "correctness"} == actions)
 
     print("FAIL" if fails else "PASS")
     return 1 if fails else 0

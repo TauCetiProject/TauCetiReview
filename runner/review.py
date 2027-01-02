@@ -153,6 +153,29 @@ def error_kind(res):
     return "no_verdict"  # the CLI exited cleanly, but its answer carried no parseable verdict
 
 
+def _roll_back_owed(ctx):
+    """Undo what an unpublished round would lose, so that the next round re-runs and publishes it. An
+    approval that would close an open thread or answer a contest goes back to its case file from before
+    this round. Any other contested rubric gets its contest watermark back; an adverse verdict stays,
+    because its thread update is pending in the case file."""
+    state_map = ctx.state_map
+    for rubric in set(ctx.ran):
+        cf = state_map.get(rubric) or {}
+        owed = (cf.get("verdict") == "approve"
+                and ((cf.get("thread") or {}).get("comment_id") or rubric in ctx.had_contest))
+        if owed:
+            if rubric in ctx.before_round:
+                state_map[rubric] = ctx.before_round[rubric]
+            else:
+                state_map.pop(rubric, None)
+        elif rubric in ctx.had_contest:
+            prior = (ctx.before_round.get(rubric) or {}).get("last_reply_seen")
+            if prior is None:
+                cf.pop("last_reply_seen", None)
+            else:
+                cf["last_reply_seen"] = prior
+
+
 def abort_provider_down(ctx):
     """End the round without publishing, because the provider cannot serve any rubric.
 
@@ -167,10 +190,12 @@ def abort_provider_down(ctx):
     makes the next round re-run those rubrics (an `error` state is blocking, so needs_fresh_run picks
     it up), and TauCetiReview#105 is the standing argument that a total auth failure must stay
     recorded and stay loud. What changes is that nothing reaches the PR. The publication write-ahead
-    marker is cleared for the same reason: there is no publication to repair.
+    marker is cleared for the same reason: there is no publication to repair. A finished rubric keeps
+    its verdict, except for what _roll_back_owed undoes.
 
     Exits PROVIDER_DOWN_EXIT so the caller can say which provider is down rather than reporting a
     generic non-zero engine failure."""
+    _roll_back_owed(ctx)
     ctx.pr_state.pop("pending_publication_head_sha", None)
     if not ctx.a.dry_run:
         ctx.ledger.persist()
@@ -225,7 +250,7 @@ def crash_decides_verdict(states, crashed, state_map, head):
     return not any(adverse_here(r) for r in states)
 
 
-def withhold_crashed_round(ctx, crashed, before, had_contest, round_record):
+def withhold_crashed_round(ctx, crashed, round_record):
     """End the round without publishing, because the reviewer crashed rather than reviewed.
 
     The provider-down abort's sibling. A rubric that produced no verdict (a refused tool, an
@@ -237,27 +262,11 @@ def withhold_crashed_round(ctx, crashed, before, had_contest, round_record):
     As there, the error case files stay (they carry the crash kind, and an `error` state re-runs on
     the next round), spend stays in the ledger, the publication write-ahead marker is cleared, and
     nothing reaches the PR. A rubric that produced a verdict keeps it, so the next round re-runs only
-    the crashed ones, except where the verdict had publication still owed: an approval that would
-    close an open thread or answer a contest is rolled back to its case file from before this round
-    (`before`), and a crashed rubric's contest watermark likewise, so the next round re-runs them and
-    publishes what this one could not. The round is recorded as `withheld` so its spend counts and
-    its run records keep distinct round numbers; it is not a full review pass."""
+    the crashed ones, except where the verdict had publication still owed (_roll_back_owed). The round
+    is recorded as `withheld` so its spend counts and its run records keep distinct round numbers; it
+    is not a full review pass."""
     state_map = ctx.state_map
-    for rubric in set(ctx.ran):
-        cf = state_map.get(rubric) or {}
-        owed = (cf.get("verdict") == "approve"
-                and ((cf.get("thread") or {}).get("comment_id") or rubric in had_contest))
-        if owed:
-            if rubric in before:
-                state_map[rubric] = before[rubric]
-            else:
-                state_map.pop(rubric, None)
-        elif rubric in crashed and rubric in had_contest:
-            prior = (before.get(rubric) or {}).get("last_reply_seen")
-            if prior is None:
-                cf.pop("last_reply_seen", None)
-            else:
-                cf["last_reply_seen"] = prior
+    _roll_back_owed(ctx)
     ctx.pr_state.pop("pending_publication_head_sha", None)
     ctx.pr_state.setdefault("rounds", []).append(round_record)
     # A caller may hold an earlier plan at these paths (CI writes the in-progress board's there and
@@ -406,6 +415,8 @@ class RunContext:
     codex_model_explicit: bool = False   # --codex-model was passed → honor the pin, skip auto-fallback
     efforts: dict = field(default_factory=dict)  # provider -> reasoning effort requested of its CLI
     quality_pass_context: str = ""       # reports from the PR's comments, for quality-pass only
+    before_round: dict = field(default_factory=dict)  # the case files before any rubric ran
+    had_contest: dict = field(default_factory=dict)   # rubric -> newest author reply it had to answer
     ran: list = field(default_factory=list)
     run_results: list = field(default_factory=list)
     # Consecutive provider-down ATTEMPTS per provider, and the kind each was last down for. Keyed by
@@ -1256,12 +1267,10 @@ def main():
                      subscription=subscription, rubrics_version=rubrics_version, round_num=round_num,
                      prov=prov, diff_full=diff_full, outdir=outdir, day=day, ledger=led,
                      spent_today=spent_today, codex_model_explicit=a.codex_model is not None,
+                     before_round=copy.deepcopy(state_map), had_contest=had_contest,
                      quality_pass_context=quality_pass_comments.prompt_block(
                          quality_pass_comments.read(quality_pass_comments.beside(a.pr_desc_file))
                          if a.pr_desc_file else None))
-
-    # The case files as they stood before any rubric ran, for withhold_crashed_round to roll back.
-    before_round = copy.deepcopy(state_map)
 
     # Phase 1: the queued rubrics. Reserve before spending so a call can't breach the cap.
     # A `block` verdict halts the round: blocked code gets reworked or abandoned, and approvals
@@ -1311,7 +1320,7 @@ def main():
                      if states[r] == "error" and (state_map.get(r) or {}).get("verdict"))
     if not a.shadow and crash_decides_verdict(states, crashed, state_map, head):
         withheld_cost = round(ctx.spent_today - spent_start, 6)
-        withhold_crashed_round(ctx, crashed, before_round, had_contest, {
+        withhold_crashed_round(ctx, crashed, {
             "round": round_num, "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "mode": "withheld", "ran": ran, "states": states, "cost": withheld_cost,
             "tokens": sum_usage(run_results), "prices_sha": PRICES_SHA, "halted_at": halted,
