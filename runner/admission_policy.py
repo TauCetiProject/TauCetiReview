@@ -55,9 +55,17 @@ PHASED_RUBRICS = {"quality-pass": {
 # statement is wrong carries a roadmap report in its description. Tau Ceti's workers write the
 # report since TauCetiProject/TauCetiWorker#1007 (merged 2026-12-04). The cutoffs are set ahead of
 # the newest PR on each forge that day (GitHub #52980, Forgejo #11665), as for quality-pass.
+#
+# public-import (placement): an import the PR adds is `public` only when the file's public part
+# (statements, signatures, `@[expose]`/`abbrev`/`instance` bodies) uses the module, since a
+# plain import is not passed on and keeps downstream rebuilds small. The GitHub cutoff is set
+# ahead of the newest PR on 2027-01-02 (#78543); Forgejo has none yet, so the clause does not
+# apply there until one is set.
 PHASED_CLAUSES = {"correctness": {"roadmap-report": {
     "TauCetiProject/TauCeti": 55000,
     "forgejo:https://git.taucetiproject.org/TauCetiProject/TauCeti": 13500,
+}}, "placement": {"public-import": {
+    "TauCetiProject/TauCeti": 80000,
 }}}
 
 
