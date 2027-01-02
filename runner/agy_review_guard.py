@@ -8,7 +8,12 @@ Antigravity's PreToolUse hook, matching `codex exec -s read-only` + `inherit=non
   or `/proc` access (Linux Landlock / macOS Seatbelt), blocks all sockets and file metadata changes
   (seccomp-BPF / Seatbelt), closes inherited descriptors,
   and fails closed if OS sandboxing is unavailable.
+
+The launcher may run on the system's own python3, so this file is standard library only and avoids
+recent syntax and functions; the annotations below are postponed for the same reason.
 """
+
+from __future__ import annotations
 
 import ctypes
 import errno
@@ -167,13 +172,21 @@ def _inside_workspace(raw_path: object, real_root: str) -> tuple[bool, str]:
     return True, resolved
 
 
+def launcher_argv(python: str, launcher: str, real_root: str, cmd: str) -> list[str]:
+    """The argv that runs `cmd` in the sandbox. `-I` keeps PYTHON* variables and the user's
+    site-packages out of the launcher."""
+    return [python, "-I", launcher, "--exec", real_root, "--", cmd]
+
+
 def decide(
     payload: object,
     workspace_root: str,
     *,
     launcher_path: str | None = None,
+    python: str | None = None,
 ) -> tuple[bool, str, dict | None]:
-    """Return `(allowed, reason, overwrite)` for one Antigravity `PreToolUse` payload."""
+    """Return `(allowed, reason, overwrite)` for one Antigravity `PreToolUse` payload. `python` is the
+    interpreter that runs the launcher (default: this one)."""
     if not isinstance(payload, dict):
         return False, "invalid PreToolUse payload", None
     tool_call = payload.get("toolCall")
@@ -209,7 +222,7 @@ def decide(
         return False, "empty or invalid CommandLine", None
 
     launcher = os.path.realpath(launcher_path or __file__)
-    wrapped = shlex.join([sys.executable, launcher, "--exec", real_root, "--", cmd])
+    wrapped = shlex.join(launcher_argv(python or sys.executable, launcher, real_root, cmd))
     return True, "", {"CommandLine": wrapped}
 
 
@@ -430,7 +443,7 @@ def _enter_new_session() -> None:
         pid = os.fork()
         if pid:
             _, status = os.waitpid(pid, 0)
-            os._exit(os.waitstatus_to_exitcode(status) & 0xFF if os.WIFEXITED(status) else 128 + os.WTERMSIG(status))
+            os._exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status))
     os.setsid()
 
 
@@ -489,7 +502,8 @@ def main() -> int:
         print(json.dumps({"decision": "deny", "reason": f"malformed PreToolUse JSON: {e}"}))
         return 0
     launcher = sys.argv[2] if len(sys.argv) > 2 else os.path.realpath(__file__)
-    ok, reason, overwrite = decide(payload, sys.argv[1], launcher_path=launcher)
+    python = sys.argv[3] if len(sys.argv) > 3 else None
+    ok, reason, overwrite = decide(payload, sys.argv[1], launcher_path=launcher, python=python)
     if ok:
         resp: dict[str, object] = {"decision": "allow"}
         if overwrite:
