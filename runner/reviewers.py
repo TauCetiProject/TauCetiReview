@@ -7,8 +7,10 @@ from contextlib import closing, contextmanager
 from urllib.parse import quote
 
 if __package__:
+    from . import agy_review_guard
     from .pricing import KIRO_EFFORT, OPENROUTER_MODELS, rates
 else:
+    import agy_review_guard
     from pricing import KIRO_EFFORT, OPENROUTER_MODELS, rates
 
 
@@ -1493,6 +1495,63 @@ def _agy_tool_trace(stream_lines, root):
 _AGY_WORKSPACE_CUSTOMIZATION_DIRS = (".agents", ".agent", "_agents", "_agent")
 
 
+_AGY_GUARD = pathlib.Path(__file__).resolve().with_name("agy_review_guard.py")
+# Where a system python3 lives: fixed paths, never $PATH, which a shell or virtualenv may point anywhere.
+_AGY_LINUX_PYTHONS = ("/usr/bin/python3", "/usr/local/bin/python3")
+# Homebrew's belongs to the operator, as this engine does; no PR can write there.
+_AGY_MACOS_PYTHONS = ("/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3")
+
+
+def _agy_python_candidates(platform, own):
+    """The interpreters that may run the sandbox launcher inside agy's terminal sandbox, best first.
+    `own` is this engine's interpreter.
+
+    On Linux that sandbox shows a command only /usr, /etc, /var and /tmp of the host's files, and the
+    workspace. An interpreter under $HOME, where uv keeps its environments and Pythons, does not exist
+    there, so only one that resolves into /usr counts. NixOS keeps every program in /nix/store, so `own`
+    stays the last resort when it resolves there (untested). What the macOS sandbox hides is not known:
+    `own` stays the first choice."""
+    if platform != "linux":
+        system = _AGY_MACOS_PYTHONS if platform == "darwin" else ()
+        return [p for p in dict.fromkeys((own, *system)) if os.path.isfile(p)]
+    own = os.path.realpath(own)
+    resolved = dict.fromkeys((*map(os.path.realpath, _AGY_LINUX_PYTHONS), own))
+    return [p for p in resolved if os.path.isfile(p)
+            and (p.startswith("/usr/") or (p == own and p.startswith("/nix/store/")))]
+
+
+@functools.lru_cache(maxsize=None)
+def agy_launcher_python(disable_inner_sandbox=False):
+    """Return an interpreter that can run the sandbox launcher where `agy` runs commands, or raise
+    ValueError. With agy's own sandbox off, that is this interpreter.
+
+    Each candidate must first run a trivial command through the launcher, so a machine without a usable
+    Python or without the kernel sandbox is refused before any model call. That trial runs outside
+    agy's sandbox: it cannot show that the path is visible inside, which is the candidate list's job.
+    A success is remembered for the rest of the process."""
+    candidates = [sys.executable] if disable_inner_sandbox else _agy_python_candidates(sys.platform, sys.executable)
+    failures = []
+    with tempfile.TemporaryDirectory(prefix="tauceti-agy-check-") as root:
+        for python in candidates:
+            try:
+                # As a process group leader the launcher takes its longest path: it forks before setsid.
+                r = subprocess.run(
+                    agy_review_guard.launcher_argv(python, str(_AGY_GUARD), os.path.realpath(root), "echo ready"),
+                    capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL, preexec_fn=os.setpgrp,
+                )
+            except (OSError, subprocess.SubprocessError) as e:
+                failures.append(f"{python}: {e}")
+                continue
+            if r.returncode == 0 and r.stdout == "ready\n":
+                return python
+            last = (r.stderr.strip().splitlines() or [f"exit status {r.returncode}"])[-1]
+            failures.append(f"{python}: {last}")
+    raise ValueError(
+        "the agy reviewer cannot run commands on this machine: "
+        + ("; ".join(failures) or "its sandbox launcher needs a system python3 (on Linux, one under /usr); "
+           "install python3 from your distribution or choose another --reviewer"))
+
+
 @contextmanager
 def _stage_agy_review_guard(cwd, rev_home, *, disable_inner_sandbox=False):
     """Stage the custom agent & hooks in throwaway HOME and the sandbox launcher in /tmp."""
@@ -1525,9 +1584,9 @@ def _stage_agy_review_guard(cwd, rev_home, *, disable_inner_sandbox=False):
                 created_dirs.append(d)
         agent_path.write_text(_AGY_REVIEW_AGENT_MD, encoding="utf-8")
         staged_paths.append(agent_path)
-        guard_src = pathlib.Path(__file__).resolve().with_name("agy_review_guard.py")
-        guard_path.write_bytes(guard_src.read_bytes())
+        guard_path.write_bytes(_AGY_GUARD.read_bytes())
         guard_path.chmod(0o500)
+        launcher_python = agy_launcher_python(disable_inner_sandbox)
         # Verified empirically against `agy`: PreToolUse hooks fail closed (blocking the tool call)
         # on timeout, non-zero exit/crash, and malformed JSON even under "always-proceed".
         hooks_payload = {
@@ -1538,7 +1597,9 @@ def _stage_agy_review_guard(cwd, rev_home, *, disable_inner_sandbox=False):
                         "hooks": [
                             {
                                 "type": "command",
-                                "command": shlex.join([sys.executable, str(guard_path), real_root, str(guard_path)]),
+                                "command": shlex.join(
+                                    [sys.executable, str(guard_path), real_root, str(guard_path), launcher_python]
+                                ),
                                 "timeout": 10,
                             }
                         ],

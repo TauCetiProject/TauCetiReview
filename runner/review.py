@@ -34,6 +34,7 @@ from reviewers import configured_claude_access, build_prompt, ci_status_block, p
 from casefile import (build_reactivation_block, carry_forward, normalize_finding_path, patch_digest,
                       pick_anchor, seed_stale_approvals, update_case_file)
 from render import meta_block, render_contest_reply, render_scoreboard, render_thread, rubrics_fingerprint, thread_meta
+from reviewers import _agy_disable_inner_sandbox, agy_launcher_python
 
 
 # Fields that must never be written to a record this runner persists. BOTH sinks are public: the
@@ -917,6 +918,12 @@ def main():
             print("review aborted: reviewer authentication failed (configured Codex file unavailable)", file=sys.stderr)
             sys.exit(PROVIDER_DOWN_EXIT)
         cleanup_rev_home(codex_check_home)
+    if a.mode not in ("init", "merge") and "agy" in selected_providers:
+        try:
+            agy_launcher_python(_agy_disable_inner_sandbox())
+        except ValueError as error:
+            print(f"review aborted: {error}", file=sys.stderr)
+            sys.exit(PROVIDER_DOWN_EXIT)
 
     # Reclaim reviewer HOMEs orphaned by an earlier killed/crashed run before we add more. Each
     # worker has its own HOME, so this base isn't shared, and a worker runs reviews sequentially —

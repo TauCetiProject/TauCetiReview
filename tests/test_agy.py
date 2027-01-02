@@ -1,5 +1,7 @@
 """Tests for explicit Antigravity (agy) reviewer support and read-only enforcement."""
 
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -10,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -398,7 +401,7 @@ def test_review_guard_policy():
             ok, reason, ow = check("run_command", {"CommandLine": cmd})
             assert ok, reason
             assert ow == {
-                "CommandLine": shlex.join([sys.executable, launcher, "--exec", str(root_p), "--", cmd])
+                "CommandLine": shlex.join([sys.executable, "-I", launcher, "--exec", str(root_p), "--", cmd])
             }
 
         # Denied tools & path escapes
@@ -748,9 +751,11 @@ def test_stage_guard_cleans_up_and_runs_as_hook():
                 )
                 allow_resp = json.loads(r_allow.stdout)
                 assert allow_resp["decision"] == "allow"
-                assert allow_resp["overwrite"]["CommandLine"] == shlex.join(
-                    [sys.executable, str(guard_path), "--exec", str(root_p), "--", "ls"]
-                )
+                wrapped = shlex.split(allow_resp["overwrite"]["CommandLine"])
+                assert wrapped[1:] == ["-I", str(guard_path), "--exec", str(root_p), "--", "ls"]
+                # agy's Linux terminal sandbox hides $HOME, so the launcher runs on a system interpreter.
+                assert wrapped[0] == reviewers.agy_launcher_python()
+                assert sys.platform != "linux" or wrapped[0].startswith(("/usr/", "/nix/store/")), wrapped
 
                 r_deny = subprocess.run(
                     hook_cmd,
@@ -781,6 +786,134 @@ def test_stage_guard_cleans_up_and_runs_as_hook():
                     raise AssertionError(f"expected refusal when {bad_name} exists in workspace")
             finally:
                 bad_path.rmdir()
+
+
+@contextmanager
+def _fresh_launcher_check(**patches):
+    """agy_launcher_python without an earlier test's remembered answer, and with `patches` on reviewers."""
+    reviewers.agy_launcher_python.cache_clear()
+    try:
+        with contextlib.ExitStack() as stack:
+            for name, value in patches.items():
+                stack.enter_context(patch.object(reviewers, name, value))
+            yield
+    finally:
+        reviewers.agy_launcher_python.cache_clear()
+
+
+def _launcher_refusal():
+    try:
+        python = reviewers.agy_launcher_python()
+    except ValueError as e:
+        return str(e)
+    raise AssertionError(f"expected ValueError, got {python}")
+
+
+def test_launcher_python_candidates_per_platform():
+    """agy's Linux sandbox shows only /usr, /etc, /var and /tmp of the host's files, so an interpreter
+    that uv keeps under $HOME does not exist there. Elsewhere this engine's own stays in use."""
+    candidates = reviewers._agy_python_candidates
+    with tempfile.TemporaryDirectory() as home:
+        home_p = pathlib.Path(home).resolve()
+        uv_base = home_p / "uv" / "python3.13"
+        uv_base.parent.mkdir()
+        shutil.copyfile(SANDBOX_PYTHON, uv_base)
+        uv_python = home_p / "python3"
+        uv_python.symlink_to(uv_base)
+        system = os.path.realpath(SANDBOX_PYTHON)
+        with patch.object(reviewers, "_AGY_LINUX_PYTHONS", (SANDBOX_PYTHON,)):
+            if system.startswith("/usr/"):
+                assert candidates("linux", str(uv_python)) == [system]
+        # A system path that only links into $HOME does not exist in the sandbox either.
+        with patch.object(reviewers, "_AGY_LINUX_PYTHONS", (str(uv_python),)):
+            assert candidates("linux", str(uv_python)) == []
+        # macOS: this engine's own interpreter first, as it is, then the system's.
+        with patch.object(reviewers, "_AGY_MACOS_PYTHONS", (SANDBOX_PYTHON,)):
+            assert candidates("darwin", str(uv_python)) == [str(uv_python), SANDBOX_PYTHON]
+
+    # NixOS: this engine's own interpreter in the store, here behind a virtualenv's link. A Python in
+    # /usr comes first, and a store path that is not this engine's own is not used.
+    store, usr = "/nix/store/abc-python3/bin/python3.13", "/usr/bin/python3.12"
+    links = {"/home/u/venv/bin/python": store, "/home/u/.local/bin/python": "/home/u/uv/python3.13",
+             "/usr/bin/python3": usr, "/usr/local/bin/python3": store}
+    with patch.object(reviewers.os.path, "realpath", lambda p: links.get(p, p)), \
+            patch.object(reviewers.os.path, "isfile", lambda p: p in present):
+        present = {store}
+        assert candidates("linux", "/home/u/venv/bin/python") == [store]
+        assert candidates("linux", "/home/u/.local/bin/python") == []
+        present = {store, usr}
+        assert candidates("linux", "/home/u/venv/bin/python") == [usr, store]
+    # Without agy's sandbox (inside Bubble) this interpreter is visible and stays.
+    with _fresh_launcher_check():
+        assert reviewers.agy_launcher_python(True) == sys.executable
+
+
+def test_launcher_check_refuses_an_unusable_launcher():
+    with tempfile.TemporaryDirectory() as d:
+        guard = pathlib.Path(d) / "guard.py"
+        for source, message in (
+            # The launcher starts but its sandbox does not, as on a kernel without Landlock.
+            ("import sys\nsys.exit('kernel read-only sandbox unavailable')\n", "kernel read-only sandbox unavailable"),
+            # Exit status 0 without having run the command.
+            ("", "exit status 0"),
+            # Broken only when started as a process group leader, which makes the real launcher fork.
+            ("import os, sys\nif os.getpgrp() == os.getpid(): sys.exit('group leader')\nprint('ready')\n", "group leader"),
+        ):
+            guard.write_text(source)
+            with _fresh_launcher_check(_AGY_GUARD=guard):
+                assert message in _launcher_refusal(), message
+    with _fresh_launcher_check(_agy_python_candidates=lambda *_: []):
+        assert "install python3" in _launcher_refusal()
+
+
+def test_run_agy_without_a_launcher_never_starts_agy():
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as rev_home:
+        calls = []
+        with _fresh_launcher_check(_agy_python_candidates=lambda *_: [], sh=lambda *a, **k: calls.append(a)):
+            try:
+                reviewers.run_agy("PROMPT", root, pricing.AGY_MODEL, {"HOME": rev_home})
+            except ValueError as e:
+                assert "cannot run commands on this machine" in str(e), e
+            else:
+                raise AssertionError("expected ValueError without a usable python3")
+        assert calls == []
+        assert not (pathlib.Path(rev_home) / ".gemini").exists()
+
+
+def test_mixed_round_without_a_launcher_stops_before_any_reviewer():
+    """Like an unusable Claude or Codex login: the engine stops at startup with its provider-down
+    status, before another provider has spent anything and before it reads the PR."""
+    with tempfile.TemporaryDirectory() as d:
+        store = pathlib.Path(d) / "store"
+        err = io.StringIO()
+        argv = ["review", "--repo", "o/r", "--pr", "1", "--providers", "kiro,agy", "--auth", "subscription",
+                "--store", str(store), "--rubrics-dir", "/not/a/rubric/directory",
+                "--diff-file", "/not/a/diff", "--tool-cwd", d]
+        with _fresh_launcher_check(_agy_python_candidates=lambda *_: []), \
+                patch.dict(os.environ, TAUCETI_AGY_DISABLE_INNER_SANDBOX=""), patch.object(sys, "argv", argv), \
+                patch.object(review, "run_rubric", side_effect=AssertionError("must not infer")), \
+                contextlib.redirect_stderr(err):
+            try:
+                review.main()
+            except SystemExit as e:
+                assert e.code == review.PROVIDER_DOWN_EXIT, e.code
+            else:
+                raise AssertionError("expected the engine to stop")
+        assert err.getvalue().startswith("review aborted: the agy reviewer cannot run commands on this machine"), err.getvalue()
+        assert not store.exists()
+
+
+def test_launcher_ignores_python_environment_variables():
+    """PYTHON* variables in agy's environment cannot load code into the launcher (`-I`)."""
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as planted:
+        (pathlib.Path(planted) / "ctypes.py").write_text("print('PLANTED')\nraise SystemExit(0)\n")
+        _, _, ow = agy_review_guard.decide(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo ran"}}}, root,
+            launcher_path=str(ROOT / "runner" / "agy_review_guard.py"), python=SANDBOX_PYTHON,
+        )
+        r = subprocess.run(["/bin/sh", "-c", ow["CommandLine"]], capture_output=True, text=True,
+                           env=dict(os.environ, PYTHONPATH=planted))
+        assert r.stdout == "ran\n", (r.returncode, r.stdout, r.stderr)
 
 
 def test_run_agy_and_tool_trace():
@@ -1033,6 +1166,16 @@ if __name__ == "__main__":
     print("ok  test_review_guard_blocks_each_known_bypass")
     test_stage_guard_cleans_up_and_runs_as_hook()
     print("ok  test_stage_guard_cleans_up_and_runs_as_hook")
+    test_launcher_python_candidates_per_platform()
+    print("ok  test_launcher_python_candidates_per_platform")
+    test_launcher_check_refuses_an_unusable_launcher()
+    print("ok  test_launcher_check_refuses_an_unusable_launcher")
+    test_run_agy_without_a_launcher_never_starts_agy()
+    print("ok  test_run_agy_without_a_launcher_never_starts_agy")
+    test_mixed_round_without_a_launcher_stops_before_any_reviewer()
+    print("ok  test_mixed_round_without_a_launcher_stops_before_any_reviewer")
+    test_launcher_ignores_python_environment_variables()
+    print("ok  test_launcher_ignores_python_environment_variables")
     test_run_agy_and_tool_trace()
     print("ok  test_run_agy_and_tool_trace")
     test_run_agy_container_mode_relaxes_only_inner_sandbox()
