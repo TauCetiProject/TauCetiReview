@@ -856,14 +856,52 @@ def test_launcher_check_refuses_an_unusable_launcher():
             ("import sys\nsys.exit('kernel read-only sandbox unavailable')\n", "kernel read-only sandbox unavailable"),
             # Exit status 0 without having run the command.
             ("", "exit status 0"),
+            # The trial gets the few variables agy gets, not the engine's whole environment.
+            ("import os, sys\nsys.exit('inherited' if 'LD_LIBRARY_PATH' in os.environ else 'clean')\n", "clean"),
             # Broken only when started as a process group leader, which makes the real launcher fork.
             ("import os, sys\nif os.getpgrp() == os.getpid(): sys.exit('group leader')\nprint('ready')\n", "group leader"),
         ):
             guard.write_text(source)
-            with _fresh_launcher_check(_AGY_GUARD=guard):
+            with _fresh_launcher_check(_AGY_GUARD=guard), patch.dict(os.environ, LD_LIBRARY_PATH="/nonexistent"):
                 assert message in _launcher_refusal(), message
     with _fresh_launcher_check(_agy_python_candidates=lambda *_: []):
         assert "install python3" in _launcher_refusal()
+
+
+def test_engine_without_ctypes_still_serves_other_reviewers():
+    """Python can be built without ctypes, which only the agy guard needs. The engine's modules must
+    still import there, and agy must be refused with the ordinary startup message."""
+    script = (
+        "import sys\n"
+        "sys.modules['_ctypes'] = None\n"  # makes `import _ctypes` raise ImportError
+        f"sys.path[:0] = [{str(ROOT / 'runner')!r}, {str(ROOT)!r}]\n"
+        "import review, reviewers, sandbox_check\n"
+        "import runner.cli, runner.reviewers, runner.sandbox_check\n"
+        "for module in (reviewers, runner.reviewers):\n"
+        "    try:\n"
+        "        module.agy_launcher_python()\n"
+        "    except ValueError as e:\n"
+        "        print(e)\n"
+    )
+    r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    refusals = r.stdout.splitlines()
+    assert len(refusals) == 2 and all("_ctypes" in line for line in refusals), r.stdout
+
+
+def test_launcher_is_staged_where_agys_sandbox_shows_it():
+    """A $TMPDIR below $HOME is hidden in agy's Linux sandbox, and with it a launcher staged there."""
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as home:
+        tmpdir = pathlib.Path(home) / "tmp"
+        tmpdir.mkdir()
+        with patch.object(tempfile, "tempdir", str(tmpdir)):
+            for platform, inner_off, parent in (
+                ("linux", False, pathlib.Path("/tmp")), ("linux", True, tmpdir), ("darwin", False, tmpdir),
+            ):
+                with patch.object(reviewers, "agy_launcher_python", lambda *_: SANDBOX_PYTHON), \
+                        patch.object(reviewers.sys, "platform", platform), \
+                        reviewers._stage_agy_review_guard(root, home, disable_inner_sandbox=inner_off) as settings:
+                    assert pathlib.Path(settings).parent.parent == parent, (platform, inner_off, settings)
 
 
 def test_run_agy_without_a_launcher_never_starts_agy():
@@ -1170,6 +1208,10 @@ if __name__ == "__main__":
     print("ok  test_launcher_python_candidates_per_platform")
     test_launcher_check_refuses_an_unusable_launcher()
     print("ok  test_launcher_check_refuses_an_unusable_launcher")
+    test_engine_without_ctypes_still_serves_other_reviewers()
+    print("ok  test_engine_without_ctypes_still_serves_other_reviewers")
+    test_launcher_is_staged_where_agys_sandbox_shows_it()
+    print("ok  test_launcher_is_staged_where_agys_sandbox_shows_it")
     test_run_agy_without_a_launcher_never_starts_agy()
     print("ok  test_run_agy_without_a_launcher_never_starts_agy")
     test_mixed_round_without_a_launcher_stops_before_any_reviewer()

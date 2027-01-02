@@ -7,10 +7,8 @@ from contextlib import closing, contextmanager
 from urllib.parse import quote
 
 if __package__:
-    from . import agy_review_guard
     from .pricing import KIRO_EFFORT, OPENROUTER_MODELS, rates
 else:
-    import agy_review_guard
     from pricing import KIRO_EFFORT, OPENROUTER_MODELS, rates
 
 
@@ -1509,8 +1507,12 @@ def _agy_python_candidates(platform, own):
     On Linux that sandbox shows a command only /usr, /etc, /var and /tmp of the host's files, and the
     workspace. An interpreter under $HOME, where uv keeps its environments and Pythons, does not exist
     there, so only one that resolves into /usr counts. NixOS keeps every program in /nix/store, so `own`
-    stays the last resort when it resolves there (untested). What the macOS sandbox hides is not known:
-    `own` stays the first choice."""
+    stays the last resort when it resolves there (untested).
+
+    macOS is untested, and a uv Python is probably hidden there too: agy documents that its sandbox
+    hides unmounted paths on macOS as well, and names /usr and /etc as readable. `own` stays the first
+    choice until someone has tried it, because /usr/bin/python3 is a shim for a Python in
+    /Library/Developer or Xcode, which agy does not name."""
     if platform != "linux":
         system = _AGY_MACOS_PYTHONS if platform == "darwin" else ()
         return [p for p in dict.fromkeys((own, *system)) if os.path.isfile(p)]
@@ -1529,15 +1531,26 @@ def agy_launcher_python(disable_inner_sandbox=False):
     Python or without the kernel sandbox is refused before any model call. That trial runs outside
     agy's sandbox: it cannot show that the path is visible inside, which is the candidate list's job.
     A success is remembered for the rest of the process."""
+    # Imported here because the guard needs ctypes, which reviews by other providers must not depend on.
+    try:
+        if __package__:
+            from .agy_review_guard import launcher_argv
+        else:
+            from agy_review_guard import launcher_argv
+    except ImportError as e:
+        raise ValueError(f"the agy reviewer cannot run commands on this machine: {sys.executable}: {e}") from None
     candidates = [sys.executable] if disable_inner_sandbox else _agy_python_candidates(sys.platform, sys.executable)
     failures = []
     with tempfile.TemporaryDirectory(prefix="tauceti-agy-check-") as root:
+        # Like reviewer_env: agy does not get the engine's other variables (LD_LIBRARY_PATH, for one).
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": root, "LANG": os.environ.get("LANG", "C.UTF-8")}
         for python in candidates:
             try:
                 # As a process group leader the launcher takes its longest path: it forks before setsid.
                 r = subprocess.run(
-                    agy_review_guard.launcher_argv(python, str(_AGY_GUARD), os.path.realpath(root), "echo ready"),
-                    capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL, preexec_fn=os.setpgrp,
+                    launcher_argv(python, str(_AGY_GUARD), os.path.realpath(root), "echo ready"),
+                    capture_output=True, text=True, timeout=20, env=env, stdin=subprocess.DEVNULL,
+                    preexec_fn=os.setpgrp,
                 )
             except (OSError, subprocess.SubprocessError) as e:
                 failures.append(f"{python}: {e}")
@@ -1571,8 +1584,10 @@ def _stage_agy_review_guard(cwd, rev_home, *, disable_inner_sandbox=False):
 
     created_dirs = []
     # Stage guard/launcher and settings in a private /tmp dir (never <cwd> or $HOME) so `agy --sandbox`
-    # can still execute the wrapper when $HOME is hidden by the inner sandbox.
-    settings_dir = pathlib.Path(tempfile.mkdtemp(prefix="tauceti-agy-settings-"))
+    # can still execute the wrapper when $HOME is hidden by the inner sandbox. On Linux that sandbox
+    # shows /tmp but not a $TMPDIR elsewhere; macOS keeps its per-user default.
+    staging = "/tmp" if sys.platform == "linux" and not disable_inner_sandbox else None
+    settings_dir = pathlib.Path(tempfile.mkdtemp(prefix="tauceti-agy-settings-", dir=staging))
     os.chmod(settings_dir, 0o700)
     guard_path = settings_dir / "review_guard.py"
     settings_path = settings_dir / "settings.json"
