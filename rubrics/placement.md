@@ -31,13 +31,23 @@ imports whose wrongness is evident from the diff or the dependency topic.
 ## Imports
 
 - Flag only an evidently wrong import: unused, or a broad `import Mathlib` where
-  specific modules would do. Do not request a direct import for something already
-  available transitively; that is redundant and `shake` removes it.
+  specific modules would do.
+- A plain `import` is not passed on to the files that import this one, so a file imports each
+  module it uses itself. Do not call such a direct import redundant when the other route to the
+  module goes through a plain import. Do not request a direct import of something already
+  available through `public import`s; that is redundant and `shake` removes it.
+- Where the runner's phased-in block names `public-import`, also flag, among the imports this PR
+  adds, a `public import` that nothing in the file's public part uses. The public part is every
+  statement and signature (structure fields included) and the bodies of `@[expose]`
+  definitions, `abbrev`s and `instance`s; proofs, other `def` bodies and `private` declarations
+  can use a plain `import`. Ask for a plain `import` only when the diff makes it evident that the
+  module is used only in proofs or private code. Lean rejects a plain import that a statement
+  needs, so the author can settle it by building.
 
 ## Verdict
 
 - `request_changes` for a declaration in the wrong home, material that belongs in an earlier
   file, roadmap-specific material hidden in a generic file, a compatibility-only module, or an
-  evidently wrong import.
+  evidently wrong import (under `public-import`, an unnecessary `public import` included).
 - `approve` when each declaration is in its natural place and no import is unused or
-  unnecessarily broad.
+  unnecessarily broad (or, under `public-import`, unnecessarily public).
